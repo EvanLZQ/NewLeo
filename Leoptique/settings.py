@@ -105,6 +105,7 @@ INSTALLED_APPS = [
     "Accessory",
     "Supplier",
     "Blog",
+    "Review",
     "tinymce",
     "phonenumber_field",
     "anymail",
@@ -349,6 +350,18 @@ COOKIE_DOMAIN = os.environ.get('COOKIE_DOMAIN', '.eyelovewear.com')
 FRONTEND_BASE_URL = os.environ.get('FRONTEND_BASE_URL', 'https://eyelovewear.com')
 # Canonical public address used in sitemap.xml (General/views.py sitemap_xml).
 SITE_BASE_URL = os.environ.get('SITE_BASE_URL', 'https://www.eyelovewear.com')
+# ── Product reviews (Review app) ────────────────────────────────────────────
+# Review invitations are sent by `python manage.py send_review_invites`
+# (run it from cron). An order is invited this many days after it was first
+# marked DELIVERED/COMPLETE...
+REVIEW_INVITE_DELAY_DAYS = int(os.environ.get('REVIEW_INVITE_DELAY_DAYS', '7'))
+# ...but never for deliveries older than this, so turning the cron on does
+# not mail every order ever delivered (see send_review_invites --max-age-days).
+REVIEW_INVITE_MAX_AGE_DAYS = int(os.environ.get('REVIEW_INVITE_MAX_AGE_DAYS', '30'))
+# How long the "write a review" link in an invitation keeps working.
+REVIEW_INVITE_LINK_DAYS = int(os.environ.get('REVIEW_INVITE_LINK_DAYS', '90'))
+# Sender of the invitation (defaults to the normal site sender).
+REVIEW_INVITE_FROM_EMAIL = os.environ.get('REVIEW_INVITE_FROM_EMAIL', '') or DEFAULT_FROM_EMAIL
 # Optional: where storefront contact-form messages are also emailed.
 CONTACT_NOTIFY_EMAIL = os.environ.get('CONTACT_NOTIFY_EMAIL', '')
 

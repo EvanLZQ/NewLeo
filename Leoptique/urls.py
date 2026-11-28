@@ -34,6 +34,7 @@ urlpatterns = [
     path('api/general/', include("General.urls")),
     path("api/prescriptions/", include("Prescription.urls")),
     path("api/lens-workflow/", include("lens_workflow.urls")),
+    path("api/reviews/", include("Review.urls")),
     path("api/csrf/", csrf),
     re_path(r'^auth/', include('drf_social_oauth2.urls', namespace='drf')),
 ]

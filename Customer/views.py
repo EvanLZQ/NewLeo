@@ -832,6 +832,10 @@ def createFromGuest(request):
             # Link the order's address to the customer
             if order.address and order.address.customer is None:
                 Address.objects.filter(pk=order.address_id).update(customer=user)
+            # Reviews written through this order's invitation link become
+            # the new account's (shown in My Reviews).
+            from Product.models import ProductReview
+            ProductReview.objects.filter(order=order, customer=None, verified_buyer=True).update(customer=user)
 
     # Auto-login
     login(request, user, backend=MODEL_BACKEND)
