@@ -1,6 +1,7 @@
 from django.conf import settings
 from rest_framework import serializers
 from .models import *
+from .highlights import normalize_highlights
 
 __all__ = ['ProductSerializer', 'ProductInstanceSerializer',
            'ProductImageSerializer', 'ProductReviewSerializer', 'ProductPromotionSerializer',
@@ -202,6 +203,12 @@ class ProductTagSerializer(serializers.ModelSerializer):
 class ProductSerializer(serializers.ModelSerializer):
     productInstance = serializers.SerializerMethodField()
     productReview = serializers.SerializerMethodField()
+    # Optional selling points; always a clean list ([] = none, PDP hides the cards).
+    highlights = serializers.SerializerMethodField()
+
+    def get_highlights(self, obj):
+        return normalize_highlights(obj.highlights)
+
     productTag = ProductTagSerializer(many=True)
 
     def get_productInstance(self, obj):
@@ -265,6 +272,7 @@ class ProductSerializer(serializers.ModelSerializer):
             'frame_style',
             'pd_upper_range',
             'pd_lower_range',
+            'highlights',
             'productInstance',
             'productReview',
             'productTag'
@@ -274,6 +282,11 @@ class ProductSerializer(serializers.ModelSerializer):
 class TargetInstanceSerializer(serializers.ModelSerializer):
     productInstance = serializers.SerializerMethodField()
     productReview = serializers.SerializerMethodField()
+    # Optional selling points; always a clean list ([] = none, PDP hides the cards).
+    highlights = serializers.SerializerMethodField()
+
+    def get_highlights(self, obj):
+        return normalize_highlights(obj.highlights)
 
     def get_productInstance(self, obj):
         sku = self.context['sku']
@@ -316,6 +329,7 @@ class TargetInstanceSerializer(serializers.ModelSerializer):
             'frame_style',
             'pd_upper_range',
             'pd_lower_range',
+            'highlights',
             'productInstance',
             'productReview',
         ]
