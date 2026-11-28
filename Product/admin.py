@@ -247,6 +247,6 @@ class ProductPromotionAdmin(admin.ModelAdmin):
 admin.site.register(ProductInfo, ProductInfoAdmin)
 admin.site.register(ProductPromotion, ProductPromotionAdmin)
 admin.site.register(ProductInstance, ProductInstanceAdmin)
-# admin.site.register(ProductReview)
+# ProductReview is registered in Review/admin.py (moderation).
 admin.site.register(ProductTag, ProductTagAdmin)
 admin.site.register(ProductColorImg, ProductColorImgAdmin)

@@ -1,0 +1,14 @@
+{% autoescape off %}How are your new glasses{% if first_name %}, {{ first_name }}{% endif %}?
+
+Your Eyelovewear order {{ order_number }} arrived a little while ago. Would you tell other shoppers how the fit, comfort and finish feel in real life? Your review is marked "Verified buyer".
+{% for p in products %}
+- {{ p.name }}{% if p.color %} ({{ p.color }}){% endif %}: {{ p.review_url }}{% endfor %}
+
+Write a review: {{ review_url }}
+
+No account or password needed. This link is just for your order and works for {{ link_days }} days. Reviews are checked by our team before they appear on the site. Something not right with your glasses? Contact us at {{ site_url }}/contact and we'll help.
+
+Don't want review requests? {{ optout_url }}
+
+Eyelovewear - {{ site_url }}
+{% endautoescape %}
