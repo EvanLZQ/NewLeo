@@ -3,6 +3,8 @@ from django.core.validators import MinValueValidator, MaxValueValidator
 from django.conf import settings
 from django.utils.safestring import mark_safe
 
+from .highlights import validate_highlights
+
 __all__ = ['ProductTag', 'ProductInstance', 'ProductPromotion',
            'ProductInfo', 'ProductReview', 'ProductImage', 'ProductColorImg']
 
@@ -37,6 +39,11 @@ class ProductInfo(models.Model):
                                    choices=[('Full-Rim', 'Full-Rim'), ('Semi-Rimless', 'Semi-Rimless'), ('Rimless', 'Rimless')])
     pd_upper_range = models.IntegerField(default=80)
     pd_lower_range = models.IntegerField(default=30)
+    # Optional selling points for the product page ("Inside the frame" cards).
+    # [] = none; the storefront then hides the highlight cards.
+    highlights = models.JSONField(
+        default=list, blank=True, validators=[validate_highlights],
+        help_text='Selling points shown as cards on the product page. One per line: "Title | short text".')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
