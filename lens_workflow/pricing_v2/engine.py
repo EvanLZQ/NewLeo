@@ -1,4 +1,5 @@
-"""Lens pricing rules (round 3 spec, impl of /round3/REPORT3.md §1).
+"""Lens pricing rules (round 3 spec + boss files / decisions of 2026-11-29,
+see R1-R9 in DEBATE.md).
 
 Pure functions over a `Catalog` (parsed blocks of one price version) and a
 config dict (config.get_config()). No database access, so every rule is
@@ -39,6 +40,26 @@ class SelectionError(ValueError):
 # ── catalog ──────────────────────────────────────────────────────────────────
 
 @dataclass
+class Fit:
+    price: Decimal
+    label: str              # sheet label of the row whose range holds m, or None
+    upgrade_to: Decimal
+    if_unavailable: Decimal
+    rationale: str
+    row: int
+    custom: bool            # stock-lens rule moved the price to the next band
+
+
+def stock_rule_triggers(rule, eye):
+    """25-degree rule (boss 2026-11-29) on |S'| / |C'| of one eye."""
+    mode = rule.get("mode", "exact")
+    if mode == "quarter_step":
+        return any((v % Decimal("0.5")) == Decimal("0.25") for v in (eye.s, eye.c))
+    trig = {Q(x) for x in rule.get("trigger_abs", ["0.25"])}
+    return eye.s in trig or eye.c in trig
+
+
+@dataclass
 class Block:
     id: object
     line: str
@@ -55,7 +76,8 @@ class Block:
     lens_index: Decimal
     material: str
     rows: list            # [SubRow]
-    grid: dict            # (|S|, |C|) -> Decimal
+    grid: dict            # (|S|, |C|) -> Decimal (v2 only)
+    rationale: str = ""
 
     def price(self, s, c):
         return self.grid.get((Q(s), Q(c)))
@@ -74,30 +96,103 @@ class Block:
     def steep_covers(self, m):
         return any(r.steep_min <= m <= r.steep_max for r in self.rows)
 
+    @property
+    def is_v3(self):
+        return any(r.is_v3 for r in self.rows)
+
+    @property
+    def delivered_index(self):
+        """1.50 rows marked "Free Upgrade to 1.56" are always made in 1.56."""
+        return next((r.upgrade_to for r in self.rows if r.label == C.LABEL_FREE_UPGRADE and r.upgrade_to),
+                    self.lens_index)
+
+    def evaluate(self, eye, cfg, force_custom=False):
+        """Fit for one eye, or None when this index cannot be made for it.
+
+        v3 (R2/R3): a row fits when S' is in its sphere range, its
+        limitations hold (absolute values; "if S positive" limits only when
+        S' > 0), the eye's ADD is in its ADD range and the eye's cylinder band
+        has a price. The label comes from a fitting row whose steep-meridian
+        range holds m. 80% gray/brown stock rows apply stock_quarter_rule."""
+        if not self.is_v3:
+            return self._evaluate_v2(eye, cfg)
+        enforce = bool(cfg.get("enforce_limitation", True))
+        fitting = []
+        for r in self.rows:
+            if not r.sphere_ok(eye.sph):
+                continue
+            if enforce:
+                if not r.limitation_ok(eye.s, eye.c):
+                    continue
+                if r.plus_only and eye.sph > 0 and (eye.s > r.plus_only["s_max"] or eye.c > r.plus_only["c_max"]):
+                    continue
+            if r.add_min is not None and eye.add is not None and not (r.add_min <= eye.add <= r.add_max):
+                continue
+            band = r.band_of(eye.c)
+            if band is None or r.bands[band][2] is None:
+                continue
+            fitting.append((r, band))
+        if not fitting:
+            return None
+        labelled = [(r, b) for r, b in fitting if r.covers(eye.m)]
+        row, band = labelled[0] if labelled else fitting[0]
+        price = row.bands[band][2]
+        custom = False
+        rule = cfg.get("stock_quarter_rule") or {}
+        if row.stock_quarter and rule.get("enabled", True) and band == int(rule.get("from_band", 0)):
+            if force_custom or stock_rule_triggers(rule, eye):
+                to = int(rule.get("to_band", 1))
+                if to < len(row.bands) and row.bands[to][2] is not None:
+                    price, custom = row.bands[to][2], True
+        label = row.label if labelled else None
+        return Fit(price=price, label=label, upgrade_to=row.upgrade_to if labelled else None,
+                   if_unavailable=row.if_unavailable if labelled else None,
+                   rationale=row.rationale if labelled else "", row=row.row, custom=custom)
+
+    def _evaluate_v2(self, eye, cfg):
+        p = self.price(eye.s, eye.c)
+        if p is None:
+            return None
+        enforce = bool(cfg.get("enforce_limitation", True))
+        if enforce and not self.limitation_ok(eye.s, eye.c):
+            return None
+        label, upgrade_to = self.label_for(eye.m, eye.s, eye.c)
+        if not enforce and label is None:
+            for r in self.rows:
+                if r.steep_min <= eye.m <= r.steep_max:
+                    label, upgrade_to = r.label, r.upgrade_to
+                    break
+        return Fit(price=p, label=label, upgrade_to=upgrade_to, if_unavailable=None,
+                   rationale=self.rationale if label else "", row=0, custom=False)
+
     def ref(self):
         return {"block_id": self.id, "sheet": self.sheet, "row": self.source_row,
                 "index": str(self.lens_index), "line": self.line}
 
 
 def block_from_parsed(pb, id=None):
+    grid = {k: v for k, v in pb.grid.items() if not (isinstance(k[0], str) and "~" in k[0])}
     return Block(id=id, line=pb.line, sheet=pb.sheet, source_row=pb.source_row, position=pb.position,
                  rx_type=pb.rx_type, lens_type=pb.lens_type, color_group=pb.color_group,
                  colors=list(pb.colors), is_generic_color=pb.is_generic_color, depths=list(pb.depths),
                  coating=pb.coating, lens_index=pb.lens_index, material=pb.material,
-                 rows=list(pb.rows), grid=dict(pb.grid))
+                 rows=list(pb.rows), grid=grid, rationale=pb.rationale)
 
 
 def block_from_row(row):
     grid = {}
     for k, v in (row.grid or {}).items():
         s, c = k.split("|")
+        if "~" in s:            # v3: report-only "range|band" keys; rows hold the prices
+            continue
         grid[(Q(s), Q(c))] = Decimal(v)
     return Block(id=row.id, line=row.line.code, sheet=row.sheet, source_row=row.source_row,
                  position=row.position, rx_type=row.rx_type, lens_type=row.lens_type,
                  color_group=row.color_group, colors=list(row.colors or []),
                  is_generic_color=row.is_generic_color, depths=list(row.depths or []),
                  coating=row.coating, lens_index=Decimal(row.lens_index), material=row.material,
-                 rows=[SubRow.from_dict(d) for d in (row.rows or [])], grid=grid)
+                 rows=[SubRow.from_dict(d) for d in (row.rows or [])], grid=grid,
+                 rationale=row.rationale or "")
 
 
 @dataclass
@@ -132,6 +227,7 @@ class EyeRx:
     sph: Decimal = Decimal("0")
     cyl: Decimal = Decimal("0")
     axis: int = None
+    add: Decimal = None
 
 
 @dataclass
@@ -143,10 +239,14 @@ class PricingEye:
     c: Decimal            # |C'|
     m: Decimal            # steepest meridian
     rx_type: str
+    add: Decimal = None   # bifocal / progressive only
 
     def as_dict(self):
-        return {"sph": str(self.sph), "cyl": str(self.cyl), "axis": self.axis,
-                "steep_meridian": str(self.m), "table": self.rx_type}
+        d = {"sph": str(self.sph), "cyl": str(self.cyl), "axis": self.axis,
+             "steep_meridian": str(self.m), "table": self.rx_type}
+        if self.add is not None:
+            d["add"] = str(self.add)
+        return d
 
 
 def transpose(eye):
@@ -173,7 +273,8 @@ def pricing_eye(eye, category):
     else:
         raise SelectionError(f"unknown category {category}")
     m = max(abs(s), abs(s + c))
-    return PricingEye(sph=s, cyl=c, axis=axis, s=abs(s), c=abs(c), m=Q(m), rx_type=rx_type)
+    add = Q(eye.add) if eye.add is not None and category in (BIFOCAL, PROGRESSIVE) else None
+    return PricingEye(sph=s, cyl=c, axis=axis, s=abs(s), c=abs(c), m=Q(m), rx_type=rx_type, add=add)
 
 
 # ── selection → blocks ──────────────────────────────────────────────────────
@@ -236,6 +337,9 @@ def product_blocks(catalog, cfg, line, rx_type, sel):
                 continue
         elif b.depths:
             continue
+        excl = (cfg.get("color_group_exclusions") or {}).get(b.color_group) or {}
+        if sel.depth is not None and sel.color in (excl.get(str(sel.depth)) or []):
+            continue
         found.append(b)
     if sel.lens_type == "SUN" and sel.tint == "GRADIENT":
         if not cfg.get("gradient_enabled", True):
@@ -255,96 +359,93 @@ def product_blocks(catalog, cfg, line, rx_type, sel):
 
 # ── one eye ──────────────────────────────────────────────────────────────────
 
+RECOMMENDABLE = (C.LABEL_RECOMMENDED, C.LABEL_FREE_UPGRADE)
+
+
 @dataclass
 class EyeOption:
-    index: Decimal
+    index: Decimal          # index sold (the price row); 1.50 for a free upgrade
     price: Decimal
-    label: str              # RECOMMENDED / AVAILABLE / FREE_UPGRADE / None
+    label: str              # RECOMMENDED / AVAILABLE / FREE_UPGRADE / None (range does not hold m)
     upgrade_to: Decimal
     block: Block
+    rationale: str = ""
+    custom: bool = False
+    if_unavailable: Decimal = None
+
+    @property
+    def delivered(self):
+        return self.block.delivered_index
 
 
-def eye_options(blocks, eye, cfg):
-    """index → EyeOption for every index this eye can buy (§1.2.1)."""
-    enforce = bool(cfg.get("enforce_limitation", True))
+def eye_options(blocks, eye, cfg, force_custom=False):
+    """index → EyeOption for every index this eye can buy (R2, R3)."""
     out = {}
     for idx, b in blocks.items():
-        p = b.price(eye.s, eye.c)
-        if p is None:
+        f = b.evaluate(eye, cfg, force_custom=force_custom)
+        if f is None:
             continue
-        if enforce and not b.limitation_ok(eye.s, eye.c):
-            continue
-        label, upgrade_to = b.label_for(eye.m, eye.s, eye.c)
-        if not enforce and label is None:
-            # Limitation off: the steep-meridian range alone picks the label.
-            for r in b.rows:
-                if r.steep_min <= eye.m <= r.steep_max:
-                    label, upgrade_to = r.label, r.upgrade_to
-                    break
-        out[idx] = EyeOption(idx, p, label, upgrade_to, b)
+        out[idx] = EyeOption(idx, f.price, f.label, f.upgrade_to, b, f.rationale, f.custom, f.if_unavailable)
+    # "Recommended when 1.74 not available": Recommended only when the named
+    # index cannot be made for this eye (not priced, outside its limits, or
+    # not offered for this product at all).
+    for o in out.values():
+        if o.label == C.LABEL_RECOMMENDED_IF_UNAVAILABLE:
+            o.label = C.LABEL_AVAILABLE if o.if_unavailable in out else C.LABEL_RECOMMENDED
     return out
 
 
-def free_upgrade(opts):
-    """{from_index: to_index} where the eye's label says "Free Upgrade to X"
-    and X is available for this eye (§1.2.5, Q9=A)."""
-    fu = {}
-    for idx, o in opts.items():
-        if o.label == C.LABEL_FREE_UPGRADE and o.upgrade_to in opts and o.upgrade_to != idx:
-            fu[idx] = o.upgrade_to
-    return fu
-
-
-def effective_price(opts, fu, idx):
-    """Price this eye pays at `idx`: a free-upgrade target costs what the
-    source index costs."""
-    for src, dst in fu.items():
-        if dst == idx:
-            return min(opts[src].price, opts[idx].price)
-    return opts[idx].price
-
-
 def eye_recommendation(blocks, opts, eye):
-    """Single-eye recommended index (§1.2.4)."""
+    """(index, how) for one eye (R4); how = "table" | "fallback"; None when
+    this line cannot make a lens for the eye.
+
+    R4.1 cheapest Recommended / Free-upgrade option whose range holds m.
+    R4.2 none: start at the lowest index with a Recommended row whose range
+    holds m — or, when m falls in no Recommended range, the lowest index
+    whose Recommended range starts above m ("next tier") — and go UP to the
+    first index the eye can have, crossing range boundaries (deck slides
+    28, 32). m above every Recommended range → this line has no lens."""
     if not opts:
         return None
-    fu = free_upgrade(opts)
-    shown = {i for i in opts if i not in fu}
-    good = []
-    for i in shown:
-        o = opts[i]
-        is_fu_target = i in fu.values()
-        if o.label in (C.LABEL_RECOMMENDED, C.LABEL_FREE_UPGRADE) or is_fu_target:
-            good.append((effective_price(opts, fu, i), -i, i))
+    good = [(o.price, o.index) for o in opts.values() if o.label in RECOMMENDABLE]
     if good:
-        return sorted(good)[0][2]
-    # No Recommended row: from the index whose steep range holds m, go up.
-    bracket = min((i for i, b in blocks.items() if b.steep_covers(eye.m)), default=None)
-    ordered = sorted(shown)
-    if bracket is not None:
-        up = [i for i in ordered if i >= bracket]
-        if up:
-            return up[0]
-    return ordered[-1] if ordered else None
+        return min(good)[1], "table"
+    rec_rows = (C.LABEL_RECOMMENDED, C.LABEL_FREE_UPGRADE, C.LABEL_RECOMMENDED_IF_UNAVAILABLE)
+    start = min((i for i, b in blocks.items()
+                 if any(r.covers(eye.m) and r.label in rec_rows for r in b.rows)), default=None)
+    if start is None:
+        start = min((i for i, b in blocks.items()
+                     if any(r.steep_min > eye.m and r.label in rec_rows for r in b.rows)), default=None)
+    if start is None:
+        return None
+    up = sorted(i for i in opts if i >= start)
+    return (up[0], "fallback") if up else None
 
 
 # ── pair / card ──────────────────────────────────────────────────────────────
 
 @dataclass
 class CardOption:
-    index: Decimal
+    index: Decimal          # index the customer gets (1.56 for a free upgrade)
     price: Decimal
     material: str
     recommended: bool
     free_upgrade: bool
-    charged_index: Decimal
+    charged_index: Decimal  # index whose price row is charged (1.50 for a free upgrade)
     blocks: list            # refs (od, os)
     eye_prices: dict
+    label: str = ""         # RECOMMENDED / FREE_UPGRADE / AVAILABLE
+    rationale: str = ""
+    custom: bool = False    # an eye pays the stock-lens "next band" price
+    coating_deltas: dict = field(default_factory=dict)   # {"BLUE": Decimal}
 
     def as_dict(self):
         return {"index": str(self.index), "price": str(self.price), "material": self.material,
                 "recommended": self.recommended, "free_upgrade": self.free_upgrade,
-                "charged_index": str(self.charged_index), "blocks": self.blocks,
+                "charged_index": str(self.charged_index), "label": self.label,
+                "rationale": self.rationale, "custom_price": self.custom,
+                "coating_deltas": {k: str(v) for k, v in self.coating_deltas.items()},
+                "blocks": self.blocks,
                 "eye_prices": {k: str(v) for k, v in self.eye_prices.items()}}
 
 
@@ -354,73 +455,123 @@ class Card:
     display_name: str
     description: str
     recommended_index: Decimal
-    options: list           # [CardOption] ascending index
-    fallback: str = ""      # "up" / "down" when Q2 target was not common
+    options: list           # [CardOption]: recommended first, then folded (ascending index)
+    fallback: str = ""      # "" / "fallback" (R4.2) / "up" / "down" (pair could not share the index)
+    priced: dict = field(default_factory=dict)   # delivered index → CardOption, every index both eyes can buy
+
+    @property
+    def recommended(self):
+        return self.options[0]
+
+    @property
+    def folded(self):
+        return self.options[1:]
 
     def option(self, index):
+        """Any index both eyes can buy (shown or not): the cart prices what
+        the customer chose, e.g. an index picked before a coating change."""
         index = Q(index)
-        return next((o for o in self.options if o.index == index), None)
+        return next((o for o in self.options if o.index == index), None) or self.priced.get(index)
 
     def as_dict(self):
         return {"line": self.line, "display_name": self.display_name, "description": self.description,
                 "recommended_index": str(self.recommended_index), "fallback": self.fallback or None,
+                "recommended": self.recommended.as_dict(),
+                "folded": [o.as_dict() for o in self.folded],
                 "options": [o.as_dict() for o in self.options]}
 
 
-def _card_for_line(catalog, cfg, line, eyes, sel):
-    per_eye = {}
-    for name, eye in eyes.items():
-        blocks = product_blocks(catalog, cfg, line.code, eye.rx_type, sel)
-        opts = eye_options(blocks, eye, cfg)
-        rec = eye_recommendation(blocks, opts, eye)
-        per_eye[name] = (blocks, opts, free_upgrade(opts), rec)
-    if any(v[3] is None for v in per_eye.values()):
-        return None
-    (b_od, o_od, fu_od, r_od), (b_os, o_os, fu_os, r_os) = per_eye["od"], per_eye["os"]
-    od, os_ = eyes["od"], eyes["os"]
+def _material(catalog, block, delivered):
+    """Material of the index delivered (a free upgrade 1.50 → 1.56 is made in
+    the 1.56 of the same product)."""
+    if delivered == block.lens_index:
+        return block.material
+    for b in catalog.candidates(block.line, block.rx_type, block.lens_type, block.coating):
+        if b.lens_index == delivered and b.color_group == block.color_group and b.depths == block.depths:
+            return b.material
+    return ""
 
-    # Q2: higher of the two recommendations; equal meridians with one eye
-    # near and one far → the farsighted eye's recommendation.
+
+def _pair_option(catalog, idx, o_od, o_os, recommended, label):
+    a, b = o_od[idx], o_os[idx]
+    rationale = (a.rationale if a.label else "") or (b.rationale if b.label else "") or a.block.rationale
+    delivered = a.delivered
+    return CardOption(
+        index=delivered, price=max(a.price, b.price), material=_material(catalog, a.block, delivered),
+        recommended=recommended, free_upgrade=delivered != idx, charged_index=idx,
+        blocks=[dict(a.block.ref(), eye="od"), dict(b.block.ref(), eye="os")],
+        eye_prices={"od": a.price, "os": b.price},
+        label=C.LABEL_FREE_UPGRADE if delivered != idx else label,
+        rationale=rationale, custom=a.custom or b.custom)
+
+
+def _per_eye(catalog, cfg, line, eyes, sel):
+    force = bool(cfg.get("gradient_80gb_always_custom")) and sel.tint == "GRADIENT"
+    out = {}
+    for name, eye in eyes.items():
+        blocks = product_blocks(catalog, cfg, line, eye.rx_type, sel)
+        opts = eye_options(blocks, eye, cfg, force_custom=force)
+        out[name] = (blocks, opts, eye_recommendation(blocks, opts, eye))
+    return out
+
+
+def _card_for_line(catalog, cfg, line, eyes, sel):
+    per_eye = _per_eye(catalog, cfg, line.code, eyes, sel)
+    if any(v[2] is None for v in per_eye.values()):
+        return None
+    (_, o_od, (r_od, how_od)), (_, o_os, (r_os, how_os)) = per_eye["od"], per_eye["os"]
+    od, os_ = eyes["od"], eyes["os"]
+    # R5 (11-15 answer Q2): the higher recommendation; equal meridians with
+    # one eye near and one far → the farsighted eye's recommendation.
     if od.m == os_.m and od.rx_type != os_.rx_type and {od.rx_type, os_.rx_type} == {"SV_NEAR", "SV_FAR"}:
         target = r_od if od.rx_type == "SV_FAR" else r_os
     else:
         target = max(r_od, r_os)
-
+    fallback = "fallback" if "fallback" in (how_od, how_os) else ""
     common = sorted(set(o_od) & set(o_os))
-    # A free-upgrade source index is hidden only when BOTH eyes upgrade it.
-    pair_fu = {src: dst for src, dst in fu_od.items() if fu_os.get(src) == dst and dst in common}
-    shown = [i for i in common if i not in pair_fu]
-    if not shown:
+    if not common:
         return None
-    fallback = ""
-    if target in pair_fu:
-        target = pair_fu[target]
-    if target not in shown:
-        up = [i for i in shown if i > target]
-        down = [i for i in shown if i < target]
-        if up:
-            target, fallback = up[0], "up"
-        elif down:
-            target, fallback = down[-1], "down"
-        else:
-            return None
+    if target not in common:
+        up = [i for i in common if i > target]
+        down = [i for i in common if i < target]
+        target, fallback = (up[0], "up") if up else (down[-1], "down")
 
-    n = int(cfg.get("neighbor_count", 1))
-    pos = shown.index(target)
-    picked = shown[max(0, pos - n): pos + n + 1]
-    options = []
-    for i in picked:
-        p_od = effective_price(o_od, fu_od, i)
-        p_os = effective_price(o_os, fu_os, i)
-        is_fu = i in pair_fu.values()
-        charged = next((s for s, d in pair_fu.items() if d == i), i)
-        options.append(CardOption(
-            index=i, price=max(p_od, p_os), material=o_od[i].block.material or o_os[i].block.material,
-            recommended=(i == target), free_upgrade=is_fu, charged_index=charged,
-            blocks=[dict(o_od[i].block.ref(), eye="od"), dict(o_os[i].block.ref(), eye="os")],
-            eye_prices={"od": p_od, "os": p_os}))
+    rec = _pair_option(catalog, target, o_od, o_os, True, C.LABEL_RECOMMENDED)
+    priced = {}
+    for i in common:
+        opt = rec if i == target else _pair_option(catalog, i, o_od, o_os, False, "")
+        if opt.index not in priced or opt.price < priced[opt.index].price or i == target:
+            priced[opt.index] = opt
+    # R6: folded = other indexes both eyes can buy whose range holds m for an
+    # eye (Available, or a Recommended row that lost on price).
+    folded = []
+    for i in common:
+        if line.code not in (cfg.get("folded_lines") or []):
+            break                     # R6 / deck slides 14-18: other indexes are Value Lens only
+        if i == target or not (o_od[i].label or o_os[i].label):
+            continue
+        labels = {o_od[i].label, o_os[i].label}
+        lab = C.LABEL_RECOMMENDED if labels & set(RECOMMENDABLE) else C.LABEL_AVAILABLE
+        opt = _pair_option(catalog, i, o_od, o_os, False, lab)
+        if opt.index == rec.index:
+            continue
+        folded.append(opt)
     return Card(line=line.code, display_name=line.display_name, description=line.description,
-                recommended_index=target, options=options, fallback=fallback)
+                recommended_index=rec.index, options=[rec] + folded, fallback=fallback, priced=priced)
+
+
+def _add_coating_deltas(catalog, cfg, line, eyes, sel, card):
+    """R7: price difference of each shown index with Blue Light Filtering
+    (same line, index and cylinder band) — shown at the coating step."""
+    if sel.coating != "N" or sel.tint in ("POLARIZED", "MIRRORED"):
+        return
+    blue = Selection(lens_type=sel.lens_type, tint=sel.tint, color=sel.color, depth=sel.depth, coating="BLUE")
+    per_eye = _per_eye(catalog, cfg, line, eyes, blue)
+    o_od, o_os = per_eye["od"][1], per_eye["os"][1]
+    for opt in card.options:
+        i = opt.charged_index
+        if i in o_od and i in o_os:
+            opt.coating_deltas["BLUE"] = max(o_od[i].price, o_os[i].price) - opt.price
 
 
 @dataclass
@@ -459,8 +610,8 @@ def over_max_cyl(cfg, od, os_):
     return abs(Q(od.cyl or 0)) > lim or abs(Q(os_.cyl or 0)) > lim
 
 
-def quote(catalog, cfg, category, od, os_, sel):
-    """Cards (one per line that can make this pair), §1.3–1.4."""
+def quote(catalog, cfg, category, od, os_, sel, coating_deltas=True):
+    """Cards (one per line that can make this pair), R4-R7."""
     if category not in (SV, BIFOCAL, PROGRESSIVE, NON_RX):
         raise SelectionError("use quote_reader for READERS")
     validate_selection(sel)
@@ -472,41 +623,42 @@ def quote(catalog, cfg, category, od, os_, sel):
     for line in catalog.lines:
         card = _card_for_line(catalog, cfg, line, eyes, sel)
         if card is not None:
+            if coating_deltas:
+                _add_coating_deltas(catalog, cfg, line.code, eyes, sel, card)
             q.cards.append(card)
     return q
 
 
-# ── Readers (§1.6) ───────────────────────────────────────────────────────────
+# ── Readers ──────────────────────────────────────────────────────────────────
 
 def reader_powers(cfg):
     return C.power_steps(cfg["reader_min"], cfg["reader_max"], cfg["reader_step"])
 
 
 def quote_reader(catalog, cfg, power):
-    """[{coating, label, price, index, charged_index, block}] for one power.
-    S=+power, C=0 on the farsighted table of cfg.reader_line; index picked by
-    §1.2 and not shown to the customer."""
+    """[{line, display_name, coating, label, price, index, charged_index,
+    rationale, block}] for one power: S=+power, C=0 on the farsighted table
+    of every active line (Edward 2026-11-29: Readers show Conant too),
+    index picked by R4 and shown as the lens description."""
     power = Q(power)
     if power not in reader_powers(cfg):
         raise SelectionError(f"reader power must be one of {', '.join('+' + str(p) for p in reader_powers(cfg))}")
-    line = catalog.line_by_code.get(cfg["reader_line"])
-    out = []
-    if line is None:
-        return out
     eye = PricingEye(sph=power, cyl=Decimal("0"), axis=None, s=power, c=Decimal("0.00"), m=power,
                      rx_type=cfg.get("reader_rx_type", "SV_FAR"))
-    for coat in cfg["reader_coatings"]:
-        sel = Selection(lens_type=cfg.get("reader_lens_type", "CLEAR"), coating=coat["code"])
-        blocks = product_blocks(catalog, cfg, line.code, eye.rx_type, sel)
-        opts = eye_options(blocks, eye, cfg)
-        rec = eye_recommendation(blocks, opts, eye)
-        if rec is None:
-            continue
-        fu = free_upgrade(opts)
-        charged = next((s for s, d in fu.items() if d == rec), rec)
-        out.append({"coating": coat["code"], "label": coat["label"], "line": line.code,
-                    "price": effective_price(opts, fu, rec), "index": rec, "charged_index": charged,
-                    "block": opts[rec].block.ref()})
+    out = []
+    for line in catalog.lines:
+        for coat in cfg["reader_coatings"]:
+            sel = Selection(lens_type=cfg.get("reader_lens_type", "CLEAR"), coating=coat["code"])
+            blocks = product_blocks(catalog, cfg, line.code, eye.rx_type, sel)
+            opts = eye_options(blocks, eye, cfg)
+            rec = eye_recommendation(blocks, opts, eye)
+            if rec is None:
+                continue
+            o = opts[rec[0]]
+            out.append({"coating": coat["code"], "label": coat["label"], "line": line.code,
+                        "display_name": line.display_name, "price": o.price, "index": o.delivered,
+                        "charged_index": o.index, "rationale": o.rationale or o.block.rationale,
+                        "block": o.block.ref()})
     return out
 
 
