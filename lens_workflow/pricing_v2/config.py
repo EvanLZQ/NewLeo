@@ -6,20 +6,29 @@ for the common switches, and its `overrides` JSON for anything else in
 DEFAULTS (same keys). Nothing in engine.py hard-codes a price, an index
 bracket or a colour list; it reads them from the dict `get_config()` returns.
 
-Business decisions recorded here (see /impl/QUESTIONS.md for open ones):
+Business decisions recorded here:
 
 * enforce_limitation=True   — boss, written answer Q3 (2026-11-15): the
-  Limitation S / C columns override the grid. A global switch because the
+  Limitation columns override the prices. A global switch because the
   boss may drop limitations later (meeting, not decided).
-* reader_line="economic", reader_coatings Clear + Blue Light — default for
-  boss question 1 (round 3), not yet answered.
-* reader range +0.25..+4.50 step 0.25 — written answer R2-5.
-* gradient_ignore_dedicated_depths=[80] — default for boss question 3
-  (round 3): an 80% gray/brown *gradient* is priced from the general
-  "Sun & Tint Colors" block (39.95 at Economic SV 1.50), not from the
-  separately priced 80% gray/brown stock-lens block (9.95). Set to [] to
-  price gradients exactly like solid tints.
-* add range +0.75..+3.50 step 0.25, bifocal/progressive only — P1.
+* Readers: every active line quotes (Edward 2026-11-29), Clear + Blue
+  Light; range +0.25..+4.50 step 0.25 — written answer R2-5. `reader_line`
+  only prices old cart items saved without a line.
+* ADD per category (boss files 2026-11-29 + written answer P1): bifocal
+  +1.00..+3.50 (no line prices below 1.00, E!D153 / P!D47), progressive
+  +0.75..+3.50; each price row's own ADD range (Limitation C) is checked too.
+  The typed add_min / add_max settings, when filled, narrow every category.
+* gradient_ignore_dedicated_depths=[] — gradients use the same blocks as
+  solid tints (boss deck slide 40: gradient price = Sun/Tint price).
+* stock_quarter_rule — boss 2026-11-29 on the 80% gray/brown stock-lens rows
+  (E!99-109): "只要出现 25 度，不论是球镜或是柱镜，一律按定制片的价格，就是柱镜的
+  下一档". An eye whose |S'| or |C'| (minus-cylinder form) is exactly 0.25
+  pays the next cylinder band; rows already in a later band are unchanged.
+  mode "quarter_step" would instead trigger on any power ending .25/.75.
+* gradient_80gb_always_custom=False — an 80% gray/brown gradient follows the
+  same rule as solid (slide 40). True: gradients always pay the custom
+  (next band) price. Pending Edward.
+* Line names "Value Lens" / "Conant Lens" live in LensLine (seed 0017).
 """
 import copy
 from decimal import Decimal
@@ -28,12 +37,15 @@ DEFAULTS = {
     # ── switches ────────────────────────────────────────────────────────────
     "enforce_limitation": True,
     "max_cyl": "6.00",
-    # How many indexes to show on each side of the recommended one (R2-9).
-    "neighbor_count": 1,
+    # Lines whose card lists "Other available lenses" (deck slides 14-18:
+    # only Value Lens indexes are folded under the two recommendations).
+    "folded_lines": ["economic"],
 
-    # ── ADD (bifocal / progressive prescription entry only; never priced) ──
-    "add_min": "0.75",
-    "add_max": "3.50",
+    # ── ADD (bifocal / progressive only; never decides the index) ──────────
+    "add_ranges": {
+        "BIFOCAL": {"min": "1.00", "max": "3.50"},
+        "PROGRESSIVE": {"min": "0.75", "max": "3.50"},
+    },
     "add_step": "0.25",
     "add_required_categories": ["BIFOCAL", "PROGRESSIVE"],
 
@@ -41,6 +53,7 @@ DEFAULTS = {
     "reader_min": "0.25",
     "reader_max": "4.50",
     "reader_step": "0.25",
+    # Line for Readers cart items saved before every line quoted Readers.
     "reader_line": "economic",
     "reader_rx_type": "SV_FAR",
     "reader_lens_type": "CLEAR",
@@ -52,9 +65,17 @@ DEFAULTS = {
     # ── Gradient ───────────────────────────────────────────────────────────
     "gradient_enabled": True,
     # Depths at which a gradient does NOT use a separately priced colour
-    # block (e.g. Economic 80% gray/brown stock lens) and uses the general
-    # colour block instead. [] = gradient priced exactly like solid.
-    "gradient_ignore_dedicated_depths": [80],
+    # block and uses the general colour block instead. [] = like solid.
+    "gradient_ignore_dedicated_depths": [],
+    # True: an 80% gray/brown gradient on a stock-lens row always pays the
+    # custom price (next cylinder band), whatever the prescription.
+    "gradient_80gb_always_custom": False,
+
+    # ── 80% gray/brown stock lenses (E!99-109, boss 2026-11-29) ───────────
+    # mode "exact": |S'| or |C'| equal to one of trigger_abs triggers;
+    # mode "quarter_step": any |S'| or |C'| ending in .25 / .75 triggers.
+    "stock_quarter_rule": {"enabled": True, "mode": "exact", "trigger_abs": ["0.25"],
+                           "from_band": 0, "to_band": 1},
 
     # ── Sheet vocabulary → codes ───────────────────────────────────────────
     "rx_types": {
@@ -76,27 +97,49 @@ DEFAULTS = {
         "gray, brown": ["gray", "brown"],
         "pink, purple, blue": ["pink", "purple", "blue"],
         "sun & tint colors": ["gray", "brown", "green", "red", "blue", "yellow", "purple"],
+        # Economic SV nearsighted (E!J82): 80% gray / brown are priced in
+        # their own blocks (E!99-117), see color_group_exclusions.
+        "sun & tint colors except 80% gray and brown": ["gray", "brown", "green", "red", "blue", "yellow",
+                                                        "purple"],
+        "gray": ["gray"],
+        "brown": ["brown"],
+        "gray, brown, pink": ["gray", "brown", "pink"],
+        "gray, brown, blue": ["gray", "brown", "blue"],
         # Polarized "Gray, Brown, Green" = Black Gray, Brown, Gray Green, plus
         # Night Vision Yellow at the same price (R2-4(b), Q10=B).
         "gray, brown, green": ["night-vision-yellow", "gray-green", "black-gray", "brown"],
+        "gray, brown, green, yellow": ["night-vision-yellow", "gray-green", "black-gray", "brown"],
         # Mirrored = the polarized swatch card minus its first four (R2-4(a)).
         "polarized colors": ["rv-green", "rv-red", "rv-purple", "white-mercury",
                              "rose-gold", "yellow-gold", "blue", "ice-blue"],
     },
-    "generic_color_groups": ["sun & tint colors"],
+    # "<colour text>|<coating code>": colour codes when the same text means
+    # different swatches per coating. Premium P!41-44 "Polarized Colors" with
+    # coating Polarized = the polarized card (the Economic text for the same
+    # lenses is "Gray, Brown, Green"); with Mirrored it is the mirrored card.
+    "color_groups_by_coating": {
+        "polarized colors|POLARIZED": ["night-vision-yellow", "gray-green", "black-gray", "brown"],
+    },
+    "generic_color_groups": ["sun & tint colors", "sun & tint colors except 80% gray and brown"],
+    # {colour text: {depth: [colour codes not sold from this group]}}
+    "color_group_exclusions": {
+        "sun & tint colors except 80% gray and brown": {"80": ["gray", "brown"]},
+    },
 
     # ── Storefront vocabulary ──────────────────────────────────────────────
     "categories": [
         {"code": "SINGLE_VISION", "label": "Single Vision", "rx_required": True,
-         "description": "Distance or reading. We work out near- or far-sighted from your prescription."},
+         "description": "Lenses with one power, for distance or near prescription correction."},
         {"code": "BIFOCAL", "label": "Bifocal", "rx_required": True,
-         "description": "Two viewing areas with a visible line."},
+         "description": "Two powers in one lens: far vision on top, reading at the bottom."},
         {"code": "PROGRESSIVE", "label": "Progressive", "rx_required": True,
-         "description": "Distance to near with no visible line."},
+         "description": "Smooth multi-focus lenses for distance, intermediate and near vision, "
+                        "no visible lines."},
         {"code": "READERS", "label": "Readers", "rx_required": False,
-         "description": "Ready-made reading glasses: pick a magnification."},
+         "description": "Prescription or custom single-vision lenses made specifically for close "
+                        "reading work."},
         {"code": "NON_RX", "label": "Non-prescription", "rx_required": False,
-         "description": "Plano lenses with no correction."},
+         "description": "Fashion, blue-light and plain glasses, no custom refractive correction."},
     ],
     "lens_type_labels": {
         "CLEAR": "Clear", "PHOTOCHROMIC": "Light-responsive (Photochromic)", "SUN": "Sun / Tint",
@@ -131,9 +174,12 @@ DEFAULTS = {
 LABEL_RECOMMENDED = "RECOMMENDED"
 LABEL_AVAILABLE = "AVAILABLE"
 LABEL_FREE_UPGRADE = "FREE_UPGRADE"
+# "Recommended when 1.74 not available" (Economic E!14 …): Recommended for an
+# eye that cannot have the named index, otherwise Available.
+LABEL_RECOMMENDED_IF_UNAVAILABLE = "RECOMMENDED_IF_UNAVAILABLE"
 
 TYPED_FIELDS = (
-    "enforce_limitation", "max_cyl", "neighbor_count",
+    "enforce_limitation", "max_cyl",
     "add_min", "add_max", "add_step",
     "reader_min", "reader_max", "reader_step", "reader_line", "reader_coatings",
     "gradient_ignore_dedicated_depths",
@@ -167,6 +213,22 @@ def get_config():
     """Current configuration (defaults merged with the settings row)."""
     from lens_workflow.models import LensPricingSettings
     return merge(DEFAULTS, LensPricingSettings.load())
+
+
+def add_range(cfg, category):
+    """(min, max, step) Decimals for one category, or None when it takes no
+    ADD. The typed settings add_min / add_max (blank by default) narrow it."""
+    if category not in cfg.get("add_required_categories", []):
+        return None
+    r = (cfg.get("add_ranges") or {}).get(category)
+    if not r:
+        return None
+    lo, hi = dec(r["min"]), dec(r["max"])
+    if cfg.get("add_min") not in (None, ""):
+        lo = max(lo, dec(cfg["add_min"]))
+    if cfg.get("add_max") not in (None, ""):
+        hi = min(hi, dec(cfg["add_max"]))
+    return lo, hi, dec(cfg.get("add_step") or "0.25")
 
 
 def dec(value):
