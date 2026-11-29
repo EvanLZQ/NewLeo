@@ -25,7 +25,7 @@ class LensUnavailable(Exception):
 
 REASON_NO_TABLE = "Lens prices are being updated. Please try again in a few minutes."
 REASON_NEED_RX = "A prescription is required to price this lens"
-REASON_ADD = "ADD must be between +{lo} and +{hi} for bifocal and progressive lenses"
+REASON_ADD = "ADD must be between +{lo} and +{hi} for {kind} lenses"
 REASON_GONE = "This lens option is no longer available for this prescription. Please choose your lenses again."
 
 
@@ -49,7 +49,9 @@ def selection_from_json(data):
             raise E.SelectionError("power is required for READERS")
         if not data.get("coating"):
             raise E.SelectionError("coating is required for READERS")
-        return cat, None, {"power": E.Q(data["power"]), "coating": data["coating"]}
+        # Items saved before every line quoted Readers carry no line.
+        return cat, None, {"power": E.Q(data["power"]), "coating": data["coating"],
+                           "line": data.get("line") or ""}
     depth = data.get("depth")
     sel = E.Selection(
         lens_type=data.get("lens_type") or "", tint=data.get("tint") or "",
@@ -62,19 +64,25 @@ def selection_from_json(data):
 
 
 def eyes_from_prescription(rx):
-    od = E.EyeRx(_d(rx.sphere_r), _d(rx.cylinder_r), int(rx.axis_r) if rx.axis_r is not None else None)
-    os_ = E.EyeRx(_d(rx.sphere_l), _d(rx.cylinder_l), int(rx.axis_l) if rx.axis_l is not None else None)
+    add_r, add_l = getattr(rx, "add_r", None), getattr(rx, "add_l", None)
+    od = E.EyeRx(_d(rx.sphere_r), _d(rx.cylinder_r), int(rx.axis_r) if rx.axis_r is not None else None,
+                 _d(add_r) if add_r not in (None, "") else None)
+    os_ = E.EyeRx(_d(rx.sphere_l), _d(rx.cylinder_l), int(rx.axis_l) if rx.axis_l is not None else None,
+                  _d(add_l) if add_l not in (None, "") else None)
     return od, os_
 
 
 def check_add(cfg, category, add_r, add_l):
-    if category not in cfg.get("add_required_categories", []):
+    """Both eyes need an ADD inside the category range (bifocal +1.00..+3.50,
+    progressive +0.75..+3.50 by default); None when fine."""
+    rng = C.add_range(cfg, category)
+    if rng is None:
         return None
-    lo, hi, step = Decimal(cfg["add_min"]), Decimal(cfg["add_max"]), Decimal(cfg["add_step"])
+    lo, hi, step = rng
     for v in (add_r, add_l):
         v = _d(v)
         if v < lo or v > hi or ((v - lo) % step) != 0:
-            return REASON_ADD.format(lo=cfg["add_min"], hi=cfg["add_max"])
+            return REASON_ADD.format(lo=f"{lo:.2f}", hi=f"{hi:.2f}", kind=category.lower())
     return None
 
 
@@ -106,11 +114,12 @@ def price(complete_set):
             opts = E.quote_reader(catalog, cfg, extra["power"])
         except E.SelectionError as exc:
             raise LensUnavailable(str(exc))
-        hit = next((o for o in opts if o["coating"] == extra["coating"]), None)
+        want_line = extra["line"] or cfg.get("reader_line", "economic")
+        hit = next((o for o in opts if o["coating"] == extra["coating"] and o["line"] == want_line), None)
         if hit is None:
             raise LensUnavailable(REASON_GONE)
         unit = hit["price"]
-        label = f"Readers +{extra['power']} / {hit['label']}"
+        label = f"Readers +{extra['power']} / {hit['display_name']} · Index {hit['index']} / {hit['label']}"
         snapshot = {"category": category, "line": hit["line"], "index": str(hit["index"]),
                     "charged_index": str(hit["charged_index"]), "unit_price": str(unit),
                     "blocks": [hit["block"]], "power": str(extra["power"]), "coating": hit["coating"]}
@@ -126,7 +135,7 @@ def price(complete_set):
             od, os_ = eyes_from_prescription(rx)
         else:
             od, os_ = E.EyeRx(), E.EyeRx()
-        q = E.quote(catalog, cfg, category, od, os_, sel)
+        q = E.quote(catalog, cfg, category, od, os_, sel, coating_deltas=False)
         if q.blocked_reason:
             raise LensUnavailable(q.blocked_reason)
         card = q.card(extra["line"])
@@ -134,7 +143,7 @@ def price(complete_set):
         if opt is None:
             raise LensUnavailable(REASON_GONE if q.cards else E.REASON_NO_RX)
         unit = opt.price
-        bits = [card.display_name, f"index {opt.index}"]
+        bits = [f"{card.display_name} · Index {opt.index}"]
         bits.append(cfg["lens_type_labels"].get(sel.lens_type, sel.lens_type))
         if sel.tint:
             bits.append(cfg["tint_labels"].get(sel.tint, sel.tint))
@@ -145,14 +154,15 @@ def price(complete_set):
         if sel.coating == "BLUE":
             bits.append(cfg["coating_labels"]["BLUE"])
         if opt.free_upgrade:
-            bits.append(f"free upgrade from {opt.charged_index}")
+            bits[0] += f" (free upgrade from {opt.charged_index})"
         label = " / ".join(bits)
         snapshot = {"category": category, "line": card.line, "index": str(opt.index),
                     "charged_index": str(opt.charged_index), "free_upgrade": opt.free_upgrade,
                     "unit_price": str(unit), "blocks": opt.blocks,
                     "eye_prices": {k: str(v) for k, v in opt.eye_prices.items()},
                     "recommended_index": str(card.recommended_index),
-                    "selection": sel.as_dict(), "material": opt.material}
+                    "selection": sel.as_dict(), "material": opt.material,
+                    "custom_price": opt.custom}
         pricing_rx = {k: v.as_dict() for k, v in q.eyes.items()}
         line_code = card.line
 

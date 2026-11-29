@@ -21,6 +21,11 @@ def selection_labels(sel, cfg=None):
                     sel.get("coating"))
         out["function_path"] = coat
         bits += [out["reader_strength"], coat]
+        if sel.get("line"):
+            from lens_workflow.models import LensLine
+            ln = LensLine.objects.filter(code=sel["line"]).first()
+            out["index_option"] = ln.display_name if ln else sel["line"]
+            bits.append(out["index_option"])
     else:
         out["function_path"] = cfg["lens_type_labels"].get(sel.get("lens_type"), sel.get("lens_type"))
         bits.append(out["function_path"])
@@ -40,7 +45,7 @@ def selection_labels(sel, cfg=None):
         if line:
             from lens_workflow.models import LensLine
             ln = LensLine.objects.filter(code=line).first()
-            out["index_option"] = f"{ln.display_name if ln else line} {sel.get('index')}"
+            out["index_option"] = f"{ln.display_name if ln else line} · Index {sel.get('index')}"
             bits.append(out["index_option"])
     out["summary"] = " / ".join(str(b) for b in bits if b)
     return out

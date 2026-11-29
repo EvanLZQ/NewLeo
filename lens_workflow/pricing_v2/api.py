@@ -43,8 +43,9 @@ def _eye(d, side):
         axis = int(Decimal(str(axis))) if axis not in (None, "") else None
     except (InvalidOperation, ValueError):
         raise E.SelectionError(f"{side}.axis must be a number")
-    return E.EyeRx(_num(d.get("sph"), f"{side}.sph"), _num(d.get("cyl"), f"{side}.cyl"), axis), \
-        _num(d.get("add"), f"{side}.add")
+    add = _num(d.get("add"), f"{side}.add")
+    return E.EyeRx(_num(d.get("sph"), f"{side}.sph"), _num(d.get("cyl"), f"{side}.cyl"), axis,
+                   add if d.get("add") not in (None, "") else None), add
 
 
 def _rx(data, cfg):
@@ -77,6 +78,15 @@ def _swatch(cfg, sel_tint, color, depth):
     return pattern.format(color=alias, depth=depth or 50)
 
 
+def _add_union(cfg):
+    ranges = [C.add_range(cfg, c) for c in cfg["add_required_categories"]]
+    ranges = [r for r in ranges if r]
+    if not ranges:
+        return None
+    return {"min": f"{min(r[0] for r in ranges):.2f}", "max": f"{max(r[1] for r in ranges):.2f}",
+            "step": f"{ranges[0][2]:.2f}", "required_for": cfg["add_required_categories"]}
+
+
 class ConfigView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
@@ -88,8 +98,12 @@ class ConfigView(APIView):
             "pricing_active": v is not None,
             "price_version": {"id": v.pk, "label": v.label} if v else None,
             "categories": cfg["categories"],
-            "add": {"min": cfg["add_min"], "max": cfg["add_max"], "step": cfg["add_step"],
-                    "required_for": cfg["add_required_categories"]},
+            # add: the widest range (for one shared prescription form); add_ranges:
+            # per category, checked again when pricing.
+            "add": _add_union(cfg),
+            "add_ranges": {cat_code: {"min": f"{r[0]:.2f}", "max": f"{r[1]:.2f}", "step": f"{r[2]:.2f}"}
+                           for cat_code in cfg["add_required_categories"]
+                           for r in [C.add_range(cfg, cat_code)] if r},
             "readers": {"min": cfg["reader_min"], "max": cfg["reader_max"], "step": cfg["reader_step"],
                         "powers": [str(p) for p in E.reader_powers(cfg)],
                         "coatings": cfg["reader_coatings"]},
@@ -178,5 +192,7 @@ class ReaderQuoteView(APIView):
         return Response({
             "price_version": v.pk, "power": str(E.Q(request.data.get("power"))),
             "options": [{"coating": o["coating"], "label": o["label"], "price": str(o["price"]),
-                         "line": o["line"]} for o in opts],
+                         "line": o["line"], "display_name": o["display_name"], "index": str(o["index"]),
+                         "charged_index": str(o["charged_index"]), "rationale": o["rationale"]}
+                        for o in opts],
         })
