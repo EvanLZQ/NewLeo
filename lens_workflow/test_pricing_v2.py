@@ -56,7 +56,7 @@ def catalog(overrides=None):
     r = parsed(overrides)
     assert r.ok, [str(p) for p in r.errors]
     return E.Catalog([E.block_from_parsed(b, i) for i, b in enumerate(r.blocks)],
-                     [E.Line("economic", "Value Lens", 10), E.Line("premium", "Conant Lens", 20)])
+                     [E.Line("premium", "Conant Lens", 10), E.Line("economic", "Value Lens", 20)])
 
 
 def eye(s, c="0", axis=None, add=None):
@@ -243,7 +243,7 @@ class EngineTests(SimpleTestCase):
 
     def test_ex6_progressive_two_recommended_cheapest_and_free_upgrade(self):
         q = self.q(E.PROGRESSIVE, eye("-0.75", "-0.25", add="1.50"))
-        self.assertEqual(opts(q, "economic"), [("1.50", "34.95", "RECOMMENDED"), ("1.56", "39.95", "RECOMMENDED"),
+        self.assertEqual(opts(q, "economic"), [("1.50", "34.95", "RECOMMENDED"), ("1.56", "39.95", "AVAILABLE"),
                                                ("1.60", "64.95", "AVAILABLE")])        # E!O192, O195, O198
         prem = q.card("premium").recommended
         self.assertEqual((str(prem.index), str(prem.charged_index), str(prem.price), prem.free_upgrade),
@@ -285,6 +285,7 @@ class EngineTests(SimpleTestCase):
         self.assertEqual((str(c.recommended.index), str(c.recommended.price)), ("1.67", "19.95"))
         self.assertEqual({k: str(v) for k, v in c.recommended.eye_prices.items()}, {"od": "19.95", "os": "19.95"})
         self.assertEqual([str(o.index) for o in c.folded], ["1.56", "1.60", "1.74"])
+        self.assertEqual({o.label for o in c.folded}, {"AVAILABLE"})   # the other eye's 1.56 is not "Recommended"
         self.assertEqual(opts(q, "premium"), [("1.67", "34.95", "RECOMMENDED")])     # Conant: no folded list
 
     def test_one_near_one_far_equal_meridian(self):
@@ -335,11 +336,11 @@ class EngineTests(SimpleTestCase):
     def test_readers_both_lines(self):
         o = E.quote_reader(self.cat, self.cfg, "2.50")
         self.assertEqual([(x["line"], x["coating"], str(x["index"]), str(x["price"])) for x in o],
-                         [("economic", "N", "1.60", "9.95"), ("economic", "BLUE", "1.60", "14.95"),
-                          ("premium", "N", "1.60", "34.95"), ("premium", "BLUE", "1.60", "44.95")])
+                         [("premium", "N", "1.60", "34.95"), ("premium", "BLUE", "1.60", "44.95"),
+                          ("economic", "N", "1.60", "9.95"), ("economic", "BLUE", "1.60", "14.95")])
         o = E.quote_reader(self.cat, self.cfg, "4.50")
         self.assertEqual([(x["line"], str(x["index"])) for x in o if x["coating"] == "N"],
-                         [("economic", "1.67"), ("premium", "1.67")])
+                         [("premium", "1.67"), ("economic", "1.67")])
         with self.assertRaises(E.SelectionError):
             E.quote_reader(self.cat, self.cfg, "5.00")
 
@@ -439,7 +440,7 @@ class _Imported(TestCase):
 class ImporterTests(_Imported):
     def test_seed_lines(self):
         self.assertEqual(list(LensLine.objects.values_list("code", "display_name", "sheet_name")),
-                         [("economic", "Value Lens", "Economic Final"), ("premium", "Conant Lens", "Premium Final")])
+                         [("premium", "Conant Lens", "Premium Final"), ("economic", "Value Lens", "Economic Final")])
 
     def test_import_creates_active_version(self):
         self.v1.refresh_from_db()
@@ -533,14 +534,15 @@ class ApiTests(_Imported):
         self.assertEqual(r.data["add"]["min"], "0.75")
         self.assertEqual(r.data["add_ranges"], {"BIFOCAL": {"min": "1.00", "max": "3.50", "step": "0.25"},
                                                 "PROGRESSIVE": {"min": "0.75", "max": "3.50", "step": "0.25"}})
-        self.assertEqual([x["display_name"] for x in r.data["lines"]], ["Value Lens", "Conant Lens"])
+        self.assertEqual([x["display_name"] for x in r.data["lines"]], ["Conant Lens", "Value Lens"])    # Conant first (deck slides 14-18)
 
     def test_quote_shape(self):
         rx = {"category": "SINGLE_VISION", "od": {"sph": "-3.00", "cyl": "-1.50"},
               "os": {"sph": "-3.00", "cyl": "-1.50"}, "selection": {"lens_type": "CLEAR", "coating": "N"}}
         r = self.post("quote", rx)
         self.assertEqual(r.status_code, 200, r.data)
-        econ = r.data["cards"][0]
+        self.assertEqual([c["line"] for c in r.data["cards"]], ["premium", "economic"])
+        econ = r.data["cards"][1]
         self.assertEqual((econ["display_name"], econ["recommended"]["index"], econ["recommended"]["price"]),
                          ("Value Lens", "1.67", "19.95"))
         self.assertTrue(econ["recommended"]["rationale"].startswith("Our ultra"))
@@ -548,7 +550,7 @@ class ApiTests(_Imported):
                                                                               ("1.74", "AVAILABLE")])
         self.assertEqual(econ["recommended"]["coating_deltas"], {"BLUE": "5.00"})
         self.assertEqual(len(econ["options"]), 3)            # old field kept: recommended + folded
-        self.assertEqual(r.data["cards"][1]["folded"], [])    # Conant: one option only
+        self.assertEqual(r.data["cards"][0]["folded"], [])    # Conant: one option only
 
     def test_add_validation(self):
         base = {"selection": {"lens_type": "CLEAR"}}
@@ -567,9 +569,9 @@ class ApiTests(_Imported):
         r = self.post("reader-quote", {"power": "2.25"})
         self.assertEqual(r.status_code, 200)
         self.assertEqual([(o["display_name"], o["label"], o["index"], o["price"]) for o in r.data["options"]],
-                         [("Value Lens", "Clear", "1.60", "9.95"), ("Value Lens", "Blue Light Filtering", "1.60", "14.95"),
-                          ("Conant Lens", "Clear", "1.60", "34.95"),
-                          ("Conant Lens", "Blue Light Filtering", "1.60", "44.95")])
+                         [("Conant Lens", "Clear", "1.60", "34.95"),
+                          ("Conant Lens", "Blue Light Filtering", "1.60", "44.95"),
+                          ("Value Lens", "Clear", "1.60", "9.95"), ("Value Lens", "Blue Light Filtering", "1.60", "14.95")])
 
     def test_unavailable_and_max_cyl(self):
         r = self.post("quote", {"category": "BIFOCAL", "od": {"sph": "-4.50", "cyl": "-0.50", "add": "2"},

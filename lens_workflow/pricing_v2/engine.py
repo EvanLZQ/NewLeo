@@ -550,9 +550,9 @@ def _card_for_line(catalog, cfg, line, eyes, sel):
             break                     # R6 / deck slides 14-18: other indexes are Value Lens only
         if i == target or not (o_od[i].label or o_os[i].label):
             continue
-        labels = {o_od[i].label, o_os[i].label}
-        lab = C.LABEL_RECOMMENDED if labels & set(RECOMMENDABLE) else C.LABEL_AVAILABLE
-        opt = _pair_option(catalog, i, o_od, o_os, False, lab)
+        # One Recommended per line (deck slide 40): a Recommended row that lost
+        # on price, or the other eye's recommendation, is shown as Available.
+        opt = _pair_option(catalog, i, o_od, o_os, False, C.LABEL_AVAILABLE)
         if opt.index == rec.index:
             continue
         folded.append(opt)
