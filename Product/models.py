@@ -3,6 +3,8 @@ from django.core.validators import MinValueValidator, MaxValueValidator
 from django.conf import settings
 from django.utils.safestring import mark_safe
 
+from .highlights import validate_highlights
+
 __all__ = ['ProductTag', 'ProductInstance', 'ProductPromotion',
            'ProductInfo', 'ProductReview', 'ProductImage', 'ProductColorImg']
 
@@ -37,6 +39,11 @@ class ProductInfo(models.Model):
                                    choices=[('Full-Rim', 'Full-Rim'), ('Semi-Rimless', 'Semi-Rimless'), ('Rimless', 'Rimless')])
     pd_upper_range = models.IntegerField(default=80)
     pd_lower_range = models.IntegerField(default=30)
+    # Optional selling points for the product page ("Inside the frame" cards).
+    # [] = none; the storefront then hides the highlight cards.
+    highlights = models.JSONField(
+        default=list, blank=True, validators=[validate_highlights],
+        help_text='Selling points shown as cards on the product page. One per line: "Title | short text".')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -155,20 +162,69 @@ class ProductImage(models.Model):
 
 
 class ProductReview(models.Model):
+    """A customer review of a product model (ProductInfo).
+
+    Moderated: only `status == approved` is public. `online` is kept in sync
+    with that (old code and the listing serializers read it) — see save().
+    Verified-buyer reviews are tied to the order item (CompleteSet) that made
+    the reviewer eligible; see Review/eligibility.py. Staff may still add
+    reviews by hand in admin (verified_buyer stays False for those).
+    """
+    STATUS_PENDING = 'pending'
+    STATUS_APPROVED = 'approved'
+    STATUS_REJECTED = 'rejected'
+    STATUS_CHOICES = [
+        (STATUS_PENDING, 'Pending'),
+        (STATUS_APPROVED, 'Approved'),
+        (STATUS_REJECTED, 'Rejected'),
+    ]
+
+    # Deprecated: superseded by moderated_by (copied over by migration 0015).
+    # Kept so the migration stays purely additive; not shown in admin.
     approved_by = models.ForeignKey(
-        settings.AUTH_USER_MODEL, blank=True, related_name='approvedby', on_delete=models.SET_NULL, null=True)
+        settings.AUTH_USER_MODEL, blank=True, related_name='approvedby', on_delete=models.SET_NULL, null=True,
+        editable=False)
     product = models.ForeignKey(
         'Product.ProductInfo', on_delete=models.CASCADE, related_name='productReview')
     customer = models.ForeignKey(
-        'Customer.CustomerInfo', on_delete=models.SET_NULL, related_name='productReview', null=True)
-    slug = models.SlugField(max_length=200, unique=True, null=True)
-    title = models.CharField(max_length=50)
+        'Customer.CustomerInfo', on_delete=models.SET_NULL, related_name='productReview', null=True, blank=True)
+    # The order and order item that qualified a verified-buyer review.
+    order = models.ForeignKey(
+        'Order.OrderInfo', on_delete=models.SET_NULL, null=True, blank=True, related_name='product_reviews')
+    order_item = models.ForeignKey(
+        'Order.CompleteSet', on_delete=models.SET_NULL, null=True, blank=True, related_name='product_reviews')
+    # Lower-cased buyer email (account username or the guest order's email).
+    # Identifies guest reviewers, who have no account.
+    reviewer_email = models.EmailField(blank=True, default='', db_index=True)
+    # Public name, e.g. "Edward L." — set when the review is submitted.
+    display_name = models.CharField(max_length=60, blank=True, default='')
+    verified_buyer = models.BooleanField(default=False)
+    slug = models.SlugField(max_length=200, unique=True, null=True, blank=True)
+    title = models.CharField(max_length=100)
     content = models.TextField(blank=True)
-    online = models.BooleanField(default=False)
+    online = models.BooleanField(default=False, editable=False)
     rating = models.IntegerField(
         validators=[MinValueValidator(1), MaxValueValidator(5)], default=5)
+    status = models.CharField(
+        max_length=10, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True)
+    rejection_reason = models.TextField(
+        blank=True, default='',
+        help_text='Required when rejecting. Shown to the customer in their account.')
+    moderated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='moderated_reviews')
+    moderated_at = models.DateTimeField(null=True, blank=True)
+    # Last time the customer created/edited it (created_at stays the first time).
+    submitted_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    def save(self, *args, **kwargs):
+        self.online = self.status == self.STATUS_APPROVED
+        update_fields = kwargs.get('update_fields')
+        if update_fields is not None and 'status' in update_fields:
+            kwargs['update_fields'] = set(update_fields) | {'online'}
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return self.title
@@ -177,6 +233,19 @@ class ProductReview(models.Model):
         db_table = 'ProductReview'
         verbose_name = 'Product Review'
         verbose_name_plural = 'Product Reviews'
+        ordering = ['-created_at']
+        constraints = [
+            # One verified review per account per product model...
+            models.UniqueConstraint(
+                fields=['product', 'customer'],
+                condition=models.Q(verified_buyer=True, customer__isnull=False),
+                name='uniq_verified_review_per_customer_product'),
+            # ...and per guest email per product model.
+            models.UniqueConstraint(
+                fields=['product', 'reviewer_email'],
+                condition=models.Q(verified_buyer=True, customer__isnull=True) & ~models.Q(reviewer_email=''),
+                name='uniq_verified_review_per_guest_email_product'),
+        ]
 
 
 class ProductTag(models.Model):

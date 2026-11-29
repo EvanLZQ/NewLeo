@@ -81,6 +81,21 @@ class OrderInfoAdmin(admin.ModelAdmin):
     date_hierarchy = 'created_at'
     ordering = ('-created_at',)
     inlines = [CompleteSetInline, OrderStatusEventInline]
+    actions = ['send_review_invite_now']
+
+    @admin.action(description='Send review invitation now (once per order)')
+    def send_review_invite_now(self, request, queryset):
+        # Same idempotent path as the cron command, just without the delay.
+        from Review.invites import send_invite_for_order
+        results = {}
+        for order in queryset:
+            result = send_invite_for_order(order)
+            results[result] = results.get(result, 0) + 1
+        labels = {'sent': 'sent', 'already': 'already invited', 'not-eligible': 'not paid + delivered',
+                  'failed': 'failed (see Review invitations)', 'busy': 'being sent by another run'}
+        summary = ', '.join(f'{n} {labels.get(k, k.replace("skipped:", "skipped: "))}'
+                            for k, n in results.items())
+        self.message_user(request, f'Review invitations: {summary}.')
 
 
 @admin.register(OrderPayment)

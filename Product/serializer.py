@@ -1,6 +1,7 @@
 from django.conf import settings
 from rest_framework import serializers
 from .models import *
+from .highlights import normalize_highlights
 
 __all__ = ['ProductSerializer', 'ProductInstanceSerializer',
            'ProductImageSerializer', 'ProductReviewSerializer', 'ProductPromotionSerializer',
@@ -25,16 +26,38 @@ def first_tryon_url(instance):
 
 
 class ProductReviewSerializer(serializers.ModelSerializer):
+    """Public (approved) review. No email, order or account data."""
+    author = serializers.SerializerMethodField()
+    variant = serializers.SerializerMethodField()
+
+    def get_author(self, obj):
+        return obj.display_name or ('Verified buyer' if obj.verified_buyer else 'Eyelovewear customer')
+
+    def get_variant(self, obj):
+        # Colour the reviewer bought (verified-buyer reviews only).
+        item = obj.order_item
+        return item.frame.color_display_name if item is not None and item.frame_id else None
+
     class Meta:
         model = ProductReview
         fields = [
+            'id',
             'slug',
             'title',
             'content',
             'online',
             'rating',
             'created_at',
+            'author',
+            'verified_buyer',
+            'variant',
         ]
+
+
+def approved_reviews(product):
+    """Only moderator-approved reviews are ever public."""
+    return (product.productReview.filter(status=ProductReview.STATUS_APPROVED)
+            .select_related('order_item__frame').order_by('-created_at'))
 
 
 class ProductPromotionSerializer(serializers.ModelSerializer):
@@ -202,6 +225,12 @@ class ProductTagSerializer(serializers.ModelSerializer):
 class ProductSerializer(serializers.ModelSerializer):
     productInstance = serializers.SerializerMethodField()
     productReview = serializers.SerializerMethodField()
+    # Optional selling points; always a clean list ([] = none, PDP hides the cards).
+    highlights = serializers.SerializerMethodField()
+
+    def get_highlights(self, obj):
+        return normalize_highlights(obj.highlights)
+
     productTag = ProductTagSerializer(many=True)
 
     def get_productInstance(self, obj):
@@ -210,15 +239,8 @@ class ProductSerializer(serializers.ModelSerializer):
         return serializer.data
 
     def get_productReview(self, obj):
-        # Was a plain ProductReviewSerializer(many=True) field — serialized
-        # every related row with no filter, which included reviews still
-        # pending moderation (online=False). Nothing on the frontend
-        # renders this today (the component that would is orphaned), but
-        # the API itself was already handing out unapproved review text
-        # to anyone, same bug class as productInstance's online filter
-        # above (which this mirrors).
-        reviews = obj.productReview.filter(online=True)
-        return ProductReviewSerializer(reviews, many=True).data
+        # Approved reviews only (pending/rejected text is never public).
+        return ProductReviewSerializer(approved_reviews(obj), many=True).data
 
     def to_representation(self, obj):
         rep = super().to_representation(obj)
@@ -265,6 +287,7 @@ class ProductSerializer(serializers.ModelSerializer):
             'frame_style',
             'pd_upper_range',
             'pd_lower_range',
+            'highlights',
             'productInstance',
             'productReview',
             'productTag'
@@ -274,6 +297,11 @@ class ProductSerializer(serializers.ModelSerializer):
 class TargetInstanceSerializer(serializers.ModelSerializer):
     productInstance = serializers.SerializerMethodField()
     productReview = serializers.SerializerMethodField()
+    # Optional selling points; always a clean list ([] = none, PDP hides the cards).
+    highlights = serializers.SerializerMethodField()
+
+    def get_highlights(self, obj):
+        return normalize_highlights(obj.highlights)
 
     def get_productInstance(self, obj):
         sku = self.context['sku']
@@ -282,9 +310,7 @@ class TargetInstanceSerializer(serializers.ModelSerializer):
         return [serializer.data]
 
     def get_productReview(self, obj):
-        # See ProductSerializer.get_productReview — same online=True fix.
-        reviews = obj.productReview.filter(online=True)
-        return ProductReviewSerializer(reviews, many=True).data
+        return ProductReviewSerializer(approved_reviews(obj), many=True).data
 
     def to_representation(self, obj):
         rep = super().to_representation(obj)
@@ -316,6 +342,7 @@ class TargetInstanceSerializer(serializers.ModelSerializer):
             'frame_style',
             'pd_upper_range',
             'pd_lower_range',
+            'highlights',
             'productInstance',
             'productReview',
         ]

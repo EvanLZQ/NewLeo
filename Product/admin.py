@@ -9,6 +9,38 @@ from django.utils.safestring import mark_safe  # 预览图片 HTML
 
 from .models import *
 from Product.services.product_importer import import_products_from_excel_and_zip
+from .highlights import (LINE_SEPARATOR, MAX_HIGHLIGHTS, format_highlight_lines,
+                         parse_highlight_lines)
+
+
+class HighlightsField(forms.CharField):
+    """Edits ProductInfo.highlights as plain lines: "Title | short text".
+
+    A plain JSON textarea would turn an empty box into null (and fail
+    validation); here an empty box simply means "no highlights" -> [].
+    """
+    widget = forms.Textarea(attrs={'rows': 6, 'cols': 80})
+
+    def prepare_value(self, value):
+        if isinstance(value, list):
+            return format_highlight_lines(value)
+        return value
+
+    def to_python(self, value):
+        return parse_highlight_lines(super().to_python(value))
+
+
+class ProductInfoAdminForm(forms.ModelForm):
+    highlights = HighlightsField(
+        required=False,
+        label='Highlights',
+        help_text=(f'Optional, up to {MAX_HIGHLIGHTS}. One per line: '
+                   f'<code>Title {LINE_SEPARATOR} short text</code>. '
+                   'Leave empty to hide the highlight cards on the product page.'))
+
+    class Meta:
+        model = ProductInfo
+        fields = '__all__'
 
 
 class ProductImportForm(forms.Form):  # 不落库的上传表单
@@ -82,6 +114,7 @@ class ProductInstanceAdmin(admin.ModelAdmin):
 
 class ProductInfoAdmin(admin.ModelAdmin):
     inlines = [ProductInstanceInline, ProductTagInline]  # 保留你原有 inline
+    form = ProductInfoAdminForm  # highlights 用一行一条的文本框编辑
 
     @admin.display(description="Model Number")
     def display_model_number(self, obj):
@@ -214,6 +247,6 @@ class ProductPromotionAdmin(admin.ModelAdmin):
 admin.site.register(ProductInfo, ProductInfoAdmin)
 admin.site.register(ProductPromotion, ProductPromotionAdmin)
 admin.site.register(ProductInstance, ProductInstanceAdmin)
-# admin.site.register(ProductReview)
+# ProductReview is registered in Review/admin.py (moderation).
 admin.site.register(ProductTag, ProductTagAdmin)
 admin.site.register(ProductColorImg, ProductColorImgAdmin)

@@ -1,0 +1,51 @@
+{% extends "admin/base_site.html" %}
+{% load i18n admin_urls %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">{% trans 'Home' %}</a>
+    &rsaquo; <a href="{% url 'admin:app_list' app_label=opts.app_label %}">{{ opts.app_config.verbose_name }}</a>
+    &rsaquo; <a href="{% url opts|admin_urlname:'changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+    &rsaquo; Reject reviews
+</div>
+{% endblock %}
+
+{% block content %}
+<div id="content-main" style="max-width:900px;">
+    <h1>Reject {{ reviews|length }} review{{ reviews|length|pluralize }}</h1>
+    <p>The customer will see the status <strong>Rejected</strong> and the reason below in <em>My Reviews</em>.
+       They can edit the review and send it again (it then goes back to <strong>Pending</strong>).</p>
+
+    <table style="width:100%;margin:16px 0;" class="table table-striped">
+        <thead><tr><th>Product</th><th>Rating</th><th>Title</th><th>Review</th><th>Status</th></tr></thead>
+        <tbody>
+        {% for r in reviews %}
+            <tr>
+                <td>{{ r.product.name|default:r.product.model_number }} ({{ r.product.model_number }})</td>
+                <td style="color:#A82168;white-space:nowrap">{{ r.rating }} / 5</td>
+                <td><strong>{{ r.title }}</strong></td>
+                <td>{{ r.content|truncatechars:160 }}</td>
+                <td>{{ r.get_status_display }}</td>
+            </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+
+    <form method="post">{% csrf_token %}
+        {% for r in reviews %}<input type="hidden" name="{{ action_checkbox_name }}" value="{{ r.pk }}">{% endfor %}
+        <input type="hidden" name="action" value="{{ action }}">
+        <input type="hidden" name="apply" value="1">
+        <div class="form-group">
+            <label for="id_rejection_reason"><strong>{{ form.rejection_reason.label }}</strong> <span style="color:#a3221f">*</span></label>
+            {% if form.rejection_reason.errors %}<div class="errornote">{{ form.rejection_reason.errors|join:" " }}</div>{% endif %}
+            <textarea name="rejection_reason" id="id_rejection_reason" rows="4" class="form-control" required
+                      minlength="5" maxlength="1000">{{ form.rejection_reason.value|default:"" }}</textarea>
+            <p class="help" style="color:#666;margin-top:6px">{{ form.rejection_reason.help_text }}</p>
+        </div>
+        <p style="margin-top:16px">
+            <button type="submit" class="btn btn-danger">Reject with this reason</button>
+            <a href="{% url opts|admin_urlname:'changelist' %}" class="btn btn-default" style="margin-left:8px">Cancel</a>
+        </p>
+    </form>
+</div>
+{% endblock %}
