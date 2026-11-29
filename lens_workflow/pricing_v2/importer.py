@@ -1,7 +1,11 @@
 """Versioned import of the lens price file.
 
-    dry_run(path, overrides)            check + report, nothing saved
-    import_file(path, overrides, ...)   save as a DRAFT version (+ report)
+    dry_run(data, filename, overrides)          check + report, nothing saved
+    import_file(data, filename, overrides, ...) save as a DRAFT version (+ report)
+
+`data` is the bytes of one .xlsx, or a list of bytes when the price comes
+as several files (v3: economic_final.xlsx + premium_final.xlsx); the
+filename is then the list of names joined with " + ".
     activate(version)                   DRAFT/ARCHIVED → ACTIVE, old ACTIVE → ARCHIVED
     rollback()                          re-activate the previously active version
 
@@ -51,12 +55,19 @@ def sheet_map():
     return {x.sheet_name.strip().lower(): x.code for x in LensLine.objects.all()}
 
 
+def _files(data):
+    return list(data) if isinstance(data, (list, tuple)) else [data]
+
+
 def _sha(data):
-    return hashlib.sha256(data).hexdigest()
+    files = _files(data)
+    if len(files) == 1:
+        return hashlib.sha256(files[0]).hexdigest()
+    return hashlib.sha256("".join(hashlib.sha256(f).hexdigest() for f in files).encode()).hexdigest()
 
 
 def parse_bytes(data, overrides):
-    return S.parse_workbook(io.BytesIO(data), sheet_map(), C.get_config(), overrides)
+    return S.parse_workbook([io.BytesIO(f) for f in _files(data)], sheet_map(), C.get_config(), overrides)
 
 
 # ── diff ─────────────────────────────────────────────────────────────────────
@@ -137,7 +148,7 @@ def build_report(result, filename, sha, overrides, against):
     by_line = defaultdict(lambda: {"blocks": 0, "priced_cells": 0})
     for b in result.blocks:
         by_line[b.line]["blocks"] += 1
-        by_line[b.line]["priced_cells"] += len(b.grid)
+        by_line[b.line]["priced_cells"] += len(b.grid)     # v3: priced (sphere range, cylinder band) pairs
     warn_kinds = Counter(w.message.split(":")[0].split("(")[0].strip()[:80] for w in result.warnings)
     d = diff(_db_map(against), _parsed_map(result)) if result.ok else None
     return {

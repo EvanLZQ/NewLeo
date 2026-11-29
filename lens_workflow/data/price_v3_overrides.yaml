@@ -1,0 +1,57 @@
+# Cell overrides applied while importing the v3 lens price files
+# (price_v3/economic_final.xlsx + price_v3/premium_final.xlsx, boss 2026-11-29).
+# Each entry: cell = "Sheet!A1", from = value the file must have now,
+# to = value used instead, source = who decided it and when.
+# If the file already has `to`, the import warns that the entry can go;
+# if it has neither value, the import stops (the file changed: review).
+#
+# Every entry below is a DEFAULT correction of an apparent typo that the
+# boss has not confirmed yet (DEBATE.md / R4-PREP.md, agreed 2026-11-29).
+# Each one is separate so it can be removed on its own once answered.
+overrides:
+  - cell: "Premium Final!A11"
+    from: "2.00 ~ 4.00 D"
+    to: "2.25 ~ 4.00 D"
+    source: >-
+      Default (DEBATE 2026-11-29): Premium SV nearsighted Blue Light 1.60 starts
+      at 2.25 like every other block; 2.00 overlaps the 1.56 row (P!A10 0 ~ 2.00).
+  - cell: "Premium Final!A102"
+    from: "4.25 ~ Above"
+    to: "4.25 ~ 6.00 D"
+    source: >-
+      Default (DEBATE 2026-11-29): Premium SV farsighted Clear 1.67 range overlaps
+      1.74 "6.25 ~ Above" (P!A103); photochromic blocks (P!A114, P!A119) say 4.25 ~ 6.00.
+  - cell: "Premium Final!A108"
+    from: "4.25 ~ Above"
+    to: "4.25 ~ 6.00 D"
+    source: >-
+      Default (DEBATE 2026-11-29): Premium SV farsighted Blue Light 1.67, same as P!A102.
+  - cell: "Premium Final!A125"
+    from: "4.25 ~ Above"
+    to: "4.25 ~ 6.00 D"
+    source: >-
+      Default (DEBATE 2026-11-29): Premium SV farsighted Sun/Tint 1.67, same as P!A102.
+  - cell: "Economic Final!A302"
+    from: "6.25 ~ Above"
+    to: "4.25 ~ Above"
+    source: >-
+      Default (DEBATE 2026-11-29): Economic SV farsighted Clear 1.67 has no
+      Recommended row for 4.25 ~ 6.00 otherwise; the Blue Light block (E!A313) says 4.25 ~ Above.
+  - cell: "Economic Final!A165"
+    from: "4.00 ~ 6.00 D"
+    to: "4.25 ~ 6.00 D"
+    source: >-
+      Default (DEBATE 2026-11-29): Economic bifocal Clear 1.74 Available range
+      overlaps 1.60 "2.25 ~ 4.00 D" at 4.00; every other block starts at 4.25.
+  - cell: "Economic Final!M309"
+    from: ""
+    to: "Thiourethane"
+    source: "Default (DEBATE 2026-11-29): blank material; same block (E!M308) is Thiourethane."
+  - cell: "Economic Final!M310"
+    from: ""
+    to: "Thiourethane"
+    source: "Default (DEBATE 2026-11-29): blank material; same block (E!M308) is Thiourethane."
+  - cell: "Economic Final!M313"
+    from: ""
+    to: "Thiourethane"
+    source: "Default (DEBATE 2026-11-29): blank material; same block (E!M312) is Thiourethane."

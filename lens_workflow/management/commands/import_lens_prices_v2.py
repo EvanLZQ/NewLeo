@@ -4,19 +4,21 @@ from django.core.management.base import BaseCommand, CommandError
 
 from lens_workflow.pricing_v2 import importer
 
-DEFAULT_OVERRIDES = os.path.join(os.path.dirname(__file__), "..", "..", "data", "price_overrides.yaml")
+DATA = os.path.join(os.path.dirname(__file__), "..", "..", "data")
+DEFAULT_OVERRIDES = os.path.join(DATA, "price_v3_overrides.yaml")
 
 
 class Command(BaseCommand):
-    help = ("Import a lens price file (price_v2.xlsx layout) as a new DRAFT price version. "
+    help = ("Import lens price files (one or more .xlsx, or a directory of them, e.g. "
+            "lens_workflow/data/price_v3) as a new DRAFT price version. "
             "--dry-run only checks and writes the report. Nothing goes live until "
             "`lens_price_version activate <id>` (or --activate).")
 
     def add_arguments(self, parser):
-        parser.add_argument("path")
+        parser.add_argument("path", nargs="+", help=".xlsx files or a directory holding them")
         parser.add_argument("--overrides", default=DEFAULT_OVERRIDES,
-                            help="YAML file of cell overrides (default: lens_workflow/data/price_overrides.yaml); "
-                                 "pass '' for none")
+                            help="YAML file of cell overrides (default: lens_workflow/data/price_v3_overrides.yaml; "
+                                 "price_v2_overrides.yaml for the old price_v2.xlsx); pass '' for none")
         parser.add_argument("--dry-run", action="store_true")
         parser.add_argument("--label", default="")
         parser.add_argument("--notes", default="")
@@ -27,12 +29,24 @@ class Command(BaseCommand):
 
     def handle(self, *args, path, overrides, dry_run, label, notes, user, report_dir, activate,
                quiet_warnings, **opts):
-        try:
-            data = open(path, "rb").read()
-        except OSError as exc:
-            raise CommandError(f"cannot read {path}: {exc}")
+        paths = []
+        for p in path:
+            if os.path.isdir(p):
+                paths += sorted(os.path.join(p, f) for f in os.listdir(p)
+                                if f.lower().endswith(".xlsx") and not f.startswith("~$"))
+            else:
+                paths.append(p)
+        if not paths:
+            raise CommandError("no .xlsx file given")
+        data = []
+        for p in paths:
+            try:
+                with open(p, "rb") as f:
+                    data.append(f.read())
+            except OSError as exc:
+                raise CommandError(f"cannot read {p}: {exc}")
         ov = importer.load_overrides(overrides) if overrides else []
-        name = os.path.basename(path)
+        name = " + ".join(os.path.basename(p) for p in paths)
         if dry_run:
             result, report = importer.dry_run(data, name, ov)
         else:
