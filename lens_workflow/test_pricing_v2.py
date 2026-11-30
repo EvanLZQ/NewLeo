@@ -102,7 +102,7 @@ class SheetTests(SimpleTestCase):
         self.assertTrue(r.ok, [str(p) for p in r.errors])
         self.assertEqual(len(r.blocks), 180)
         self.assertEqual(r.sheets, {"Economic Final": "economic", "Premium Final": "premium"})
-        self.assertEqual(len(r.overrides_applied), 9)
+        self.assertEqual(len(r.overrides_applied), 16)      # 9 typo fixes + 7 Free Upgrade → Recommended
 
     def test_expected_warnings(self):
         w = [f"{p.sheet}!{p.cell}: {p.message}" for p in parsed().warnings]
@@ -110,9 +110,27 @@ class SheetTests(SimpleTestCase):
         self.assertEqual(sorted(x.split(":")[0] for x in stock),
                          sorted(f"Economic Final!A{r}" for r in (99, 100, 102, 103, 104, 106, 107, 108, 109)))
         self.assertTrue(any(x.startswith("Economic Final!A35:") and "never sold" in x for x in w))
-        self.assertTrue(any(x.startswith("Premium Final!F27:") and "Free Upgrade" in x for x in w))
+        # P!F27 "1.50 sold both ways" is gone: every Premium 1.50 is Recommended now
+        self.assertFalse(any("Free Upgrade" in x for x in w), w)
+        # kept on purpose: the boss will adjust P!O112 later (2026-11-29)
         self.assertTrue(any(x.startswith("Premium Final!O112:") and "less than Clear" in x for x in w))
-        self.assertEqual(len(w), 12, w)
+        self.assertEqual(len(w), 11, w)
+
+    def test_boss_r10_free_upgrade_rows_are_recommended(self):
+        """Boss 2026-11-29 / Edward 20:28: all seven Premium Free Upgrade rows
+        are Recommended 1.50 CR-39 at the same price; no FU row is left."""
+        blocks = {(b.sheet, r.row): (b, r) for b in parsed().blocks for r in b.rows}
+        for row, price in ((34, "79.95"), (47, "49.95"), (59, "59.95"), (66, "59.95"), (73, "64.95"),
+                           (80, "84.95"), (93, "69.95")):
+            b, r = blocks[("Premium Final", row)]
+            self.assertEqual((r.label, r.upgrade_to, b.lens_index, b.material, str(r.bands[0][2])),
+                             ("RECOMMENDED", None, D("1.50"), "CR-39", price), row)
+            self.assertEqual((r.steep_min, r.steep_max), (D("0"), D("1.00")), row)
+        self.assertFalse([k for k, (b, r) in blocks.items() if r.label == C.LABEL_FREE_UPGRADE])
+        # Without the R10 entries the file itself still says Free Upgrade (FU code stays covered)
+        raw = parsed(overrides=[o for o in OV if not o["cell"].startswith("Premium Final!F")])
+        b, r = {(b.sheet, r.row): (b, r) for b in raw.blocks for r in b.rows}[("Premium Final", 47)]
+        self.assertEqual((r.label, r.upgrade_to), (C.LABEL_FREE_UPGRADE, D("1.56")))
 
     def test_limitation_forms(self):
         L = sheet._lim_v3
@@ -241,19 +259,19 @@ class EngineTests(SimpleTestCase):
         self.assertEqual(rec(q, "premium"), ("1.60", "34.95"))                          # P!O101
         self.assertEqual(q.eyes["od"].rx_type, "SV_FAR")
 
-    def test_ex6_progressive_two_recommended_cheapest_and_free_upgrade(self):
+    def test_ex6_progressive_two_recommended_cheapest_and_premium_150(self):
         q = self.q(E.PROGRESSIVE, eye("-0.75", "-0.25", add="1.50"))
         self.assertEqual(opts(q, "economic"), [("1.50", "34.95", "RECOMMENDED"), ("1.56", "39.95", "AVAILABLE"),
                                                ("1.60", "64.95", "AVAILABLE")])        # E!O192, O195, O198
         prem = q.card("premium").recommended
-        self.assertEqual((str(prem.index), str(prem.charged_index), str(prem.price), prem.free_upgrade),
-                         ("1.56", "1.50", "59.95", True))                              # P!O66
-        self.assertEqual(prem.material, "NK55 modified hybrid thiocarbamate")         # the 1.56 made
+        self.assertEqual((str(prem.index), str(prem.charged_index), str(prem.price), prem.free_upgrade, prem.label),
+                         ("1.50", "1.50", "59.95", False, "RECOMMENDED"))            # P!O66 (boss R10)
+        self.assertEqual(prem.material, "CR-39")                                      # the 1.50 is made
 
     def test_debate_ex5_progressive(self):
         q = self.q(E.PROGRESSIVE, eye("+0.50", "-0.25", add="2.00"))
         self.assertEqual(rec(q, "economic"), ("1.50", "34.95"))
-        self.assertEqual(rec(q, "premium"), ("1.56", "59.95"))
+        self.assertEqual(rec(q, "premium"), ("1.50", "59.95"))
 
     def test_ex7_plus_sphere_limit_only_premium(self):
         q = self.q(E.PROGRESSIVE, eye("+3.00", "-4.50", add="2.00"))
@@ -304,12 +322,34 @@ class EngineTests(SimpleTestCase):
         self.assertEqual(rec(q, "premium"), ("1.60", "94.95"))                          # P!O36
         self.assertIsNone(q.card("economic"))
 
-    def test_bifocal_free_upgrade_outside_156_range(self):
-        q = self.q(E.BIFOCAL, eye("-0.50", add="2.00"))      # m 0.50: only P!47 (1.50 FU) covers it
+    def test_bifocal_premium_150_recommended(self):
+        q = self.q(E.BIFOCAL, eye("-0.50", add="2.00"))      # m 0.50: only P!47 (1.50) covers it
+        r = q.card("premium").recommended
+        self.assertEqual((str(r.index), str(r.charged_index), str(r.price), r.label, r.free_upgrade, r.material),
+                         ("1.50", "1.50", "49.95", "RECOMMENDED", False, "CR-39"))
+        self.assertEqual(rec(q, "economic"), ("1.56", "39.95"))                         # E!O153
+
+    def test_free_upgrade_code_without_r10(self):
+        """The file's own Free Upgrade rows (no R10 entries) still price at the
+        1.50 row and deliver 1.56 — FU support stays for later files."""
+        cat = catalog(overrides=[o for o in OV if not o["cell"].startswith("Premium Final!F")])
+        q = E.quote(cat, self.cfg, E.BIFOCAL, eye("-0.50", add="2.00"), eye("-0.50", add="2.00"), CLEAR)
         r = q.card("premium").recommended
         self.assertEqual((str(r.index), str(r.charged_index), str(r.price), r.label),
                          ("1.56", "1.50", "49.95", "FREE_UPGRADE"))
-        self.assertEqual(rec(q, "economic"), ("1.56", "39.95"))                         # E!O153
+
+    def test_sun_150_then_blue_same_index(self):
+        """Regression: Premium SV sun m≤1 — the index picked without a coating
+        (1.50, P!27) must be priceable with Blue Light (P!34). Before R10 the
+        Blue table had it as a free upgrade keyed 1.56 and the cart refused."""
+        od = eye("-0.50")
+        n = E.quote(self.cat, self.cfg, E.SV, od, od, sun("gray", 50))
+        idx = n.card("premium").recommended.index
+        self.assertEqual((str(idx), n.card("premium").recommended.coating_deltas), ("1.50", {"BLUE": D("15.00")}))
+        b = E.quote(self.cat, self.cfg, E.SV, od, od, sun("gray", 50, coating="BLUE"), coating_deltas=False)
+        opt = b.card("premium").option(idx)
+        self.assertIsNotNone(opt)
+        self.assertEqual((str(opt.index), str(opt.price)), ("1.50", "79.95"))          # P!O34
 
     def test_far_override_p102(self):
         q = self.q(E.SV, eye("+7.00"))
@@ -447,7 +487,7 @@ class ImporterTests(_Imported):
         self.assertEqual(self.v1.status, "active")
         self.assertEqual(self.v1.blocks.count(), 180)
         self.assertEqual(self.report1["diff"]["summary"], {"added": 180})
-        self.assertEqual(len(self.report1["overrides_applied"]), 9)
+        self.assertEqual(len(self.report1["overrides_applied"]), 16)
         self.assertEqual(len(self.report1["errors"]), 0)
 
     def test_db_round_trip_prices_like_parsed(self):
@@ -494,7 +534,7 @@ class ImporterTests(_Imported):
         out = io.StringIO()
         call_command("import_lens_prices_v2", V3_DIR, "--dry-run", "--quiet-warnings", stdout=out)
         self.assertIn("Dry run: nothing was saved.", out.getvalue())
-        self.assertIn("overrides applied: 9", out.getvalue())
+        self.assertIn("overrides applied: 16", out.getvalue())
         call_command("import_lens_prices_v2", ECON, PREM, "--quiet-warnings", "--label", "cmd",
                      stdout=io.StringIO())
         vid = PriceTableVersion.objects.get(label="cmd").pk
@@ -620,15 +660,27 @@ class CartTests(_Imported):
         r = self._create(sel, rx)
         self.assertEqual((r.status_code, r.data.get("sub_total")), (201, "34.95"), r.content)
 
-    def test_free_upgrade_in_cart(self):
+    def test_premium_150_in_cart(self):
         rx = self._rx(sphere_r=-0.5, sphere_l=-0.5, add_r=2.0, add_l=2.0)
-        sel = {"category": "BIFOCAL", "lens_type": "CLEAR", "coating": "N", "line": "premium", "index": "1.56"}
+        sel = {"category": "BIFOCAL", "lens_type": "CLEAR", "coating": "N", "line": "premium", "index": "1.50"}
         r = self._create(sel, rx)
         self.assertEqual(r.status_code, 201, r.content)
         self.assertEqual(r.data["sub_total"], "69.95")                    # 20 + P!O47 49.95
+        self.assertIn("Conant Lens · Index 1.50", r.data["lens_summary"])
+        self.assertNotIn("free upgrade", r.data["lens_summary"].lower())
         from Order.models import CompleteSet
         snap = CompleteSet.objects.get(pk=r.data["id"]).price_snapshot
-        self.assertEqual((snap["charged_index"], snap["free_upgrade"]), ("1.50", True))
+        self.assertEqual((snap["index"], snap["charged_index"], snap["free_upgrade"], snap["material"]),
+                         ("1.50", "1.50", False, "CR-39"))
+
+    def test_sun_150_then_blue_in_cart(self):
+        """Regression (R10): Premium SV sun -0.50, index 1.50 picked, then Blue
+        Light — the cart used to answer 400 "no longer available"."""
+        rx = self._rx(sphere_r=-0.5, sphere_l=-0.5)
+        sel = {"category": "SINGLE_VISION", "lens_type": "SUN", "tint": "SOLID", "color": "gray", "depth": 50,
+               "coating": "BLUE", "line": "premium", "index": "1.50"}
+        r = self._create(sel, rx)
+        self.assertEqual((r.status_code, r.data.get("sub_total")), (201, "99.95"), r.content)   # 20 + P!O34
 
     def test_stock_rule_in_cart(self):
         rx = self._rx(sphere_r=-2.0, sphere_l=-2.0, cylinder_r=-0.25, cylinder_l=-0.5, axis_r=90, axis_l=90)

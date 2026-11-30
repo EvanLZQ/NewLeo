@@ -5,53 +5,112 @@
 # If the file already has `to`, the import warns that the entry can go;
 # if it has neither value, the import stops (the file changed: review).
 #
-# Every entry below is a DEFAULT correction of an apparent typo that the
-# boss has not confirmed yet (DEBATE.md / R4-PREP.md, agreed 2026-11-29).
-# Each one is separate so it can be removed on its own once answered.
+# The first nine entries correct apparent typos (DEBATE.md / R4-PREP.md);
+# the boss confirmed them on 2026-11-29 (WeChat 18:27 "其他地方都按他的想法
+# 修改", relayed by Edward). The last seven turn every Premium "Free Upgrade"
+# row into "Recommended" (boss 2026-11-29 18:27, all seven rows confirmed by
+# Edward 2026-11-29 20:28): the 1.50 CR-39 lens is made and sold at the same
+# price; nothing else in those rows changes.
+# Each entry is separate so it can be removed on its own when the boss sends a
+# file that already has the value (the import then warns it is not needed).
+#
+# Not an override, on purpose: Premium Final!O112 (SV farsighted
+# photochromic 1.56 $19.95, cheaper than Clear $24.95) stays as it is — the
+# boss said on 2026-11-29 the price will be adjusted later. The import keeps
+# warning about it as a reminder.
 overrides:
   - cell: "Premium Final!A11"
     from: "2.00 ~ 4.00 D"
     to: "2.25 ~ 4.00 D"
     source: >-
       Default (DEBATE 2026-11-29): Premium SV nearsighted Blue Light 1.60 starts
-      at 2.25 like every other block; 2.00 overlaps the 1.56 row (P!A10 0 ~ 2.00).
+      at 2.25 like every other block; 2.00 overlaps the 1.56 row (P!A10 0 ~ 2.00). Confirmed by boss 2026-11-29 (WeChat 18:27 "其他地方都按他的想法修改", relayed by Edward).
   - cell: "Premium Final!A102"
     from: "4.25 ~ Above"
     to: "4.25 ~ 6.00 D"
     source: >-
       Default (DEBATE 2026-11-29): Premium SV farsighted Clear 1.67 range overlaps
-      1.74 "6.25 ~ Above" (P!A103); photochromic blocks (P!A114, P!A119) say 4.25 ~ 6.00.
+      1.74 "6.25 ~ Above" (P!A103); photochromic blocks (P!A114, P!A119) say 4.25 ~ 6.00. Confirmed by boss 2026-11-29 (WeChat 18:27 "其他地方都按他的想法修改", relayed by Edward).
   - cell: "Premium Final!A108"
     from: "4.25 ~ Above"
     to: "4.25 ~ 6.00 D"
     source: >-
-      Default (DEBATE 2026-11-29): Premium SV farsighted Blue Light 1.67, same as P!A102.
+      Default (DEBATE 2026-11-29): Premium SV farsighted Blue Light 1.67, same as P!A102. Confirmed by boss 2026-11-29 (WeChat 18:27 "其他地方都按他的想法修改", relayed by Edward).
   - cell: "Premium Final!A125"
     from: "4.25 ~ Above"
     to: "4.25 ~ 6.00 D"
     source: >-
-      Default (DEBATE 2026-11-29): Premium SV farsighted Sun/Tint 1.67, same as P!A102.
+      Default (DEBATE 2026-11-29): Premium SV farsighted Sun/Tint 1.67, same as P!A102. Confirmed by boss 2026-11-29 (WeChat 18:27 "其他地方都按他的想法修改", relayed by Edward).
   - cell: "Economic Final!A302"
     from: "6.25 ~ Above"
     to: "4.25 ~ Above"
     source: >-
       Default (DEBATE 2026-11-29): Economic SV farsighted Clear 1.67 has no
-      Recommended row for 4.25 ~ 6.00 otherwise; the Blue Light block (E!A313) says 4.25 ~ Above.
+      Recommended row for 4.25 ~ 6.00 otherwise; the Blue Light block (E!A313) says 4.25 ~ Above. Confirmed by boss 2026-11-29 (WeChat 18:27 "其他地方都按他的想法修改", relayed by Edward).
   - cell: "Economic Final!A165"
     from: "4.00 ~ 6.00 D"
     to: "4.25 ~ 6.00 D"
     source: >-
       Default (DEBATE 2026-11-29): Economic bifocal Clear 1.74 Available range
-      overlaps 1.60 "2.25 ~ 4.00 D" at 4.00; every other block starts at 4.25.
+      overlaps 1.60 "2.25 ~ 4.00 D" at 4.00; every other block starts at 4.25. Confirmed by boss 2026-11-29 (WeChat 18:27 "其他地方都按他的想法修改", relayed by Edward).
   - cell: "Economic Final!M309"
     from: ""
     to: "Thiourethane"
-    source: "Default (DEBATE 2026-11-29): blank material; same block (E!M308) is Thiourethane."
+    source: "Default (DEBATE 2026-11-29): blank material; same block (E!M308) is Thiourethane. Confirmed by boss 2026-11-29 (WeChat 18:27 '其他地方都按他的想法修改', relayed by Edward)."
   - cell: "Economic Final!M310"
     from: ""
     to: "Thiourethane"
-    source: "Default (DEBATE 2026-11-29): blank material; same block (E!M308) is Thiourethane."
+    source: "Default (DEBATE 2026-11-29): blank material; same block (E!M308) is Thiourethane. Confirmed by boss 2026-11-29 (WeChat 18:27 '其他地方都按他的想法修改', relayed by Edward)."
   - cell: "Economic Final!M313"
     from: ""
     to: "Thiourethane"
-    source: "Default (DEBATE 2026-11-29): blank material; same block (E!M312) is Thiourethane."
+    source: "Default (DEBATE 2026-11-29): blank material; same block (E!M312) is Thiourethane. Confirmed by boss 2026-11-29 (WeChat 18:27 '其他地方都按他的想法修改', relayed by Edward)."
+  - cell: "Premium Final!F34"   # SV nearsighted Sun/Tint Blue Light 1.50
+    from: "Free Upgrade to 1.56"
+    to: "Recommended"
+    source: >-
+      Boss 2026-11-29 WeChat 18:27 "Free upgrade 那个 premium lens 的不要,改成 recommend";
+      Edward 2026-11-29 20:28 confirmed all seven Premium rows (F34 F47 F59 F66 F73 F80 F93):
+      sell and make the 1.50 CR-39 lens, price unchanged.
+  - cell: "Premium Final!F47"   # bifocal Clear 1.50
+    from: "Free Upgrade to Index 1.56"
+    to: "Recommended"
+    source: >-
+      Boss 2026-11-29 WeChat 18:27 "Free upgrade 那个 premium lens 的不要,改成 recommend";
+      Edward 2026-11-29 20:28 confirmed all seven Premium rows (F34 F47 F59 F66 F73 F80 F93):
+      sell and make the 1.50 CR-39 lens, price unchanged.
+  - cell: "Premium Final!F59"   # bifocal Sun/Tint 1.50
+    from: "Free Upgrade to Index 1.56"
+    to: "Recommended"
+    source: >-
+      Boss 2026-11-29 WeChat 18:27 "Free upgrade 那个 premium lens 的不要,改成 recommend";
+      Edward 2026-11-29 20:28 confirmed all seven Premium rows (F34 F47 F59 F66 F73 F80 F93):
+      sell and make the 1.50 CR-39 lens, price unchanged.
+  - cell: "Premium Final!F66"   # progressive Clear 1.50
+    from: "Free Upgrade to Index 1.56"
+    to: "Recommended"
+    source: >-
+      Boss 2026-11-29 WeChat 18:27 "Free upgrade 那个 premium lens 的不要,改成 recommend";
+      Edward 2026-11-29 20:28 confirmed all seven Premium rows (F34 F47 F59 F66 F73 F80 F93):
+      sell and make the 1.50 CR-39 lens, price unchanged.
+  - cell: "Premium Final!F73"   # progressive Clear Blue Light 1.50
+    from: "Free Upgrade to Index 1.56"
+    to: "Recommended"
+    source: >-
+      Boss 2026-11-29 WeChat 18:27 "Free upgrade 那个 premium lens 的不要,改成 recommend";
+      Edward 2026-11-29 20:28 confirmed all seven Premium rows (F34 F47 F59 F66 F73 F80 F93):
+      sell and make the 1.50 CR-39 lens, price unchanged.
+  - cell: "Premium Final!F80"   # progressive photochromic Gray/Brown 1.50
+    from: "Free Upgrade to Index 1.56"
+    to: "Recommended"
+    source: >-
+      Boss 2026-11-29 WeChat 18:27 "Free upgrade 那个 premium lens 的不要,改成 recommend";
+      Edward 2026-11-29 20:28 confirmed all seven Premium rows (F34 F47 F59 F66 F73 F80 F93):
+      sell and make the 1.50 CR-39 lens, price unchanged.
+  - cell: "Premium Final!F93"   # progressive Sun/Tint 1.50
+    from: "Free Upgrade to Index 1.56"
+    to: "Recommended"
+    source: >-
+      Boss 2026-11-29 WeChat 18:27 "Free upgrade 那个 premium lens 的不要,改成 recommend";
+      Edward 2026-11-29 20:28 confirmed all seven Premium rows (F34 F47 F59 F66 F73 F80 F93):
+      sell and make the 1.50 CR-39 lens, price unchanged.
