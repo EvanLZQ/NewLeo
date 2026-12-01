@@ -423,7 +423,11 @@ class _Builder:
             else:
                 self.issues.error(sr.row, 'swatch', name, 'zip 的 _swatches/ 里没有这个文件，库里也没有')
                 return
-            if sp.instance is None or sp.instance.color_img_id != (target.pk if target else None):
+            # target None = a new swatch from the zip: always a change (comparing
+            # None with an empty color_img_id used to skip it, leaving the new
+            # swatch unused and the SKU without one)
+            if (sp.instance is None or target is None
+                    or sp.instance.color_img_id != target.pk):
                 sp.color_img, sp.set_color_img = target, True
                 if sp.instance is not None:
                     sp.changes['color_img'] = (sp.instance.color_img_id, target.pk if target else name)
