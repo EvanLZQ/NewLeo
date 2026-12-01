@@ -1,18 +1,117 @@
-{% extends "admin/base_site.html" %} {% load i18n %} {% block content %}
-<h1>{{ title }}</h1>
+{% extends "admin/base_site.html" %}
+{% load i18n %}
 
-<div class="module">
-  <form method="post" enctype="multipart/form-data" novalidate>
-    {% csrf_token %}
-    <fieldset class="module aligned">{{ form.as_p }}</fieldset>
-    <div class="submit-row">
-      <input type="submit" value="开始导入" class="default" />
-      <a class="button" href="../">返回列表</a>
-    </div>
-  </form>
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">{% trans 'Home' %}</a>
+    &rsaquo; <a href="{% url 'admin:Product_productinfo_changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+    &rsaquo; 导入产品
 </div>
+{% endblock %}
 
-<p style="margin-top: 16px; opacity: 0.8">
-  注意：若 Excel 指向的图片在 zip 内找不到，该图片会被跳过，并在导入结果中提示。
-</p>
+{% block extrastyle %}{{ block.super }}
+<style>
+  .pi-box { border-radius:6px; padding:14px 18px; margin:16px 0; }
+  .pi-ok { background:#e8f5e9; border:1px solid #a5d6a7; }
+  .pi-bad { background:#ffebee; border:1px solid #ef9a9a; }
+  .pi-info { background:#f5f5f5; border:1px solid #ddd; }
+  .pi-table { width:100%; border-collapse:collapse; margin-bottom:18px; }
+  .pi-table td, .pi-table th { padding:4px 8px; border-bottom:1px solid #eee; vertical-align:top; font-size:12px; }
+  .pi-num { display:inline-block; min-width:150px; margin:2px 12px 2px 0; }
+  .pi-act-create { color:#1b5e20; font-weight:bold; } .pi-act-update { color:#e65100; font-weight:bold; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div id="content-main" style="max-width:1200px;">
+  <h1>{{ title }}</h1>
+
+  <div class="pi-box pi-info">
+    <ol style="margin:0; padding-left:20px; line-height:1.7;">
+      <li><a href="{% url 'admin:Product_productinfo_import_template' %}">下载模板</a>：一行一个颜色（SKU），第 1 行英文列名不要改；标签用英文分号 <code>;</code> 隔开。</li>
+      <li>图片 zip（选填）：每个 SKU 一个文件夹 <code>&lt;SKU&gt;/01-front.jpg</code>（正面白底，镜片染色用）、<code>02-…</code>；<code>tryon.png</code> 透明试戴图；色块放 <code>_swatches/</code>。</li>
+      <li><strong>检查</strong>只出报告，不改任何数据。没有错误时才能<strong>确认导入</strong>，导入在一个事务里完成，可在下方历史里回滚最近一批。</li>
+      <li>已有 SKU：空格子 = 不改；已有图片的 SKU 不替换图片。新 SKU 默认下架。</li>
+    </ol>
+  </div>
+
+  {% if report %}
+    {% if report.ok %}
+      <div class="pi-box pi-ok"><strong>检查通过：{{ report.excel }}{% if report.zip %} + {{ report.zip }}{% endif %}</strong>。
+        还没有写入任何数据。错误 0，警告 {{ report.warnings|length }}。</div>
+    {% else %}
+      <div class="pi-box pi-bad"><strong>有 {{ report.errors|length }} 个错误，不能导入。</strong> 在 Excel / zip 里改好后重新上传检查。</div>
+    {% endif %}
+
+    {% if report.summary %}
+    <h2>汇总</h2>
+    <div>{% for label, n in report.summary %}<span class="pi-num">{{ label }}：<strong>{{ n }}</strong></span>{% endfor %}</div>
+    {% endif %}
+
+    {% if report.errors %}
+    <h2 style="color:#b71c1c;">错误（{{ report.errors|length }}）</h2>
+    <table class="pi-table"><tr><th>行</th><th>列</th><th>值</th><th>说明</th></tr>
+      {% for i in report.errors %}<tr><td>{{ i.row|default:"" }}</td><td>{{ i.column|default:"" }}</td><td>{{ i.value|default:"" }}</td><td>{{ i.message }}</td></tr>{% endfor %}
+    </table>
+    {% endif %}
+
+    {% if report.retire %}
+    <h2 style="color:#e65100;">将下架并改名的老产品（{{ report.retire|length }}）</h2>
+    <table class="pi-table"><tr><th>老产品</th><th>SKU 改名（下架）</th></tr>
+      {% for r in report.retire %}<tr><td>{{ r.product }}</td><td>{% for a, b, s in r.renames %}{{ a }} → {{ b }} <span style="color:#888">（原 {{ s }}）</span><br>{% endfor %}</td></tr>{% endfor %}
+    </table>
+    {% endif %}
+
+    {% if report.ok and token %}
+    <form method="post" style="margin:18px 0;">
+      {% csrf_token %}
+      <input type="hidden" name="action" value="apply">
+      <input type="hidden" name="token" value="{{ token }}">
+      <input type="hidden" name="retire" value="{{ retire_mode|default:'none' }}">
+      <input type="hidden" name="retire_models" value="{{ retire_models|default:'' }}">
+      <input type="hidden" name="copy_tryon" value="{% if copy_tryon %}1{% endif %}">
+      <input type="submit" class="default" value="确认导入" data-testid="import-apply"
+             onclick="return confirm('确认导入？会在一个事务里写入上面列出的全部变化。');">
+    </form>
+    {% endif %}
+
+    {% if report.warnings %}
+    <h2 style="color:#e65100;">警告（{{ report.warnings|length }}）— 不阻止导入</h2>
+    <table class="pi-table"><tr><th>行</th><th>列</th><th>值</th><th>说明</th></tr>
+      {% for i in report.warnings %}<tr><td>{{ i.row|default:"" }}</td><td>{{ i.column|default:"" }}</td><td>{{ i.value|default:"" }}</td><td>{{ i.message }}</td></tr>{% endfor %}
+    </table>
+    {% endif %}
+
+    {% if report.models %}
+    <h2>逐个型号</h2>
+    <table class="pi-table"><tr><th>行</th><th>型号</th><th>动作</th><th>名字</th><th>SKU</th><th>变化</th></tr>
+      {% for m in report.models %}
+      <tr><td>{{ m.row }}</td><td>{{ m.model_number }}</td><td class="pi-act-{{ m.action }}">{{ m.action }} {{ m.product }}</td><td>{{ m.name }}</td>
+        <td>{% for s in m.skus %}<span class="pi-act-{{ s.action }}">{{ s.sku }}</span> {{ s.colour }} · {{ s.swatch|default:"无色块" }} · {{ s.images|default:"无图" }}<br>{% endfor %}</td>
+        <td>{% for f, o, n in m.changes %}{{ f }}: {{ o }} → {{ n }}<br>{% endfor %}{% for f, o, n in m.tag_changes %}{{ f }}: {{ o }} → {{ n }}<br>{% endfor %}
+            {% for s in m.skus %}{% for f, o, n in s.changes %}{{ s.sku }} {{ f }}: {{ o }} → {{ n }}<br>{% endfor %}{% endfor %}</td></tr>
+      {% endfor %}
+    </table>
+    {% endif %}
+    <hr>
+  {% endif %}
+
+  <h2>{% if report %}重新上传{% else %}上传{% endif %}</h2>
+  <form method="post" enctype="multipart/form-data">
+    {% csrf_token %}
+    <input type="hidden" name="action" value="check">
+    <fieldset class="module aligned">{{ form.as_p }}</fieldset>
+    <div class="submit-row"><input type="submit" value="检查（不写入）" class="default" data-testid="import-check"></div>
+  </form>
+
+  <h2 style="margin-top:28px;">导入历史</h2>
+  <table class="pi-table"><tr><th>#</th><th>时间</th><th>人</th><th>状态</th><th>文件</th><th>汇总</th><th></th></tr>
+    {% for b in recent_batches %}
+    <tr><td>{{ b.pk }}</td><td>{{ b.created_at|date:"Y-m-d H:i" }}</td><td>{{ b.created_by|default:"" }}</td><td>{{ b.get_status_display }}</td>
+      <td>{{ b.original_filename }}{% if b.zip_filename %} + {{ b.zip_filename }}{% endif %}</td>
+      <td>新建 {{ b.summary.models_create }} 型号 / {{ b.summary.skus_create }} SKU；更新 {{ b.summary.models_update }} / {{ b.summary.skus_update }}；下架 {{ b.summary.retire_skus }} SKU；图 {{ b.summary.images_carousel }}</td>
+      <td>{% if latest_batch and b.pk == latest_batch.pk %}<a href="{% url 'admin:Product_productinfo_import_rollback' b.pk %}">回滚…</a>{% endif %}</td></tr>
+    {% empty %}<tr><td colspan="7">还没有导入过。</td></tr>{% endfor %}
+  </table>
+</div>
 {% endblock %}

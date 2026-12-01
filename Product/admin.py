@@ -1,14 +1,15 @@
 from django import forms  # Admin 上传表单
 from django.contrib import admin, messages  # admin + 消息提示
-from django.core.exceptions import ValidationError  # 捕获 importer 的可读错误
+from django.core.exceptions import PermissionDenied
 from django.http import HttpRequest, HttpResponse  # 类型注解
 from django.template.response import TemplateResponse  # 渲染模板
-from django.urls import path  # 给 ModelAdmin 加自定义 url
+from django.urls import path, reverse
 from django.shortcuts import redirect  # 通用重定向
+from django.utils.html import format_html
 from django.utils.safestring import mark_safe  # 预览图片 HTML
 
-from .models import *
-from Product.services.product_importer import import_products_from_excel_and_zip
+from .models import *  # noqa: F403
+from .models import ProductImportBatch
 from .highlights import (LINE_SEPARATOR, MAX_HIGHLIGHTS, format_highlight_lines,
                          parse_highlight_lines)
 
@@ -43,26 +44,57 @@ class ProductInfoAdminForm(forms.ModelForm):
         fields = '__all__'
 
 
-class ProductImportForm(forms.Form):  # 不落库的上传表单
-    excel_file = forms.FileField(label="Excel 文件（.xlsx）")  # Excel 上传
-    images_zip_file = forms.FileField(label="图片 zip 文件（.zip）")  # zip 上传
-    replace_existing_images = forms.BooleanField(  # 是否替换旧图
-        label="替换已有图片（删除旧 ProductImage 记录）",
-        required=False,
-        initial=False,
-    )
+class ProductImportForm(forms.Form):
+    excel_file = forms.FileField(label="产品表（.xlsx）")
+    images_zip_file = forms.FileField(
+        label="图片 zip（选填）", required=False,
+        help_text="每个 SKU 一个文件夹：&lt;SKU&gt;/01-front.jpg、02-…；tryon.png；色块放 _swatches/")
+    retire = forms.ChoiceField(
+        label="下架老产品", initial="none",
+        choices=[("none", "不下架（表里已有的 SKU = 更新老产品）"),
+                 ("auto", "下架所有 SKU 重复的老产品，作为新产品导入"),
+                 ("list", "只下架下面这些型号的老产品")],
+        widget=forms.RadioSelect,
+        help_text="老产品的 SKU 改名为 <SKU>-V1 并下架；订单、评论、试戴图仍挂在老记录上。")
+    retire_models = forms.CharField(label="型号（逗号分隔）", required=False)
+    copy_tryon = forms.BooleanField(label="新 SKU 没有试戴图时，从同名老 SKU 复制", required=False,
+                                    initial=True)
 
-    def clean_excel_file(self):  # 校验 Excel 格式
-        f = self.cleaned_data["excel_file"]  # 取文件对象
-        if not f.name.lower().endswith(".xlsx"):  # 只允许 .xlsx
-            raise forms.ValidationError("请上传 .xlsx 格式的 Excel")  # 表单错误
-        return f  # 返回
+    def clean_excel_file(self):
+        f = self.cleaned_data["excel_file"]
+        if not f.name.lower().endswith(".xlsx"):
+            raise forms.ValidationError("请上传 .xlsx 格式的 Excel")
+        return f
 
-    def clean_images_zip_file(self):  # 校验 zip 格式
-        f = self.cleaned_data["images_zip_file"]  # 取文件对象
-        if not f.name.lower().endswith(".zip"):  # 只允许 .zip
-            raise forms.ValidationError("请上传 .zip 格式的图片压缩包")  # 表单错误
-        return f  # 返回
+    def clean_images_zip_file(self):
+        f = self.cleaned_data.get("images_zip_file")
+        if f and not f.name.lower().endswith(".zip"):
+            raise forms.ValidationError("请上传 .zip 格式的图片压缩包")
+        return f
+
+    def options(self):
+        return options_from(self.cleaned_data["retire"], self.cleaned_data.get("retire_models", ""),
+                            self.cleaned_data.get("copy_tryon", False))
+
+
+def options_from(mode, models, copy_tryon):
+    from Product.services.product_import import Options
+    if mode == "auto":
+        retire = "auto"
+    elif mode == "list":
+        retire = tuple(m.strip() for m in (models or "").replace("，", ",").split(",") if m.strip())
+    else:
+        retire = ()
+    return Options(retire=retire, copy_tryon=bool(copy_tryon))
+
+
+class NoGenericImportMixin:
+    """Drop the site-wide "Import from Excel" URL (Leoptique/admin_import.py):
+    product data goes through the product importer only."""
+
+    def get_urls(self):
+        return [u for u in super().get_urls()
+                if not (getattr(u, "name", "") or "").endswith("_import_xlsx")]
 
 
 class ProductTagInline(admin.TabularInline):
@@ -102,7 +134,7 @@ class ProductInstanceInline(admin.StackedInline):
     extra = 1
 
 
-class ProductInstanceAdmin(admin.ModelAdmin):
+class ProductInstanceAdmin(NoGenericImportMixin, admin.ModelAdmin):
     inlines = [ProductImageInline, ]
 
     @admin.display(description="Model Number")
@@ -110,9 +142,10 @@ class ProductInstanceAdmin(admin.ModelAdmin):
         return obj.product.model_number if obj.product else "-"
 
     list_display = ["get_model_number", "sku", "online"]
+    search_fields = ["sku", "product__model_number"]
 
 
-class ProductInfoAdmin(admin.ModelAdmin):
+class ProductInfoAdmin(NoGenericImportMixin, admin.ModelAdmin):
     inlines = [ProductInstanceInline, ProductTagInline]  # 保留你原有 inline
     form = ProductInfoAdminForm  # highlights 用一行一条的文本框编辑
 
@@ -120,7 +153,11 @@ class ProductInfoAdmin(admin.ModelAdmin):
     def display_model_number(self, obj):
         return obj.model_number
 
-    list_display = ["display_model_number", "name", "price", "supplier"]
+    @admin.display(description="Online SKUs")
+    def online_skus(self, obj):
+        return obj.productInstance.filter(online=True).count()
+
+    list_display = ["display_model_number", "name", "price", "supplier", "online_skus", "created_at"]
     search_fields = ["model_number", "name"]
 
     change_list_template = "product_import/productinfo_change_list.html"  # 关键：指向你当前模板真实路径
@@ -133,83 +170,172 @@ class ProductInfoAdmin(admin.ModelAdmin):
                 inline_instance.verbose_name_plural = "Product Tags"  # 复数
         return inline_instances  # 返回
 
-    def get_urls(self):  # 关键：注册 /import/ 路由
-        urls = super().get_urls()  # 取原 urls
-        custom_urls = [  # 自定义 urls
-            path(  # 路由定义
-                "import/",  # 访问路径：.../productinfo/import/
-                self.admin_site.admin_view(self.import_view),  # 权限保护
-                # url name
-                name=f"{self.model._meta.app_label}_{self.model._meta.model_name}_import",
-            )
+    def get_urls(self):
+        info = self.model._meta.app_label, self.model._meta.model_name
+        view = self.admin_site.admin_view
+        custom = [
+            path("import/", view(self.import_view), name="%s_%s_import" % info),
+            path("import/template/", view(self.import_template_view),
+                 name="%s_%s_import_template" % info),
+            path("import/<int:batch_id>/rollback/", view(self.import_rollback_view),
+                 name="%s_%s_import_rollback" % info),
         ]
-        return custom_urls + urls  # 放前面优先匹配
+        return custom + super().get_urls()
 
-    def import_view(self, request: HttpRequest) -> HttpResponse:  # 导入页面处理函数
-        if request.method == "POST":  # 提交表单
-            form = ProductImportForm(request.POST, request.FILES)  # 绑定请求数据
-            if form.is_valid():  # 校验通过
+    def changelist_view(self, request, extra_context=None):
+        extra_context = extra_context or {}
+        extra_context["can_import_products"] = request.user.is_superuser
+        return super().changelist_view(request, extra_context=extra_context)
+
+    def _import_context(self, request, **kw):
+        return {**self.admin_site.each_context(request), "opts": self.model._meta,
+                "title": "导入产品（Excel + 图片 zip）",
+                "recent_batches": ProductImportBatch.objects.all()[:10],
+                "latest_batch": pi_latest_applied(), **kw}
+
+    def import_view(self, request: HttpRequest) -> HttpResponse:
+        """Two steps: "检查" runs the check and stores the upload (nothing
+        written to the catalogue); "确认导入" re-checks the stored files and
+        imports in one transaction. Superusers only."""
+        if not request.user.is_superuser:
+            raise PermissionDenied
+        from Product.services import product_import as pi
+        from Product.services.product_import import report, staging
+
+        ctx = {}
+        form = ProductImportForm()
+        if request.method == "POST" and request.POST.get("action") == "apply":
+            token = request.POST.get("token", "")
+            found = staging.load(token)
+            options = options_from(request.POST.get("retire"), request.POST.get("retire_models"),
+                                   request.POST.get("copy_tryon") == "1")
+            if found is None:
+                messages.error(request, "上传的文件已过期或不存在，请重新上传检查")
+                return redirect(".")
+            folder, meta = found
+            zip_path = folder / "images.zip"
+            with open(folder / "excel.xlsx", "rb") as ef:
+                zf = open(zip_path, "rb") if zip_path.is_file() else None
                 try:
-                    excel_f = form.cleaned_data["excel_file"]  # 取 Excel
-                    zip_f = form.cleaned_data["images_zip_file"]  # 取 zip
-
-                    # 防止保存到别处后文件指针不在开头（稳一点）
+                    result = pi.check(ef, zf, options, excel_name=meta["excel_name"],
+                                      zip_name=meta["zip_name"])
+                    if result.ok:
+                        batch = pi.apply(result, user=request.user)
+                    else:
+                        batch = None
+                except ValueError as exc:
+                    batch = None
+                    messages.error(request, f"没有导入：{exc}")
+                finally:
+                    if zf:
+                        zf.close()
+            if batch is not None:
+                staging.delete(token)
+                messages.success(request, f"已导入（批次 #{batch.pk}）：{batch.summary}")
+                return redirect(".")
+            ctx.update(report=report.build(result), token=token, options=options)
+        elif request.method == "POST":
+            form = ProductImportForm(request.POST, request.FILES)
+            if form.is_valid():
+                excel = form.cleaned_data["excel_file"]
+                zip_file = form.cleaned_data.get("images_zip_file")
+                token = staging.save(excel, zip_file)
+                found = staging.load(token)
+                folder = found[0]
+                options = form.options()
+                with open(folder / "excel.xlsx", "rb") as ef:
+                    zf = open(folder / "images.zip", "rb") if zip_file else None
                     try:
-                        excel_f.seek(0)  # 回到文件头
-                    except Exception:
-                        pass  # 不支持 seek 就忽略
+                        result = pi.check(ef, zf, options, excel_name=excel.name,
+                                          zip_name=zip_file.name if zip_file else "")
+                    finally:
+                        if zf:
+                            zf.close()
+                ctx.update(report=report.build(result), token=token, options=options,
+                           retire_mode=form.cleaned_data["retire"],
+                           retire_models=form.cleaned_data.get("retire_models", ""),
+                           copy_tryon=form.cleaned_data.get("copy_tryon"))
+        return TemplateResponse(request, "product_import/import_products.html",
+                                self._import_context(request, form=form, **ctx))
 
-                    try:
-                        zip_f.seek(0)  # 回到文件头
-                    except Exception:
-                        pass  # 不支持 seek 就忽略
+    def import_template_view(self, request):
+        if not request.user.is_superuser:
+            raise PermissionDenied
+        from Product.services.product_import.template import build_template
+        response = HttpResponse(
+            build_template(),
+            content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        response["Content-Disposition"] = 'attachment; filename="ELW_product_import_template.xlsx"'
+        return response
 
-                    result = import_products_from_excel_and_zip(  # 调用 importer
-                        excel_file=excel_f,  # Excel
-                        images_zip_file=zip_f,  # zip
-                        # 参数
-                        replace_existing_images=form.cleaned_data["replace_existing_images"],
-                    )
-
-                    messages.success(  # 成功提示
-                        request,
-                        (
-                            f"导入完成：ProductInfo 新建 {result.productinfo_created} / 更新 {result.productinfo_updated}；"
-                            f"ProductInstance 新建 {result.instance_created} / 更新 {result.instance_updated}；"
-                            f"ProductImage 新建 {result.images_created}。"
-                        ),
-                    )
-
-                    if result.missing_tags:  # 缺失 tag 提示（最多显示 30 个）
-                        messages.warning(
-                            request, f"以下 ProductTag 未找到（已跳过绑定）：{', '.join(result.missing_tags[:30])}")
-
-                    if result.missing_images:  # 缺失图片提示（最多显示 30 个）
-                        messages.warning(
-                            request, f"以下图片在 zip 内未找到（已跳过）：{', '.join(result.missing_images[:30])}")
-
-                    return redirect("..")  # 回到 ProductInfo 列表页
-
-                except ValidationError as e:  # importer 抛出的可读错误
-                    messages.error(request, f"导入失败：{e}")  # 展示错误
-                except Exception as e:  # 兜底异常
-                    messages.error(request, f"导入失败（未知错误）：{e}")  # 展示错误
-            else:
-                messages.error(request, "表单校验失败，请检查文件类型与必填项")  # 表单失败提示
-        else:
-            form = ProductImportForm()  # GET：空表单
-
-        context = {  # 模板上下文
-            **self.admin_site.each_context(request),  # admin 基础上下文
-            "opts": self.model._meta,  # 模型 meta
-            "form": form,  # 表单
-            "title": "导入产品（Excel + 图片 zip）",  # 标题
-        }
-        # 渲染你当前模板路径
-        return TemplateResponse(request, "product_import/import_products.html", context)
+    def import_rollback_view(self, request, batch_id):
+        if not request.user.is_superuser:
+            raise PermissionDenied
+        from Product.services import product_import as pi
+        batch = ProductImportBatch.objects.filter(pk=batch_id).first()
+        if batch is None:
+            messages.error(request, "没有这个导入批次")
+            return redirect("..")
+        problems = pi.blockers(batch)
+        if request.method == "POST" and not problems:
+            pi.rollback_batch(batch, user=request.user)
+            messages.success(request, f"批次 #{batch.pk} 已回滚")
+            return redirect(reverse("admin:Product_productinfo_import"))
+        items = batch.items.all()
+        return TemplateResponse(request, "product_import/rollback.html", self._import_context(
+            request, title=f"回滚导入批次 #{batch.pk}", batch=batch, problems=problems,
+            counts={a: items.filter(action=a).count() for a in ("create", "update", "retire")}))
 
 
-class ProductColorImgAdmin(admin.ModelAdmin):
+def pi_latest_applied():
+    from Product.services.product_import import latest_applied
+    return latest_applied()
+
+
+class ProductImportBatchAdmin(admin.ModelAdmin):
+    list_display = ["id", "created_at", "created_by", "status", "original_filename",
+                    "warning_count", "short_summary", "rollback_link"]
+    readonly_fields = [f.name for f in ProductImportBatch._meta.fields]
+    ordering = ["-id"]
+
+    @admin.display(description="Summary")
+    def short_summary(self, obj):
+        s = obj.summary or {}
+        return (f"新建 {s.get('models_create', 0)} 型号 / {s.get('skus_create', 0)} SKU，"
+                f"更新 {s.get('models_update', 0)} / {s.get('skus_update', 0)}，"
+                f"下架 {s.get('retire_skus', 0)} SKU")
+
+    @admin.display(description="Rollback")
+    def rollback_link(self, obj):
+        if obj.status != ProductImportBatch.STATUS_APPLIED:
+            return "-"
+        url = reverse("admin:Product_productinfo_import_rollback", args=[obj.pk])
+        return format_html('<a href="{}">回滚…</a>', url)
+
+    def has_module_permission(self, request):
+        return request.user.is_superuser
+
+    def has_view_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def get_actions(self, request):
+        return {}
+
+    def get_urls(self):
+        return [u for u in super().get_urls()
+                if not (getattr(u, "name", "") or "").endswith("_import_xlsx")]
+
+
+class ProductColorImgAdmin(NoGenericImportMixin, admin.ModelAdmin):
     readonly_fields = ['color_image_preview']
 
     def color_image_preview(self, obj):
@@ -230,13 +356,13 @@ class ProductColorImgAdmin(admin.ModelAdmin):
     list_display = ["display_title", "display_color_img"]
 
 
-class ProductTagAdmin(admin.ModelAdmin):
+class ProductTagAdmin(NoGenericImportMixin, admin.ModelAdmin):
     list_display = ["name", "category", "description"]
     inlines = [ProductTagProductInline]
     exclude = ["product"]
 
 
-class ProductPromotionAdmin(admin.ModelAdmin):
+class ProductPromotionAdmin(NoGenericImportMixin, admin.ModelAdmin):
     @admin.display(description="Type")
     def display_promo_type(self, obj):
         return obj.get_promo_type_display()
@@ -250,3 +376,4 @@ admin.site.register(ProductInstance, ProductInstanceAdmin)
 # ProductReview is registered in Review/admin.py (moderation).
 admin.site.register(ProductTag, ProductTagAdmin)
 admin.site.register(ProductColorImg, ProductColorImgAdmin)
+admin.site.register(ProductImportBatch, ProductImportBatchAdmin)

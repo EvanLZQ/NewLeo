@@ -25,9 +25,9 @@ from pathlib import Path
 from django.core.files import File
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
-from PIL import Image
 
 from Product.models import ProductImage, ProductInstance
+from Product.services.product_import.images import has_alpha  # noqa: F401 (shared check)
 
 EXTENSIONS = {'.png', '.webp'}
 
@@ -35,16 +35,6 @@ EXTENSIONS = {'.png', '.webp'}
 def normalise_colour(name):
     name = name.lower().replace('&', 'and')
     return re.sub(r'[\s\-_]+', '', name)
-
-
-def has_alpha(path):
-    with Image.open(path) as im:
-        im.load()
-        if im.mode in ('RGBA', 'LA', 'PA'):
-            return im.getextrema()[-1][0] < 255
-        if im.mode == 'P' and 'transparency' in im.info:
-            return True
-        return False
 
 
 def match_files(root, instances):

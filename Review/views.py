@@ -10,7 +10,7 @@
 """
 from django.core.cache import cache
 from django.db.models import Avg, Count, Prefetch
-from django.shortcuts import get_object_or_404
+from django.http import Http404
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.decorators import api_view, permission_classes
@@ -58,6 +58,15 @@ def _errors(serializer):
         k: [str(m) for m in v] for k, v in serializer.errors.items()}}, status=status.HTTP_400_BAD_REQUEST)
 
 
+def _current_or_404(qs, model):
+    """The product the storefront shows for `model` (model_number is not
+    unique, see ProductInfo.objects.current)."""
+    product = qs.current(model)
+    if product is None:
+        raise Http404('Product not found')
+    return product
+
+
 def _product_qs():
     return ProductInfo.objects.prefetch_related(
         Prefetch('productInstance', queryset=ProductInstance.objects.prefetch_related('productImage')))
@@ -69,7 +78,7 @@ def _approved(product):
 
 
 def _product_reviews_response(model):
-    product = get_object_or_404(ProductInfo, model_number=model)
+    product = _current_or_404(ProductInfo.objects, model)
     qs = _approved(product)
     agg = qs.aggregate(avg=Avg('rating'), count=Count('id'))
     dist = {str(i): 0 for i in range(1, 6)}
@@ -91,7 +100,7 @@ def product_review(request, model):
     if not request.user.is_authenticated:
         return Response({'error': 'Please sign in to write a review.', 'reason': elig.REASON_LOGIN_REQUIRED},
                         status=status.HTTP_401_UNAUTHORIZED)
-    product = get_object_or_404(ProductInfo, model_number=model)
+    product = _current_or_404(ProductInfo.objects, model)
     result = elig.check_account(request.user, product)
     if not result.eligible:
         return Response({'error': 'Only verified buyers can review this frame.', 'reason': result.reason},
@@ -116,7 +125,7 @@ def product_review(request, model):
 @api_view(['GET'])
 @permission_classes([AllowAny])
 def eligibility(request, model):
-    product = get_object_or_404(_product_qs(), model_number=model)
+    product = _current_or_404(_product_qs(), model)
     result = elig.check_account(request.user, product)
     instance = result.order_item.frame if result.order_item is not None else None
     return Response({
