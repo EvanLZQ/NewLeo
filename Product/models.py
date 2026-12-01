@@ -6,7 +6,24 @@ from django.utils.safestring import mark_safe
 from .highlights import validate_highlights
 
 __all__ = ['ProductTag', 'ProductInstance', 'ProductPromotion',
-           'ProductInfo', 'ProductReview', 'ProductImage', 'ProductColorImg']
+           'ProductInfo', 'ProductReview', 'ProductImage', 'ProductColorImg',
+           'ProductImportBatch', 'ProductImportBatchItem']
+
+
+class ProductInfoQuerySet(models.QuerySet):
+    def current(self, model_number):
+        """The ProductInfo the storefront means by `model_number`.
+
+        model_number is not unique: when a model is re-imported as a new
+        product, the old record stays (orders, reviews and try-on images keep
+        pointing at it) with its SKUs renamed and offline. Prefer the record
+        that has an online SKU, then the newest. None when there is none.
+        """
+        online = ProductInstance.objects.filter(product=models.OuterRef('pk'), online=True)
+        return (self.filter(model_number=model_number)
+                .annotate(_has_online=models.Exists(online))
+                .order_by('-_has_online', '-created_at', '-id')
+                .first())
 
 
 class ProductInfo(models.Model):
@@ -46,6 +63,8 @@ class ProductInfo(models.Model):
         help_text='Selling points shown as cards on the product page. One per line: "Title | short text".')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    objects = ProductInfoQuerySet.as_manager()
 
     def __str__(self):
         return self.model_number
@@ -152,11 +171,15 @@ class ProductImage(models.Model):
         # photo try-on. One per colour; see `import_tryon_images`.
         ('tryon', 'Try-on'),
     ], default='carousel')
+    # Display order within the colour (carousel_img[0] is the front photo the
+    # lens-tint overlay is traced from). Ties fall back to upload order.
+    sort_order = models.PositiveSmallIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         db_table = 'ProductImage'
+        ordering = ['sort_order', 'id']
         verbose_name = 'Product Image'
         verbose_name_plural = 'Product Images'
 
@@ -299,3 +322,66 @@ class ProductColorImg(models.Model):
         db_table = 'ProductColorImg'
         verbose_name = 'Product Color Image'
         verbose_name_plural = 'Product Color Images'
+
+
+class ProductImportBatch(models.Model):
+    """One applied product import (Excel + optional images zip).
+
+    Records what the import created and what the updated rows looked like
+    before, so the most recent batch can be rolled back. See
+    Product/services/product_import/.
+    """
+    STATUS_APPLIED = 'applied'
+    STATUS_ROLLED_BACK = 'rolled_back'
+    STATUS_CHOICES = [(STATUS_APPLIED, 'Applied'), (STATUS_ROLLED_BACK, 'Rolled back')]
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='product_import_batches')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default=STATUS_APPLIED)
+    original_filename = models.CharField(max_length=255, blank=True)
+    excel_file = models.FileField(upload_to='product_imports/', blank=True)
+    zip_filename = models.CharField(max_length=255, blank=True)
+    zip_sha256 = models.CharField(max_length=64, blank=True)
+    options = models.JSONField(default=dict, blank=True)
+    summary = models.JSONField(default=dict, blank=True)
+    warning_count = models.PositiveIntegerField(default=0)
+    rolled_back_at = models.DateTimeField(null=True, blank=True)
+    rolled_back_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='+')
+
+    def __str__(self):
+        return f'Import #{self.pk} ({self.original_filename})'
+
+    class Meta:
+        db_table = 'ProductImportBatch'
+        verbose_name = 'Product Import'
+        verbose_name_plural = 'Product Imports'
+        ordering = ['-id']
+
+
+class ProductImportBatchItem(models.Model):
+    """One object a batch created / updated / retired.
+
+    `before` holds the changed fields' old values (updates and retirements);
+    `file` the storage path of a file the batch wrote (deleted on rollback).
+    """
+    ACTION_CREATE = 'create'
+    ACTION_UPDATE = 'update'
+    ACTION_RETIRE = 'retire'
+    ACTION_CHOICES = [(ACTION_CREATE, 'Create'), (ACTION_UPDATE, 'Update'),
+                      (ACTION_RETIRE, 'Retire')]
+
+    batch = models.ForeignKey(ProductImportBatch, on_delete=models.CASCADE, related_name='items')
+    kind = models.CharField(max_length=30)  # productinfo / productinstance / productimage / colorimg
+    object_id = models.PositiveIntegerField()
+    action = models.CharField(max_length=10, choices=ACTION_CHOICES)
+    label = models.CharField(max_length=100, blank=True)
+    before = models.JSONField(null=True, blank=True)
+    file = models.CharField(max_length=255, blank=True)
+
+    class Meta:
+        db_table = 'ProductImportBatchItem'
+        ordering = ['id']

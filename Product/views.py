@@ -6,7 +6,8 @@ from django.core.paginator import Paginator
 import logging
 import random
 
-from .models import *
+from .models import *  # noqa: F403
+from .models import ProductInfo
 from .serializer import *
 
 
@@ -135,9 +136,10 @@ def getProduct(request, sku):
 
 @api_view(['GET'])
 def getModel(request, model):
-    try:
-        product = ProductInfo.objects.get(model_number=model)
-    except ProductInfo.DoesNotExist:
+    # model_number is not unique (a re-imported model keeps its old, offline
+    # record); current() picks the one the storefront should show.
+    product = ProductInfo.objects.current(model)
+    if product is None:
         return Response({'error': 'Product not found'}, status=404)
     serializer = ProductSerializer(product, many=False)
     return Response(serializer.data)

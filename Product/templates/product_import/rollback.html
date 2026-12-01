@@ -1,0 +1,17 @@
+{% extends "admin/base_site.html" %}
+{% block content %}
+<div id="content-main" style="max-width:900px;">
+  <h1>{{ title }}</h1>
+  <p>{{ batch.created_at|date:"Y-m-d H:i" }}，{{ batch.created_by|default:"" }}，文件 {{ batch.original_filename }}</p>
+  <p>回滚会：删除本批新建的 {{ counts.create }} 条记录（产品、SKU、图片、色块，及其文件），还原 {{ counts.update }} 条被更新的记录，
+     把 {{ counts.retire }} 个下架改名的老 SKU 恢复原名和上架状态。</p>
+  {% if problems %}
+    <p class="errornote">不能回滚：{% for p in problems %}{{ p }}{% if not forloop.last %}；{% endif %}{% endfor %}</p>
+  {% else %}
+  <form method="post">{% csrf_token %}
+    <input type="submit" class="default" value="确认回滚" data-testid="import-rollback">
+    <a href="{% url 'admin:Product_productinfo_import' %}" class="button cancel-link">取消</a>
+  </form>
+  {% endif %}
+</div>
+{% endblock %}

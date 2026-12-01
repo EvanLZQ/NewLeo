@@ -28,6 +28,10 @@ Field handling on import (mirrors the export rules in reverse):
   * FileField/ImageField → SKIPPED (URLs in the export aren't re-importable as files)
   * ``password``         → SKIPPED (sensitive)
   * ``created_at`` / ``updated_at`` → SKIPPED (auto-managed)
+
+Only superusers can open the page (and see the button). Product models
+drop the URL altogether; they use the product importer
+(Product/services/product_import).
 """
 import json
 from datetime import date, datetime, time
@@ -35,6 +39,7 @@ from decimal import Decimal, InvalidOperation
 
 from django import forms
 from django.contrib import admin, messages
+from django.core.exceptions import PermissionDenied
 from django.db import transaction
 from django.db.models import (
     BooleanField,
@@ -333,7 +338,11 @@ class _UploadForm(forms.Form):
 
 
 def _import_view(modeladmin, request):
-    """Admin view: GET shows the upload form, POST runs the import."""
+    """Admin view: GET shows the upload form, POST runs the import.
+
+    Superusers only: this writes any registered model in bulk."""
+    if not request.user.is_superuser:
+        raise PermissionDenied
     opts = modeladmin.model._meta
     changelist_url = reverse(
         f"admin:{opts.app_label}_{opts.model_name}_changelist"

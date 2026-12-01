@@ -186,8 +186,9 @@ class WishListSerializer(serializers.ModelSerializer):
         instance.product.clear()
         for product_data in products_data:
             product_model = product_data.get('model_number')
-            product_instance = ProductInfo.objects.get(
-                model_number=product_model)
+            product_instance = ProductInfo.objects.current(product_model)
+            if product_instance is None:
+                raise ProductInfo.DoesNotExist(product_model)
             instance.product.add(product_instance)
 
         # Update other fields

@@ -1,14 +1,19 @@
-{# Project-level override that adds an "Import from Excel" button next to     #}
-{# the standard "Add" button on every changelist. Falls back to the parent    #}
-{# template (Jazzmin's, then Django's contrib admin) for everything else.     #}
+{# Project-level override: adds the generic "Import from Excel" button       #}
+{# (Leoptique/admin_import.py) next to "Add", for superusers only, and only  #}
+{# on admins that still have that URL (product admins remove it).           #}
 {% extends "admin/change_list.html" %}
 {% load i18n admin_urls %}
 
 {% block object-tools-items %}
+    {% if request.user.is_superuser %}
+    {% url 'admin:'|add:opts.app_label|add:'_'|add:opts.model_name|add:'_import_xlsx' as import_xlsx_url %}
+    {% if import_xlsx_url %}
     <li>
-        <a href="{% url 'admin:'|add:opts.app_label|add:'_'|add:opts.model_name|add:'_import_xlsx' %}" class="importlink">
+        <a href="{{ import_xlsx_url }}" class="importlink">
             {% blocktrans with name=opts.verbose_name_plural|capfirst %}Import {{ name }} from Excel{% endblocktrans %}
         </a>
     </li>
+    {% endif %}
+    {% endif %}
     {{ block.super }}
 {% endblock %}
