@@ -265,6 +265,35 @@ class ApplyTests(ImportTestBase):
         self.assertFalse(ProductImportBatch.objects.exists())
         self.assertEqual(self.media_files(), before)
 
+    def test_swatch_only_patch_for_existing_sku(self):
+        # 1226 batch follow-up: SKUs imported without a swatch get one from a
+        # sheet with only model_number / sku / swatch. Nothing else changes.
+        self.apply([row('7115', '7115-FLR-003', 'Floral')], self.files('7115-FLR-003'))
+        inst = ProductInstance.objects.get()
+        self.assertIsNone(inst.color_img)
+        product_before = ProductInfo.objects.values().get()
+        images_before = list(inst.productImage.values_list('id', flat=True))
+        patch = {k: None for k in KEYS}
+        patch.update(model_number='7115', sku='7115-FLR-003', swatch='7115-flr-003.webp')
+        files = {'_swatches/7115-flr-003.webp': img_bytes((80, 80), fmt='WEBP')}
+        result = run([patch], files)
+        s = result.plan.summary()
+        self.assertEqual((s['skus_update'], s['swatches_new'], s['models_unchanged']), (1, 1, 1))
+        batch = pi.apply(result)
+        inst.refresh_from_db()
+        self.assertEqual(inst.color_img.title, '7115-flr-003')
+        self.assertEqual(inst.color_display_name, 'Floral')
+        self.assertEqual(ProductInfo.objects.values().get(), product_before)
+        self.assertEqual(list(inst.productImage.values_list('id', flat=True)), images_before)
+        # same patch again: nothing to do, no second swatch
+        again = run([patch], files).plan.summary()
+        self.assertEqual((again['skus_unchanged'], again['swatches_new']), (1, 0))
+        with self.captureOnCommitCallbacks(execute=True):
+            pi.rollback_batch(batch)
+        inst.refresh_from_db()
+        self.assertIsNone(inst.color_img)
+        self.assertEqual(ProductColorImg.objects.count(), 0)
+
     def test_swatch_from_zip_and_reuse_by_title(self):
         ProductColorImg.objects.create(title='Gold', color_img='product_color_images/gold.webp')
         files = {'_swatches/black-and-gold.webp': img_bytes((40, 40), fmt='WEBP')}
