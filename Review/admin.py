@@ -6,6 +6,7 @@ from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html
 
+from Leoptique.admin_roles import RoleFieldPermissionMixin
 from Product.models import ProductReview
 
 from .models import ReviewInvite, ReviewInviteOptOut
@@ -51,7 +52,8 @@ def _moderate(request, queryset, new_status, reason=''):
 
 
 @admin.register(ProductReview)
-class ProductReviewAdmin(admin.ModelAdmin):
+class ProductReviewAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
+    PRICE_FIELDS = ()
     form = ProductReviewAdminForm
     list_display = ('title', 'product_link', 'stars', 'author', 'verified', 'status_badge',
                     'created_at', 'moderated_by')

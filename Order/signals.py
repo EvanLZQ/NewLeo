@@ -52,6 +52,11 @@ def order_updated_handler(sender, instance, created, **kwargs):
     if not (status_changed or tracking_changed):
         return
 
+    # Admin can set _skip_status_email=True to suppress the email while still
+    # recording the OrderStatusEvent timeline entry above.
+    if getattr(instance, '_skip_status_email', False):
+        return
+
     from Order.email_service import send_order_status_update
     try:
         send_order_status_update(instance)

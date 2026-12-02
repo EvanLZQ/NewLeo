@@ -8,6 +8,7 @@ from django.urls import path, reverse
 from django.utils import timezone
 from django.utils.html import format_html
 
+from Leoptique.admin_roles import RoleFieldPermissionMixin
 from .models import (
     LensType,
     LensFunctionPath,
@@ -24,34 +25,38 @@ from . import price_table
 
 # ---------- Inlines ----------
 
-class LensFunctionPathInline(admin.TabularInline):
+class LensFunctionPathInline(RoleFieldPermissionMixin, admin.TabularInline):
     model = LensFunctionPath
     extra = 0
     fields = ("function_code", "function_label", "sun_type",
               "color_required", "extra_price", "sort_order", "is_active")
     ordering = ("sort_order", "id")
+    PRICE_FIELDS = ('extra_price',)
 
 
-class LensIndexOptionInline(admin.TabularInline):
+class LensIndexOptionInline(RoleFieldPermissionMixin, admin.TabularInline):
     model = LensIndexOption
     extra = 0
     fields = ("tier", "option_label", "index_value",
               "price", "sort_order", "is_active")
     ordering = ("sort_order", "id")
+    PRICE_FIELDS = ('price',)
 
 
-class LensColorOptionInline(admin.TabularInline):
+class LensColorOptionInline(RoleFieldPermissionMixin, admin.TabularInline):
     model = LensColorOption
     extra = 0
     fields = ("color_name", "extra_price", "swatch_hex", "swatch_density",
               "swatch_family", "sort_order", "is_active")
     ordering = ("sort_order", "id")
+    PRICE_FIELDS = ('extra_price',)
 
 
 # ---------- Admin registrations ----------
 
 @admin.register(LensType)
-class LensTypeAdmin(admin.ModelAdmin):
+class LensTypeAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
+    PRICE_FIELDS = ()
     list_display = ("label", "code", "is_prescription_required", "is_reader",
                      "index_recommendation_category", "sort_order", "is_active", "updated_at")
     list_filter = ("is_prescription_required", "is_reader",
@@ -64,7 +69,8 @@ class LensTypeAdmin(admin.ModelAdmin):
 
 
 @admin.register(LensFunctionPath)
-class LensFunctionPathAdmin(admin.ModelAdmin):
+class LensFunctionPathAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
+    PRICE_FIELDS = ('extra_price')
     list_display = ("lens_type", "function_code", "sun_type",
                      "color_required", "extra_price", "sort_order", "is_active", "updated_at")
     list_filter = ("lens_type", "function_code", "sun_type", "is_active")
@@ -76,7 +82,8 @@ class LensFunctionPathAdmin(admin.ModelAdmin):
 
 
 @admin.register(LensIndexOption)
-class LensIndexOptionAdmin(admin.ModelAdmin):
+class LensIndexOptionAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
+    PRICE_FIELDS = ('price',)
     list_display = ("lens_type", "tier", "option_label",
                      "index_value", "price", "sort_order", "is_active", "updated_at")
     list_filter = ("tier", "is_active", "lens_type")
@@ -86,7 +93,8 @@ class LensIndexOptionAdmin(admin.ModelAdmin):
 
 
 @admin.register(LensColorOption)
-class LensColorOptionAdmin(admin.ModelAdmin):
+class LensColorOptionAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
+    PRICE_FIELDS = ('extra_price',)
     list_display = ("function_path", "color_name", "swatch_preview", "swatch_hex",
                      "swatch_density", "swatch_family", "extra_price",
                      "available_index_values", "sort_order", "is_active", "updated_at")
@@ -110,7 +118,8 @@ class LensColorOptionAdmin(admin.ModelAdmin):
 
 
 @admin.register(LensCoating)
-class LensCoatingAdmin(admin.ModelAdmin):
+class LensCoatingAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
+    PRICE_FIELDS = ('price',)
     list_display = ("label", "code", "price", "is_included", "exclusive_group",
                      "is_recommended", "sort_order", "is_active", "updated_at")
     list_filter = ("is_included", "is_recommended", "is_active", "exclusive_group")
@@ -119,13 +128,15 @@ class LensCoatingAdmin(admin.ModelAdmin):
 
 
 @admin.register(LensReaderStrength)
-class LensReaderStrengthAdmin(admin.ModelAdmin):
+class LensReaderStrengthAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
+    PRICE_FIELDS = ('price',)
     list_display = ("label", "strength_value", "price", "sort_order", "is_active", "updated_at")
     ordering = ("sort_order", "id")
 
 
 @admin.register(LensIndexRecommendationRule)
-class LensIndexRecommendationRuleAdmin(admin.ModelAdmin):
+class LensIndexRecommendationRuleAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
+    PRICE_FIELDS = ()
     list_display = ("category", "max_combined_power", "available_index_values",
                      "recommended_index_value", "sort_order", "updated_at")
     list_filter = ("category",)

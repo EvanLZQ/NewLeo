@@ -8,6 +8,7 @@ from django.shortcuts import redirect  # 通用重定向
 from django.utils.html import format_html
 from django.utils.safestring import mark_safe  # 预览图片 HTML
 
+from Leoptique.admin_roles import RoleFieldPermissionMixin
 from .models import *  # noqa: F403
 from .models import ProductImportBatch
 from .highlights import (LINE_SEPARATOR, MAX_HIGHLIGHTS, format_highlight_lines,
@@ -129,13 +130,15 @@ class ProductImageInline(admin.StackedInline):
     image_preview.short_description = "Preview"  # 列名
 
 
-class ProductInstanceInline(admin.StackedInline):
+class ProductInstanceInline(RoleFieldPermissionMixin, admin.StackedInline):
     model = ProductInstance
     extra = 1
+    PRICE_FIELDS = ('price', 'reduced_price')
 
 
-class ProductInstanceAdmin(NoGenericImportMixin, admin.ModelAdmin):
+class ProductInstanceAdmin(RoleFieldPermissionMixin, NoGenericImportMixin, admin.ModelAdmin):
     inlines = [ProductImageInline, ]
+    PRICE_FIELDS = ('price', 'reduced_price')
 
     @admin.display(description="Model Number")
     def get_model_number(self, obj):
@@ -144,10 +147,39 @@ class ProductInstanceAdmin(NoGenericImportMixin, admin.ModelAdmin):
     list_display = ["get_model_number", "sku", "online"]
     search_fields = ["sku", "product__model_number"]
 
+    def delete_model(self, request, obj):
+        from Order.models import CompleteSet, OrderLineItem
+        if (CompleteSet.objects.filter(frame=obj).exists()
+                or OrderLineItem.objects.filter(product=obj).exists()):
+            self.message_user(
+                request,
+                f'SKU {obj.sku} 已有订单引用，不能删除。如需下架请将 online 改为否。',
+                level=messages.ERROR,
+            )
+            return
+        super().delete_model(request, obj)
 
-class ProductInfoAdmin(NoGenericImportMixin, admin.ModelAdmin):
+    def delete_queryset(self, request, queryset):
+        from Order.models import CompleteSet, OrderLineItem
+        blocked = set(
+            CompleteSet.objects.filter(frame__in=queryset).values_list('frame_id', flat=True)
+        ) | set(
+            OrderLineItem.objects.filter(product__in=queryset).values_list('product_id', flat=True)
+        )
+        if blocked:
+            self.message_user(
+                request,
+                f'{len(blocked)} 个 SKU 已有订单引用，本次批量删除已取消。如需下架请改为将 online 设为否。',
+                level=messages.ERROR,
+            )
+            return
+        queryset.delete()
+
+
+class ProductInfoAdmin(RoleFieldPermissionMixin, NoGenericImportMixin, admin.ModelAdmin):
     inlines = [ProductInstanceInline, ProductTagInline]  # 保留你原有 inline
     form = ProductInfoAdminForm  # highlights 用一行一条的文本框编辑
+    PRICE_FIELDS = ('price', 'rmb_price')
 
     @admin.display(description="Model Number")
     def display_model_number(self, obj):
@@ -186,6 +218,42 @@ class ProductInfoAdmin(NoGenericImportMixin, admin.ModelAdmin):
         extra_context = extra_context or {}
         extra_context["can_import_products"] = request.user.is_superuser
         return super().changelist_view(request, extra_context=extra_context)
+
+    def delete_model(self, request, obj):
+        from Order.models import CompleteSet
+        from Product.models import ProductReview
+        has_orders = CompleteSet.objects.filter(frame__product=obj).exists()
+        has_reviews = ProductReview.objects.filter(product=obj).exists()
+        if has_orders or has_reviews:
+            reason = '已有订单引用' if has_orders else '已有评价引用'
+            self.message_user(
+                request,
+                f'商品 {obj.model_number} {reason}，不能删除。请改为下架所有 SKU。',
+                level=messages.ERROR,
+            )
+            return
+        super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        from Order.models import CompleteSet
+        from Product.models import ProductReview
+        blocked_orders = set(
+            CompleteSet.objects.filter(frame__product__in=queryset)
+            .values_list('frame__product_id', flat=True)
+        )
+        blocked_reviews = set(
+            ProductReview.objects.filter(product__in=queryset)
+            .values_list('product_id', flat=True)
+        )
+        blocked = blocked_orders | blocked_reviews
+        if blocked:
+            self.message_user(
+                request,
+                f'{len(blocked)} 个商品已有订单或评价引用，本次批量删除已取消。请改为下架所有 SKU。',
+                level=messages.ERROR,
+            )
+            return
+        queryset.delete()
 
     def _import_context(self, request, **kw):
         return {**self.admin_site.each_context(request), "opts": self.model._meta,

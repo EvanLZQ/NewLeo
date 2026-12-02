@@ -68,7 +68,9 @@ class OrderInfo(models.Model):
         # Try .email first, fall back to .username (EmailField with the actual address).
         if not self.email and self.customer_id:
             self.email = self.customer.email or self.customer.username or ''
-        OrderService.update_order_totals(self)
+        # Admin path sets _skip_totals=True to avoid re-pricing historical orders.
+        if not getattr(self, '_skip_totals', False):
+            OrderService.update_order_totals(self)
         super(OrderInfo, self).save(*args, **kwargs)
 
     class Meta:
@@ -195,7 +197,7 @@ class OrderHasAddress(models.Model):
 
 class OrderLineItem(models.Model):
     product = models.ForeignKey(
-        'Product.ProductInstance', on_delete=models.CASCADE)
+        'Product.ProductInstance', on_delete=models.PROTECT)
     order = models.ForeignKey(
         'Order.OrderInfo', on_delete=models.CASCADE)
     quantity = models.IntegerField(
@@ -209,7 +211,7 @@ class CompleteSet(models.Model):
     order = models.ForeignKey(
         'Order.OrderInfo', on_delete=models.SET_NULL, null=True)
     frame = models.ForeignKey(
-        'Product.ProductInstance', on_delete=models.CASCADE)
+        'Product.ProductInstance', on_delete=models.PROTECT)
     lens_type = models.ForeignKey(
         'lens_workflow.LensType',
         on_delete=models.SET_NULL, null=True, blank=True,
