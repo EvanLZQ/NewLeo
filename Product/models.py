@@ -145,6 +145,9 @@ class ProductInstance(models.Model):
     def save(self, *args, **kwargs):
         if not self.price and self.product_id:
             self.price = self.product.price
+        if not self.slug and self.sku:
+            from Product.utils import generate_unique_slug  # noqa: PLC0415
+            self.slug = generate_unique_slug(self.sku, exclude_pk=self.pk)
         super().save(*args, **kwargs)
 
     def color_image_preview(self):

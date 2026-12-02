@@ -1,0 +1,62 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+  <a href="{% url 'admin:index' %}">{% trans 'Home' %}</a>
+  &rsaquo; <a href="{% url 'admin:Product_productinfo_changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+  &rsaquo; <a href="{{ source_change_url }}">{{ source.model_number }}</a>
+  &rsaquo; 复制型号
+</div>
+{% endblock %}
+
+{% block extrastyle %}{{ block.super }}
+<style>
+  .pa-box { border-radius:6px; padding:16px 20px; margin:16px 0; background:#f5f5f5; border:1px solid #ddd; }
+  .pa-src td { padding:4px 8px; vertical-align:top; }
+  .pa-src th { padding:4px 8px; text-align:left; color:#666; font-weight:normal; white-space:nowrap; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div id="content-main">
+  <h1>{{ title }}</h1>
+
+  <div class="pa-box">
+    <p><strong>来源型号：</strong>{{ source.model_number }}{% if source.name %} — {{ source.name }}{% endif %}</p>
+    <table class="pa-src">
+      <tr><th>供应商</th><td>{{ source.supplier }}</td></tr>
+      <tr><th>售价</th><td>{{ source.price }} USD</td></tr>
+      <tr><th>进价</th><td>{{ source.rmb_price }} RMB</td></tr>
+      <tr><th>尺码</th><td>{{ source.letter_size }} / {{ source.string_size }}</td></tr>
+      <tr><th>性别</th><td>{{ source.gender }}</td></tr>
+    </table>
+    <p style="color:#666; font-size:0.9em; margin-top:8px;">
+      复制内容：供应商、名称、描述、全部尺寸、性别、鼻托、样式、PD、亮点、进价/售价、标签。<br>
+      <strong>不复制：</strong>SKU 和图片。新型号创建后请通过"批量添加颜色"添加 SKU。
+    </p>
+  </div>
+
+  <form method="post">
+    {% csrf_token %}
+    <div class="form-row">
+      {% for field in form %}
+      <div>
+        <label for="{{ field.id_for_label }}"><strong>{{ field.label }}</strong>{% if field.field.required %} *{% endif %}</label>
+        {{ field }}
+        {% if field.help_text %}<p class="help">{{ field.help_text }}</p>{% endif %}
+        {% for err in field.errors %}<p class="errornote">{{ err }}</p>{% endfor %}
+      </div>
+      {% endfor %}
+      {% if form.non_field_errors %}
+        <p class="errornote">{{ form.non_field_errors }}</p>
+      {% endif %}
+    </div>
+    <div style="margin-top:16px;">
+      <input type="submit" value="确认复制" class="default" />
+      &nbsp;
+      <a href="{{ source_change_url }}">取消</a>
+    </div>
+  </form>
+</div>
+{% endblock %}

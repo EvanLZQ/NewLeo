@@ -1,0 +1,16 @@
+{% extends "admin/change_form.html" %}
+{% load i18n %}
+
+{% block object-tools-items %}
+  {% if copy_product_url %}
+  <li>
+    <a href="{{ copy_product_url }}" class="historylink">复制型号</a>
+  </li>
+  {% endif %}
+  {% if bulk_add_colors_url %}
+  <li>
+    <a href="{{ bulk_add_colors_url }}" class="historylink">批量添加颜色</a>
+  </li>
+  {% endif %}
+  {{ block.super }}
+{% endblock %}
