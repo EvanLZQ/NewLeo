@@ -208,7 +208,7 @@ class ProductReview(models.Model):
         settings.AUTH_USER_MODEL, blank=True, related_name='approvedby', on_delete=models.SET_NULL, null=True,
         editable=False)
     product = models.ForeignKey(
-        'Product.ProductInfo', on_delete=models.CASCADE, related_name='productReview')
+        'Product.ProductInfo', on_delete=models.PROTECT, related_name='productReview')
     customer = models.ForeignKey(
         'Customer.CustomerInfo', on_delete=models.SET_NULL, related_name='productReview', null=True, blank=True)
     # The order and order item that qualified a verified-buyer review.

@@ -1,11 +1,32 @@
-from django.contrib import admin
+from django import forms
+from django.contrib import admin, messages
 from django.urls import reverse
 from django.utils.html import format_html
 
+from Leoptique.admin_roles import RoleFieldPermissionMixin
 from .models import *
 from .models import OrderStatusEvent  # not in models.__all__
-# Register your models here.
 
+
+# ── 表单 ─────────────────────────────────────────────────────────────────────
+
+class OrderInfoAdminForm(forms.ModelForm):
+    _skip_status_email = forms.BooleanField(
+        required=False,
+        label='不发邮件',
+        help_text='勾选后本次保存不向客户发送状态更新邮件（时间线仍照常记录）',
+    )
+    # comment and payment_type are blank/null in DB for many orders but
+    # ModelForm marks them required by default; override to allow empty values.
+    comment = forms.CharField(required=False, widget=forms.Textarea)
+    payment_type = forms.CharField(required=False, max_length=20)
+
+    class Meta:
+        model = OrderInfo
+        fields = '__all__'
+
+
+# ── Inlines ───────────────────────────────────────────────────────────────────
 
 class OrderStatusEventInline(admin.TabularInline):
     """Read-only trail of status changes (written by Order/signals.py)."""
@@ -27,13 +48,16 @@ def _upload_link(upload):
 
 
 @admin.register(CompleteSet)
-class CompleteSetAdmin(admin.ModelAdmin):
+class CompleteSetAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
     list_display = ('id', 'frame', 'lens_type', 'order', 'prescription',
                     'prescription_file', 'sub_total', 'created_at')
     list_select_related = ('frame', 'lens_type', 'order', 'prescription', 'prescription_upload')
     raw_id_fields = ('prescription_upload',)
     readonly_fields = ('prescription_file', 'created_by', 'lens_summary', 'lens_selection',
                        'lens_line', 'price_version', 'pricing_rx', 'price_snapshot')
+
+    def has_delete_permission(self, request, obj=None):
+        return False
 
     @admin.display(description='Rx upload')
     def prescription_file(self, obj):
@@ -47,7 +71,7 @@ class CompleteSetAdmin(admin.ModelAdmin):
         return selection_labels(obj.lens_selection)['summary']
 
 
-class CompleteSetInline(admin.TabularInline):
+class CompleteSetInline(RoleFieldPermissionMixin, admin.TabularInline):
     """Pairs on this order, with the uploaded prescription file if any."""
     model = CompleteSet
     extra = 0
@@ -71,8 +95,18 @@ class CompleteSetInline(admin.TabularInline):
         return False
 
 
+# ── OrderInfo Admin ───────────────────────────────────────────────────────────
+
+_AMOUNT_READONLY = (
+    'sub_total', 'shipping_cost', 'customs_fee', 'discount',
+    'total_amount', 'accessory_total',
+    'store_credit_used', 'store_credit_gained',
+)
+
+
 @admin.register(OrderInfo)
-class OrderInfoAdmin(admin.ModelAdmin):
+class OrderInfoAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
+    form = OrderInfoAdminForm
     list_display = ('order_number', 'email', 'order_status', 'payment_status',
                     'total_amount', 'shipping_company', 'tracking_number',
                     'created_at')
@@ -83,9 +117,71 @@ class OrderInfoAdmin(admin.ModelAdmin):
     inlines = [CompleteSetInline, OrderStatusEventInline]
     actions = ['send_review_invite_now']
 
+    readonly_fields = _AMOUNT_READONLY + ('order_number', 'created_at', 'updated_at')
+
+    fieldsets = [
+        ('基本信息', {
+            'fields': ('order_number', 'email', 'customer', 'payment_status',
+                       'payment_type', 'address', 'comment', 'issue_order',
+                       'created_at', 'updated_at'),
+        }),
+        ('以下字段变更将给客户发邮件', {
+            'description': '修改订单状态或快递单号后系统会自动发邮件通知客户。'
+                           '如不需要发邮件，请在下方勾选"不发邮件"再保存。',
+            'fields': ('order_status', 'shipping_company', 'tracking_number',
+                       '_skip_status_email'),
+        }),
+        ('金额（只读）', {
+            'fields': ('sub_total', 'shipping_cost', 'customs_fee', 'discount',
+                       'total_amount', 'accessory_total', 'store_credit_used',
+                       'store_credit_gained'),
+        }),
+        ('退款', {
+            'classes': ('collapse',),
+            'fields': ('refound_status', 'refound_amount'),
+        }),
+        ('店铺积分与优惠券', {
+            'classes': ('collapse',),
+            'fields': ('coupon_used', 'order_device'),
+        }),
+    ]
+
+    def has_add_permission(self, request):
+        # 订单应从前台支付流程创建；superuser 保留紧急入口
+        return request.user.is_superuser
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def save_model(self, request, obj, form, change):
+        # 永不重算历史订单金额
+        obj._skip_totals = True
+
+        skip_email = form.cleaned_data.get('_skip_status_email', False)
+        obj._skip_status_email = skip_email
+
+        super().save_model(request, obj, form, change)
+
+        # 保存后告知操作员邮件是否已发
+        if change:
+            changed = form.changed_data
+            email_trigger = 'order_status' in changed or 'tracking_number' in changed
+            if email_trigger:
+                if skip_email:
+                    self.message_user(
+                        request,
+                        '订单状态/快递信息已更新，按你的选择未发邮件给客户。',
+                        messages.INFO,
+                    )
+                else:
+                    self.message_user(
+                        request,
+                        '订单状态/快递信息已更新，已给客户发邮件。',
+                        messages.SUCCESS,
+                    )
+
     @admin.action(description='Send review invitation now (once per order)')
     def send_review_invite_now(self, request, queryset):
-        # Same idempotent path as the cron command, just without the delay.
         from Review.invites import send_invite_for_order
         results = {}
         for order in queryset:
@@ -125,4 +221,3 @@ class OrderPaymentAdmin(admin.ModelAdmin):
 
 admin.site.register(OrderImage)
 admin.site.register(OrderUpdates)
-

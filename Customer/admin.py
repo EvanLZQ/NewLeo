@@ -1,21 +1,55 @@
 from django.contrib import admin
 
+from Leoptique.admin_roles import RoleFieldPermissionMixin
 from .models import CustomerInfo, ShoppingCart, WishList, CustomerMessage, CustomerNotification
 
-# Register your models here.
+# 非 superuser 不可编辑的账号安全字段
+_SECURITY_FIELDS = (
+    'is_superuser', 'is_staff', 'groups', 'user_permissions',
+    'password', 'last_login',
+)
 
 
-class CustomerAdmin(admin.ModelAdmin):
-    list_display = ('username', 'full_name', 'phone')
+class CustomerAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
+    list_display = ('username', 'full_name', 'phone', 'is_staff', 'in_blacklist')
+    search_fields = ('username', 'first_name', 'last_name', 'phone')
+    list_filter = ('is_staff', 'is_superuser', 'in_blacklist')
+    PRICE_FIELDS = ()
+
+    def get_readonly_fields(self, request, obj=None):
+        readonly = list(super().get_readonly_fields(request, obj))
+        # 非 superuser 不能修改账号安全字段
+        if not request.user.is_superuser:
+            for f in _SECURITY_FIELDS:
+                if f not in readonly:
+                    readonly.append(f)
+        return readonly
+
+    def has_change_permission(self, request, obj=None):
+        # 非 superuser 不能编辑 superuser 账号（防提权）
+        if obj is not None and obj.is_superuser and not request.user.is_superuser:
+            return False
+        return super().has_change_permission(request, obj)
+
+    def has_view_permission(self, request, obj=None):
+        # 非 superuser 不能查看 superuser 账号（防止看到密码哈希等敏感信息）
+        if obj is not None and obj.is_superuser and not request.user.is_superuser:
+            return False
+        return super().has_view_permission(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        # 不允许通过 Admin 删除客户账号（使用 is_active=False 代替）
+        return request.user.is_superuser
 
 
-class CustomerMessageAdmin(admin.ModelAdmin):
-    list_display = ('customer', 'subject', 'sent_at',
-                    'read_at', 'message_from')
+class CustomerMessageAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
+    list_display = ('customer', 'subject', 'sent_at', 'read_at', 'message_from')
+    PRICE_FIELDS = ()
 
 
-class CustomerNotificationAdmin(admin.ModelAdmin):
+class CustomerNotificationAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
     list_display = ('customer', 'title', 'created_at')
+    PRICE_FIELDS = ()
 
 
 admin.site.register(CustomerInfo, CustomerAdmin)
