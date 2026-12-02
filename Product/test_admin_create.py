@@ -819,3 +819,419 @@ class ChineseUiTextTest(TestCase):
         url = reverse('admin:Product_productinstance_copy', args=[inst.pk])
         response = c.get(url)
         self.assertContains(response, '复制 SKU')
+
+
+# ================================================================== slug form (symptom 2)
+
+class SlugFormTest(TestCase):
+    """ProductInstanceAdminForm slug behaviour: optional, preserve-on-clear, editable."""
+
+    def setUp(self):
+        self.product = _product(model_number='SLUGFORM01', price='99.00')
+        self.su = _superuser('su_sf')
+        self.add_url = reverse('admin:Product_productinstance_add')
+
+    def _post_add(self, sku, slug=''):
+        """POST to the add page via admin."""
+        c = Client()
+        c.force_login(self.su)
+        data = {
+            'product': self.product.pk,
+            'sku': sku,
+            'slug': slug,
+            'color_display_name': 'Black',
+            'color_base_name': 'black',
+            'stock': '0',
+            'price': '99.00',
+            'reduced_price': '0.00',
+            'online': '',
+            'description': '',
+            'productImage-TOTAL_FORMS': '0',
+            'productImage-INITIAL_FORMS': '0',
+            'productImage-MIN_NUM_FORMS': '0',
+            'productImage-MAX_NUM_FORMS': '1000',
+            'productImage-2-TOTAL_FORMS': '0',
+            'productImage-2-INITIAL_FORMS': '0',
+            'productImage-2-MIN_NUM_FORMS': '0',
+            'productImage-2-MAX_NUM_FORMS': '1000',
+        }
+        return c.post(self.add_url, data, follow=True)
+
+    def _post_change(self, inst, slug='', new_slug=None):
+        """POST to the change page, optionally setting a new slug value."""
+        c = Client()
+        c.force_login(self.su)
+        url = reverse('admin:Product_productinstance_change', args=[inst.pk])
+        data = {
+            'product': self.product.pk,
+            'sku': inst.sku,
+            'slug': new_slug if new_slug is not None else slug,
+            'color_display_name': inst.color_display_name,
+            'color_base_name': inst.color_base_name,
+            'stock': str(inst.stock),
+            'price': str(inst.price),
+            'reduced_price': str(inst.reduced_price),
+            'online': '',
+            'description': inst.description,
+            'productImage-TOTAL_FORMS': '0',
+            'productImage-INITIAL_FORMS': '0',
+            'productImage-MIN_NUM_FORMS': '0',
+            'productImage-MAX_NUM_FORMS': '1000',
+            'productImage-2-TOTAL_FORMS': '0',
+            'productImage-2-INITIAL_FORMS': '0',
+            'productImage-2-MIN_NUM_FORMS': '0',
+            'productImage-2-MAX_NUM_FORMS': '1000',
+        }
+        return c.post(url, data, follow=True)
+
+    def test_new_instance_empty_slug_auto_generated(self):
+        """Add a new SKU with empty slug → slug is auto-generated from SKU."""
+        self._post_add('SFTEST001-BLK-001', slug='')
+        inst = ProductInstance.objects.filter(sku='SFTEST001-BLK-001').first()
+        self.assertIsNotNone(inst)
+        self.assertIsNotNone(inst.slug)
+        self.assertNotEqual(inst.slug, '')
+
+    def test_clear_slug_on_existing_preserves_original(self):
+        """Clear slug for an existing SKU → original slug preserved, URL unchanged."""
+        inst = _instance(self.product, sku='SFTEST002-BLK-001')
+        original_slug = inst.slug
+        self.assertIsNotNone(original_slug)
+
+        self._post_change(inst, slug='')  # submit empty slug
+
+        inst.refresh_from_db()
+        self.assertEqual(inst.slug, original_slug)
+
+    def test_change_slug_to_new_value_saves(self):
+        """Change slug to a new custom value → new slug is saved."""
+        inst = _instance(self.product, sku='SFTEST003-BLK-001')
+        self._post_change(inst, new_slug='my-custom-slug')
+        inst.refresh_from_db()
+        self.assertEqual(inst.slug, 'my-custom-slug')
+
+    def test_color_img_not_required(self):
+        """color_img can be omitted in add/change views without validation error."""
+        resp = self._post_add('SFTEST004-BLK-001', slug='')
+        # Should redirect (302 → 200 follow) not stay on form (which would mean error)
+        inst = ProductInstance.objects.filter(sku='SFTEST004-BLK-001').first()
+        self.assertIsNotNone(inst)
+        self.assertIsNone(inst.color_img)
+
+
+# ================================================================== alt autofill (symptom 3)
+
+class AltAutofillModelSaveTest(TestCase):
+    """ProductImage.save() auto-fills empty alt – the definitive path (not dead save_model)."""
+
+    def test_alt_filled_on_model_save(self):
+        """Saving ProductImage with empty alt fills it from model_number + color."""
+        p = _product(model_number='ALTMDL01')
+        inst = _instance(p, sku='ALTMDL01-BLK-001', color_display_name='Black Gold')
+        img = ProductImage(
+            productInstance=inst,
+            image='product_images/fake.jpg',  # fake path; model save doesn't validate file
+            alt='',
+            image_type='carousel',
+            sort_order=0,
+        )
+        img.save()
+        self.assertEqual(img.alt, 'ALTMDL01 Black Gold')
+
+    def test_existing_alt_not_overwritten_on_save(self):
+        """Non-empty alt is preserved by ProductImage.save()."""
+        p = _product(model_number='ALTMDL02')
+        inst = _instance(p, sku='ALTMDL02-BLK-001', color_display_name='Crystal Blue')
+        img = ProductImage(
+            productInstance=inst,
+            image='product_images/fake2.jpg',
+            alt='Custom importer alt',
+            image_type='carousel',
+            sort_order=0,
+        )
+        img.save()
+        self.assertEqual(img.alt, 'Custom importer alt')
+
+    def test_alt_truncated_at_100_on_save(self):
+        """Auto-generated alt is truncated to 100 chars by ProductImage.save()."""
+        p = _product(model_number='ALTMDL03')
+        inst = _instance(p, sku='ALTMDL03-BLK-001', color_display_name='C' * 95)
+        img = ProductImage(
+            productInstance=inst,
+            image='product_images/fake3.jpg',
+            alt='',
+            image_type='carousel',
+            sort_order=0,
+        )
+        img.save()
+        self.assertLessEqual(len(img.alt), 100)
+
+
+# ================================================================== SKU suggest (symptom 5/B)
+
+class SuggestCopySkuTest(TestCase):
+    """_suggest_copy_sku(): no -COPY, ≤20 chars, correct format, conflict-safe."""
+
+    def setUp(self):
+        from Product.admin_create import _suggest_copy_sku
+        self._suggest = _suggest_copy_sku
+        self.product = _product(model_number='A01078', price='99.00')
+
+    def _make_inst(self, sku, base='black', product=None):
+        return _instance(product or self.product, sku=sku,
+                         color_base_name=base, color_display_name='Test')
+
+    def test_no_copy_suffix(self):
+        inst = self._make_inst('A01078-BLK-001')
+        suggestion = self._suggest(inst)
+        self.assertNotIn('-COPY', suggestion)
+        self.assertNotIn('COPY', suggestion)
+
+    def test_max_20_chars(self):
+        inst = self._make_inst('A01078-BLK-001')
+        suggestion = self._suggest(inst)
+        self.assertLessEqual(len(suggestion), 20)
+
+    def test_long_model_number_truncated(self):
+        long_product = _product(model_number='AVERYLONGMOD001', price='99.00')
+        # SKU must be ≤20 chars; use a short one independent of model_number
+        inst = _instance(long_product, sku='LONGMDL-BLK-001',
+                         color_base_name='black', color_display_name='Black')
+        suggestion = self._suggest(inst)
+        self.assertLessEqual(len(suggestion), 20)
+        self.assertNotIn('-COPY', suggestion)
+
+    def test_conflict_resolution_increments_sequence(self):
+        """If 001 is taken, suggest 002."""
+        inst = self._make_inst('A01078-BLK-001')
+        suggestion_1 = self._suggest(inst)
+        # Create the suggested SKU to force a conflict
+        taken = _instance(self.product, sku=suggestion_1,
+                          color_base_name='black', color_display_name='Black')
+        suggestion_2 = self._suggest(inst)
+        self.assertNotEqual(suggestion_1, suggestion_2)
+        self.assertLessEqual(len(suggestion_2), 20)
+        self.assertFalse(ProductInstance.objects.filter(sku=suggestion_2).exists())
+
+    def test_overflow_fallback_max_20(self):
+        """When all 001-999 are taken, fallback is still ≤20 chars."""
+        from Product.admin_create import _suggest_copy_sku
+        from unittest.mock import patch
+        # Patch ProductInstance.objects.filter to always return truthy
+        with patch('Product.admin_create.ProductInstance.objects') as mock_mgr:
+            mock_mgr.filter.return_value.exists.return_value = True
+            inst = self._make_inst('A01078-BLK-001')
+            inst.product = self.product
+            suggestion = _suggest_copy_sku(inst)
+        self.assertLessEqual(len(suggestion), 20)
+
+    def test_color_code_map_used(self):
+        """Known color base names produce expected codes (BLK, BLU, GRY…)."""
+        from Product.admin_create import _COLOR_CODE_MAP
+        for base, expected_code in [('black', 'BLK'), ('blue', 'BLU'), ('gray', 'GRY'),
+                                     ('green', 'GRE'), ('red', 'RED'), ('purple', 'PUR')]:
+            inst = _instance(self.product, sku=f'A01078-{expected_code}-TST',
+                             color_base_name=base, color_display_name='Test')
+            suggestion = self._suggest(inst)
+            self.assertIn(f'-{expected_code}-', suggestion,
+                          f'Expected code {expected_code} for base={base}, got {suggestion!r}')
+            inst.delete()
+
+    def test_copy_sku_page_suggestion_no_copy(self):
+        """copy_sku_view renders initial new_sku without -COPY."""
+        inst = self._make_inst('A01078-BLK-050')
+        su = _superuser('su_sug')
+        c = Client()
+        c.force_login(su)
+        url = reverse('admin:Product_productinstance_copy', args=[inst.pk])
+        resp = c.get(url)
+        self.assertEqual(resp.status_code, 200)
+        content = resp.content.decode()
+        self.assertNotIn('-COPY', content)
+        # Suggested value must appear somewhere in the form
+        suggestion = self._suggest(inst)
+        self.assertIn(suggestion, content)
+
+
+# ================================================================== role permissions POST (symptom 7)
+
+def _add_order_perm(user):
+    from django.contrib.contenttypes.models import ContentType
+    from django.contrib.auth.models import Permission
+    from Order.models import OrderInfo
+    ct = ContentType.objects.get_for_model(OrderInfo)
+    for perm in Permission.objects.filter(content_type=ct,
+                                          codename__in=['view_orderinfo', 'change_orderinfo']):
+        user.user_permissions.add(perm)
+
+
+def _warehouse_with_order_perm(username='wh_rp'):
+    u = User.objects.create_user(f'{username}@test.com', 'pass123', is_staff=True)
+    g, _ = Group.objects.get_or_create(name='仓库')
+    u.groups.add(g)
+    from django.contrib.contenttypes.models import ContentType
+    from django.contrib.auth.models import Permission
+    ct_inst = ContentType.objects.get_for_model(ProductInstance)
+    for perm in Permission.objects.filter(
+        content_type=ct_inst,
+        codename__in=['view_productinstance', 'change_productinstance'],
+    ):
+        u.user_permissions.add(perm)
+    return u
+
+
+def _cs_with_order_perm(username='cs_rp'):
+    u = User.objects.create_user(f'{username}@test.com', 'pass123', is_staff=True)
+    g, _ = Group.objects.get_or_create(name='客服')
+    u.groups.add(g)
+    _add_order_perm(u)
+    return u
+
+
+def _make_order(email='rp_test@test.com', order_number='RPTORD001'):
+    from Order.models import OrderInfo
+    from decimal import Decimal
+    o = OrderInfo(
+        email=email,
+        order_number=order_number,
+        order_status='PROCESSING',
+        payment_status='PAID',
+        shipping_company='Canada Post',
+        tracking_number='',
+        shipping_cost=Decimal('8.95'),
+        sub_total=Decimal('100.00'),
+        total_amount=Decimal('108.95'),
+        refound_amount=Decimal('0'),
+        comment='',
+    )
+    o._skip_totals = True
+    o.save()
+    return o
+
+
+_INST_MGMT_FORMS = {
+    'productImage-TOTAL_FORMS': '0',
+    'productImage-INITIAL_FORMS': '0',
+    'productImage-MIN_NUM_FORMS': '0',
+    'productImage-MAX_NUM_FORMS': '1000',
+    'productImage-2-TOTAL_FORMS': '0',
+    'productImage-2-INITIAL_FORMS': '0',
+    'productImage-2-MIN_NUM_FORMS': '0',
+    'productImage-2-MAX_NUM_FORMS': '1000',
+}
+
+_ORDER_MGMT_FORMS = {
+    'completeset_set-TOTAL_FORMS': '0',
+    'completeset_set-INITIAL_FORMS': '0',
+    'completeset_set-MIN_NUM_FORMS': '0',
+    'completeset_set-MAX_NUM_FORMS': '0',
+    'status_events-TOTAL_FORMS': '0',
+    'status_events-INITIAL_FORMS': '0',
+    'status_events-MIN_NUM_FORMS': '0',
+    'status_events-MAX_NUM_FORMS': '0',
+}
+
+
+class WarehouseStockEditPostTest(TestCase):
+    """Warehouse user: real admin POST changes stock, tampered fields ignored."""
+
+    def setUp(self):
+        self.product = _product(model_number='WHROLE01', price='99.00')
+        self.inst = _instance(self.product, sku='WHROLE01-BLK-001')
+        self.inst.price = Decimal('99.00')
+        self.inst.stock = 5
+        self.inst.online = False
+        self.inst.save()
+        self.wh = _warehouse_with_order_perm('wh_rp1')
+        self.url = reverse('admin:Product_productinstance_change', args=[self.inst.pk])
+
+    def _post(self, overrides=None):
+        c = Client()
+        c.force_login(self.wh)
+        post_data = {**_INST_MGMT_FORMS, 'stock': '10'}
+        if overrides:
+            post_data.update(overrides)
+        return c.post(self.url, post_data, follow=True)
+
+    def test_stock_saved_successfully(self):
+        """Warehouse user can POST a new stock value and it is saved."""
+        resp = self._post()
+        self.assertEqual(resp.status_code, 200)
+        self.inst.refresh_from_db()
+        self.assertEqual(self.inst.stock, 10)
+
+    def test_tampered_price_ignored(self):
+        """price field in POST is ignored (readonly for warehouse)."""
+        self._post({'price': '999.00'})
+        self.inst.refresh_from_db()
+        self.assertEqual(self.inst.price, Decimal('99.00'))
+
+    def test_tampered_online_ignored(self):
+        """online field in POST is ignored (readonly for warehouse)."""
+        self._post({'online': 'on'})
+        self.inst.refresh_from_db()
+        self.assertFalse(self.inst.online)
+
+    def test_tampered_sku_ignored(self):
+        """sku field in POST is ignored (readonly for warehouse)."""
+        self._post({'sku': 'HACKED-SKU-999'})
+        self.inst.refresh_from_db()
+        self.assertEqual(self.inst.sku, 'WHROLE01-BLK-001')
+
+    def test_tampered_reduced_price_ignored(self):
+        """reduced_price field in POST is ignored (readonly for warehouse)."""
+        self._post({'reduced_price': '0.01'})
+        self.inst.refresh_from_db()
+        self.assertEqual(self.inst.reduced_price, Decimal('0.00'))
+
+
+class CsOrderEditPostTest(TestCase):
+    """CS user: real admin POST changes allowed order fields; amount untouched."""
+
+    def setUp(self):
+        self.order = _make_order(order_number='CSROLE001')
+        self.cs = _cs_with_order_perm('cs_rp2')
+        self.url = reverse('admin:Order_orderinfo_change', args=[self.order.pk])
+
+    def _post(self, overrides=None):
+        c = Client()
+        c.force_login(self.cs)
+        post_data = {
+            **_ORDER_MGMT_FORMS,
+            'order_status': 'SHIPPED',
+            'refound_status': '',
+            'refound_amount': '0.00',
+            'comment': 'CS note',
+            'issue_order': '',
+            '_skip_status_email': 'on',
+        }
+        if overrides:
+            post_data.update(overrides)
+        return c.post(self.url, post_data, follow=True)
+
+    def test_order_status_saved(self):
+        """CS user can POST order_status change."""
+        resp = self._post()
+        self.assertEqual(resp.status_code, 200)
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.order_status, 'SHIPPED')
+
+    def test_comment_saved(self):
+        """CS user can POST comment change."""
+        self._post({'comment': 'CS note updated'})
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.comment, 'CS note updated')
+
+    def test_tampered_total_amount_ignored(self):
+        """total_amount in POST is always ignored (readonly at admin class level)."""
+        original_total = self.order.total_amount
+        self._post({'total_amount': '0.01'})
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.total_amount, original_total)
+
+    def test_tampered_shipping_company_ignored(self):
+        """shipping_company not in CS whitelist → readonly → POST value ignored."""
+        original_sc = self.order.shipping_company
+        self._post({'shipping_company': 'HACKED COURIER'})
+        self.order.refresh_from_db()
+        self.assertEqual(self.order.shipping_company, original_sc)

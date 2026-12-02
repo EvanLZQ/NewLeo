@@ -49,8 +49,8 @@
     <div class="form-row">
       <label for="{{ form.lines.id_for_label }}"><strong>{{ form.lines.label }}</strong></label>
       <p class="help">{{ form.lines.help_text }}</p>
-      <p>SKU 建议格式示例：<span class="pa-hint">{{ product.model_number }}-BLK-001</span>
-         <span class="pa-hint">{{ product.model_number }}-BLU-001</span></p>
+      <p>SKU 建议格式示例：<span class="pa-hint">{{ product.model_number|slice:":12" }}-BLK-001</span>
+         <span class="pa-hint">{{ product.model_number|slice:":12" }}-BLU-001</span></p>
       {{ form.lines }}
       {% for err in form.lines.errors %}<p class="errornote">{{ err }}</p>{% endfor %}
     </div>

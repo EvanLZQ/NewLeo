@@ -17,6 +17,7 @@ from django.shortcuts import get_object_or_404, redirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.html import format_html
+from django.utils.safestring import mark_safe
 
 from .models import ProductInfo, ProductInstance
 
@@ -24,6 +25,47 @@ from .models import ProductInfo, ProductInstance
 
 _COLOR_BASE_CHOICES = dict(ProductInstance.COLOR_CHOICES)   # {value: label}
 _COLOR_BASE_VALUES_LOWER = {v.lower(): v for v in _COLOR_BASE_CHOICES}  # label_lower → value
+
+# Standard 3-letter SKU color codes derived from actual data in this codebase
+_COLOR_CODE_MAP = {
+    'aqua':    'AQU',
+    'black':   'BLK',
+    'blue':    'BLU',
+    'fuchsia': 'FLR',
+    'gray':    'GRY',
+    'green':   'GRE',
+    'lime':    'LIM',
+    'maroon':  'BRN',
+    'navy':    'NAV',
+    'olive':   'OLV',
+    'orange':  'ORG',
+    'purple':  'PUR',
+    'red':     'RED',
+    'silver':  'SLV',
+    'teal':    'TEL',
+    'white':   'CLR',
+    'yellow':  'TOR',
+}
+
+
+def _suggest_copy_sku(source: 'ProductInstance') -> str:
+    """Generate a non-conflicting ≤20-char SKU suggestion for copy-SKU view.
+
+    Format: {model_prefix}-{color_code}-{NNN}
+    model_prefix ≤ 12 chars → total ≤ 12+1+3+1+3 = 20 chars.
+    """
+    color_code = _COLOR_CODE_MAP.get(
+        source.color_base_name,
+        source.color_base_name[:3].upper(),
+    )
+    max_model_len = 12  # 20 − len('-XXX-NNN') = 12
+    model_prefix = source.product.model_number[:max_model_len]
+    prefix = f'{model_prefix}-{color_code}-'
+    for seq in range(1, 1000):
+        candidate = f'{prefix}{seq:03d}'
+        if not ProductInstance.objects.filter(sku=candidate).exists():
+            return candidate
+    return f'{prefix}001'  # fallback: all 001-999 taken
 
 
 def _admin_ctx(admin_obj, request, **extra):
@@ -134,11 +176,11 @@ class BulkAddColorsForm(forms.Form):
                                                     'Crystal Blue, blue, A01078-BLU-001\n'
                                                     '…每行一种颜色，支持中英文逗号'}),
         label='颜色列表',
-        help_text=(
+        help_text=mark_safe(
             '每行格式：<code>颜色英文名, 基础色, SKU</code>。'
             '支持中英文逗号，忽略空行。'
             '全部校验通过才创建，任何一行出错整批取消。<br>'
-            f'SKU 建议格式：<code>{{型号}}-颜色代码-序号</code>，例如 <code>A01001-BLK-001</code>。<br>'
+            'SKU 建议格式：<code>{型号}-颜色代码-序号</code>，例如 <code>A01001-BLK-001</code>。<br>'
             '基础色可选值：'
             + '、'.join(sorted(_COLOR_BASE_CHOICES.keys()))
         ),
@@ -294,7 +336,7 @@ class ProductInstanceCreateMixin:
         if not self.has_add_permission(request):
             raise PermissionDenied
 
-        suggested_sku = f'{source.sku}-COPY'
+        suggested_sku = _suggest_copy_sku(source)
         form = CopySkuForm(
             request.POST or None,
             initial={

@@ -189,10 +189,6 @@ class CarouselDetailImageInline(RoleFieldPermissionMixin, admin.TabularInline):
         return _thumb(obj)
     _preview.short_description = '预览'
 
-    def save_model(self, request, obj, form, change):
-        self._fill_alt(obj)
-        super().save_model(request, obj, form, change)
-
     @staticmethod
     def _fill_alt(obj):
         if not obj.alt and obj.productInstance_id:
@@ -221,10 +217,6 @@ class TryonMaskImageInline(RoleFieldPermissionMixin, admin.TabularInline):
         return _thumb(obj, checkerboard=True)
     _preview.short_description = '预览'
 
-    def save_model(self, request, obj, form, change):
-        self._fill_alt(obj)
-        super().save_model(request, obj, form, change)
-
     @staticmethod
     def _fill_alt(obj):
         if not obj.alt and obj.productInstance_id:
@@ -232,6 +224,41 @@ class TryonMaskImageInline(RoleFieldPermissionMixin, admin.TabularInline):
             mn = inst.product.model_number if inst.product_id else ''
             raw = f'{mn} {inst.color_display_name}'.strip()
             obj.alt = raw[:100]
+
+
+# ---- ProductInstanceAdmin standalone form (Symptoms 1 & 2) ----
+
+class ProductInstanceAdminForm(forms.ModelForm):
+    slug = forms.SlugField(
+        max_length=200,
+        required=False,
+        label='Slug',
+        help_text='留空自动生成。已有 SKU 清空后仍保留原 slug（前台 URL 不变）。',
+    )
+    color_img = forms.ModelChoiceField(
+        queryset=ProductColorImg.objects.all(),
+        required=False,
+        label='色块',
+        help_text='如无色块可留空。',
+    )
+
+    class Meta:
+        model = ProductInstance
+        fields = '__all__'
+
+    def clean_slug(self):
+        slug = (self.cleaned_data.get('slug') or '').strip()
+        if not slug:
+            return None  # let model save() generate it; restore in clean() for existing
+        return slug
+
+    def clean(self):
+        cleaned = super().clean()
+        slug = cleaned.get('slug')
+        if slug is None and self.instance.pk:
+            # Existing SKU with slug cleared → preserve current DB slug (URL unchanged)
+            cleaned['slug'] = self.instance.slug
+        return cleaned
 
 
 # ---- SKU inline (compact TabularInline) ----
@@ -272,6 +299,7 @@ class ProductInstanceAdmin(
     NoGenericImportMixin,
     admin.ModelAdmin,
 ):
+    form = ProductInstanceAdminForm
     inlines = [CarouselDetailImageInline, TryonMaskImageInline]
     PRICE_FIELDS = ('price', 'reduced_price')
 

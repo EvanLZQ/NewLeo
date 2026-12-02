@@ -180,6 +180,14 @@ class ProductImage(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    def save(self, *args, **kwargs):
+        if not self.alt and self.productInstance_id:
+            inst = self.productInstance
+            mn = inst.product.model_number if inst.product_id else ''
+            raw = f'{mn} {inst.color_display_name}'.strip()
+            self.alt = raw[:100]
+        super().save(*args, **kwargs)
+
     class Meta:
         db_table = 'ProductImage'
         ordering = ['sort_order', 'id']
