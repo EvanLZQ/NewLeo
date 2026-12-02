@@ -4,4 +4,4 @@ from django.apps import AppConfig
 class ReviewConfig(AppConfig):
     default_auto_field = "django.db.models.BigAutoField"
     name = "Review"
-    verbose_name = "Reviews"
+    verbose_name = "评价"

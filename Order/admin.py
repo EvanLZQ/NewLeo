@@ -59,11 +59,11 @@ class CompleteSetAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
     def has_delete_permission(self, request, obj=None):
         return False
 
-    @admin.display(description='Rx upload')
+    @admin.display(description='处方上传件')
     def prescription_file(self, obj):
         return _upload_link(obj.prescription_upload)
 
-    @admin.display(description='Lens (v2)')
+    @admin.display(description='镜片（v2）')
     def lens_summary(self, obj):
         if not obj.lens_selection:
             return '-'
@@ -79,7 +79,7 @@ class CompleteSetInline(RoleFieldPermissionMixin, admin.TabularInline):
     fields = ('id', 'frame', 'lens_type', 'lens_summary', 'prescription', 'prescription_file', 'sub_total')
     readonly_fields = fields
 
-    @admin.display(description='Lens (v2)')
+    @admin.display(description='镜片（v2）')
     def lens_summary(self, obj):
         if not obj.lens_selection:
             return '-'
@@ -87,7 +87,7 @@ class CompleteSetInline(RoleFieldPermissionMixin, admin.TabularInline):
         return selection_labels(obj.lens_selection)['summary']
     show_change_link = True
 
-    @admin.display(description='Rx upload')
+    @admin.display(description='处方上传件')
     def prescription_file(self, obj):
         return _upload_link(obj.prescription_upload)
 
@@ -180,18 +180,18 @@ class OrderInfoAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
                         messages.SUCCESS,
                     )
 
-    @admin.action(description='Send review invitation now (once per order)')
+    @admin.action(description='立即发送评价邀请（每单限一次）')
     def send_review_invite_now(self, request, queryset):
         from Review.invites import send_invite_for_order
         results = {}
         for order in queryset:
             result = send_invite_for_order(order)
             results[result] = results.get(result, 0) + 1
-        labels = {'sent': 'sent', 'already': 'already invited', 'not-eligible': 'not paid + delivered',
-                  'failed': 'failed (see Review invitations)', 'busy': 'being sent by another run'}
-        summary = ', '.join(f'{n} {labels.get(k, k.replace("skipped:", "skipped: "))}'
+        labels = {'sent': '已发送', 'already': '已发送过', 'not-eligible': '未付款/未签收',
+                  'failed': '发送失败（见评价邀请）', 'busy': '其他进程正在发送'}
+        summary = '，'.join(f'{n} 条{labels.get(k, k)}'
                             for k, n in results.items())
-        self.message_user(request, f'Review invitations: {summary}.')
+        self.message_user(request, f'评价邀请：{summary}。')
 
 
 @admin.register(OrderPayment)

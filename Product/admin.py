@@ -303,7 +303,7 @@ class ProductInstanceAdmin(
     inlines = [CarouselDetailImageInline, TryonMaskImageInline]
     PRICE_FIELDS = ('price', 'reduced_price')
 
-    @admin.display(description="Model Number")
+    @admin.display(description="型号")
     def get_model_number(self, obj):
         return obj.product.model_number if obj.product else "-"
 
@@ -354,11 +354,11 @@ class ProductInfoAdmin(
     form = ProductInfoAdminForm  # highlights 用一行一条的文本框编辑
     PRICE_FIELDS = ('price', 'rmb_price')
 
-    @admin.display(description="Model Number")
+    @admin.display(description="型号")
     def display_model_number(self, obj):
         return obj.model_number
 
-    @admin.display(description="Online SKUs")
+    @admin.display(description="上架 SKU 数")
     def online_skus(self, obj):
         return obj.productInstance.filter(online=True).count()
 
@@ -561,14 +561,14 @@ class ProductImportBatchAdmin(admin.ModelAdmin):
     readonly_fields = [f.name for f in ProductImportBatch._meta.fields]
     ordering = ["-id"]
 
-    @admin.display(description="Summary")
+    @admin.display(description="导入摘要")
     def short_summary(self, obj):
         s = obj.summary or {}
         return (f"新建 {s.get('models_create', 0)} 型号 / {s.get('skus_create', 0)} SKU，"
                 f"更新 {s.get('models_update', 0)} / {s.get('skus_update', 0)}，"
                 f"下架 {s.get('retire_skus', 0)} SKU")
 
-    @admin.display(description="Rollback")
+    @admin.display(description="回滚")
     def rollback_link(self, obj):
         if obj.status != ProductImportBatch.STATUS_APPLIED:
             return "-"
@@ -604,13 +604,13 @@ class ProductColorImgAdmin(NoGenericImportMixin, admin.ModelAdmin):
     def color_image_preview(self, obj):
         return mark_safe(f'<img src="https://admin.eyelovewear.com{obj.color_img.url}" style="max-width: 300px; margin: 5px; border-style: solid;">')
 
-    color_image_preview.short_description = 'Color Image Preview'
+    color_image_preview.short_description = '色块图预览'
 
-    @admin.display(description="Name")
+    @admin.display(description="名称")
     def display_title(self, obj):
         return obj.title
 
-    @admin.display(description="Image")
+    @admin.display(description="图片")
     def display_color_img(self, obj):
         if obj.color_img:
             return mark_safe(f'<img src="{obj.color_img.url}" width="40" height="40">')
@@ -626,7 +626,7 @@ class ProductTagAdmin(NoGenericImportMixin, admin.ModelAdmin):
 
 
 class ProductPromotionAdmin(NoGenericImportMixin, admin.ModelAdmin):
-    @admin.display(description="Type")
+    @admin.display(description="促销类型")
     def display_promo_type(self, obj):
         return obj.get_promo_type_display()
 

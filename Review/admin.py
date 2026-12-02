@@ -27,15 +27,15 @@ class ProductReviewAdminForm(forms.ModelForm):
     def clean(self):
         data = super().clean()
         if data.get('status') == ProductReview.STATUS_REJECTED and not (data.get('rejection_reason') or '').strip():
-            self.add_error('rejection_reason', 'Tell the customer why the review was rejected.')
+            self.add_error('rejection_reason', '请填写拒绝原因，客户将在账户中看到此内容。')
         return data
 
 
 class RejectForm(forms.Form):
     rejection_reason = forms.CharField(
-        label='Reason (shown to the customer)', min_length=5, max_length=1000,
+        label='拒绝原因（客户可见）', min_length=5, max_length=1000,
         widget=forms.Textarea(attrs={'rows': 4, 'cols': 80}),
-        help_text='E.g. "Please describe the frame itself — reviews about shipping go to our support team."')
+        help_text='例："请描述镜框本身——关于物流的反馈请联系我们的客服团队。"')
 
 
 def _moderate(request, queryset, new_status, reason=''):
@@ -72,38 +72,38 @@ class ProductReviewAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
     readonly_fields = ('verified_buyer', 'customer', 'reviewer_email', 'order_link', 'order_item',
                        'submitted_at', 'created_at', 'updated_at', 'moderated_by', 'moderated_at', 'slug')
     fieldsets = (
-        ('Moderation', {'fields': ('status', 'rejection_reason', 'moderated_by', 'moderated_at')}),
-        ('Review', {'fields': ('product', 'rating', 'title', 'content', 'display_name')}),
-        ('Buyer', {'fields': ('verified_buyer', 'customer', 'reviewer_email', 'order_link', 'order_item',
+        ('审核', {'fields': ('status', 'rejection_reason', 'moderated_by', 'moderated_at')}),
+        ('评价内容', {'fields': ('product', 'rating', 'title', 'content', 'display_name')}),
+        ('买家信息', {'fields': ('verified_buyer', 'customer', 'reviewer_email', 'order_link', 'order_item',
                               'submitted_at', 'created_at', 'updated_at', 'slug')}),
     )
 
-    @admin.display(description='Product', ordering='product__model_number')
+    @admin.display(description='产品', ordering='product__model_number')
     def product_link(self, obj):
         p = obj.product
         label = f'{p.name} ({p.model_number})' if p.name else p.model_number
         return format_html('<a href="{}">{}</a>', reverse('admin:Product_productinfo_change', args=[p.pk]), label)
 
-    @admin.display(description='Rating', ordering='rating')
+    @admin.display(description='评分', ordering='rating')
     def stars(self, obj):
         return format_html('<span style="color:#A82168;letter-spacing:1px" title="{} / 5">{}</span>',
                            obj.rating, '★' * obj.rating + '☆' * (5 - obj.rating))
 
-    @admin.display(description='Author', ordering='display_name')
+    @admin.display(description='作者', ordering='display_name')
     def author(self, obj):
         return obj.display_name or (obj.customer.username if obj.customer_id else obj.reviewer_email or '—')
 
-    @admin.display(description='Verified', boolean=True, ordering='verified_buyer')
+    @admin.display(description='已验证', boolean=True, ordering='verified_buyer')
     def verified(self, obj):
         return obj.verified_buyer
 
-    @admin.display(description='Status', ordering='status')
+    @admin.display(description='状态', ordering='status')
     def status_badge(self, obj):
         fg, bg = STATUS_COLORS.get(obj.status, ('#333', '#eee'))
         return format_html('<span style="padding:2px 10px;border-radius:999px;font-weight:600;'
                            'font-size:12px;color:{};background:{}">{}</span>', fg, bg, obj.get_status_display())
 
-    @admin.display(description='Order')
+    @admin.display(description='订单')
     def order_link(self, obj):
         if not obj.order_id:
             return '—'
@@ -118,26 +118,26 @@ class ProductReviewAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
             obj.rejection_reason = ''
         super().save_model(request, obj, form, change)
 
-    @admin.action(description='Approve selected reviews (publish)')
+    @admin.action(description='批准所选评价（发布）')
     def approve_reviews(self, request, queryset):
         n = _moderate(request, queryset, ProductReview.STATUS_APPROVED)
-        self.message_user(request, f'{n} review(s) approved and published.', messages.SUCCESS)
+        self.message_user(request, f'{n} 条评价已批准并发布。', messages.SUCCESS)
 
-    @admin.action(description='Reject selected reviews (with reason)…')
+    @admin.action(description='拒绝所选评价（填写原因）…')
     def reject_reviews(self, request, queryset):
         if 'apply' in request.POST:
             form = RejectForm(request.POST)
             if form.is_valid():
                 n = _moderate(request, queryset, ProductReview.STATUS_REJECTED,
                               form.cleaned_data['rejection_reason'].strip())
-                self.message_user(request, f'{n} review(s) rejected. The customer sees the reason in their account.',
+                self.message_user(request, f'{n} 条评价已拒绝，客户可在账户中查看原因。',
                                   messages.WARNING)
                 return None
         else:
             form = RejectForm()
         context = {
             **self.admin_site.each_context(request),
-            'title': 'Reject reviews',
+            'title': '拒绝评价',
             'opts': self.model._meta,
             'reviews': queryset.select_related('product'),
             'form': form,

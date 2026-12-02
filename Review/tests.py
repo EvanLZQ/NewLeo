@@ -301,7 +301,7 @@ class AdminTests(Base):
         res = c.get('/admin/Product/productreview/?status__exact=pending')
         self.assertEqual(res.status_code, 200)
         res = c.post('/admin/Product/productreview/', {'action': 'reject_reviews', '_selected_action': [self.review.pk]})
-        self.assertContains(res, 'Reason (shown to the customer)')
+        self.assertContains(res, '拒绝原因（客户可见）')
 
 
 @override_settings(REVIEW_INVITE_DELAY_DAYS=7, REVIEW_INVITE_MAX_AGE_DAYS=30, REVIEW_INVITE_LINK_DAYS=90,
