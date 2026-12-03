@@ -36,15 +36,13 @@ class HighlightsField(forms.CharField):
 class ProductInfoAdminForm(forms.ModelForm):
     highlights = HighlightsField(
         required=False,
-        label='Highlights',
-        help_text=(f'Optional, up to {MAX_HIGHLIGHTS}. One per line: '
-                   f'<code>Title {LINE_SEPARATOR} short text</code>. '
-                   'Leave empty to hide the highlight cards on the product page.'))
+        label='卖点亮点',
+        help_text=(f'每行一条，格式：标题 | 简短描述（上限 {MAX_HIGHLIGHTS} 条）。留空则隐藏卖点卡片。'))
 
     # string_size 在前台只展示，自动从尺寸推导；选填，空时 clean() 自动填充。
     string_size = forms.CharField(
         required=False,
-        label='String size',
+        label='数值尺码',
         help_text='留空时自动按"镜片宽-鼻梁宽-腿长"推导（如 48-20-142）。',
     )
 
@@ -124,8 +122,8 @@ class ProductTagInline(admin.TabularInline):
 class ProductTagProductInline(admin.TabularInline):
     model = ProductTag.product.through
     extra = 1
-    verbose_name = "Product"
-    verbose_name_plural = "Products"
+    verbose_name = "产品（型号）"
+    verbose_name_plural = "产品（型号）"
     autocomplete_fields = ["productinfo"]
 
 
@@ -232,7 +230,7 @@ class ProductInstanceAdminForm(forms.ModelForm):
     slug = forms.SlugField(
         max_length=200,
         required=False,
-        label='Slug',
+        label='URL 别名',
         help_text='留空自动生成。已有 SKU 清空后仍保留原 slug（前台 URL 不变）。',
     )
     color_img = forms.ModelChoiceField(
@@ -368,13 +366,13 @@ class ProductInfoAdmin(
     change_list_template = "product_import/productinfo_change_list.html"  # 关键：指向你当前模板真实路径
     change_form_template = "product_admin/productinfo_change_form.html"
 
-    def get_inline_instances(self, request, obj=None):  # 你原来的逻辑：改 verbose_name
-        inline_instances = super().get_inline_instances(request, obj)  # 获取 inline
-        for inline_instance in inline_instances:  # 遍历 inline
-            if isinstance(inline_instance, ProductTagInline):  # 找到 ProductTagInline
-                inline_instance.verbose_name = "Product Tag"  # 单数
-                inline_instance.verbose_name_plural = "Product Tags"  # 复数
-        return inline_instances  # 返回
+    def get_inline_instances(self, request, obj=None):
+        inline_instances = super().get_inline_instances(request, obj)
+        for inline_instance in inline_instances:
+            if isinstance(inline_instance, ProductTagInline):
+                inline_instance.verbose_name = "产品标签"
+                inline_instance.verbose_name_plural = "产品标签"
+        return inline_instances
 
     def get_urls(self):
         info = self.model._meta.app_label, self.model._meta.model_name

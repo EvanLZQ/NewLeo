@@ -215,6 +215,10 @@ USE_I18N = True
 
 USE_TZ = True
 
+# Project-level locale directory (overrides for strings not covered by installed apps).
+# The compiled django.mo must be committed to git so it is available in Docker builds.
+LOCALE_PATHS = [str(BASE_DIR / "locale")]
+
 
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/4.1/howto/static-files/

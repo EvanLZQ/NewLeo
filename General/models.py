@@ -19,6 +19,9 @@ class Address(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    def __str__(self):
+        return f"{self.full_name}, {self.address}, {self.city}"
+
     def save(self, *args, **kwargs):
         with transaction.atomic():
             # Check if this is the only address for the customer

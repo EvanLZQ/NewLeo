@@ -18,8 +18,8 @@ class OrderInfoAdminForm(forms.ModelForm):
     )
     # comment and payment_type are blank/null in DB for many orders but
     # ModelForm marks them required by default; override to allow empty values.
-    comment = forms.CharField(required=False, widget=forms.Textarea)
-    payment_type = forms.CharField(required=False, max_length=20)
+    comment = forms.CharField(required=False, widget=forms.Textarea, label='备注')
+    payment_type = forms.CharField(required=False, max_length=20, label='支付方式')
 
     class Meta:
         model = OrderInfo

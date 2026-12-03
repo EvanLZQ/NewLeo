@@ -91,6 +91,12 @@ class ShoppingCart(models.Model):
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
+    def __str__(self):
+        customer = self.customer.first()
+        if customer:
+            return f"ShoppingCart #{self.pk} ({customer.username})"
+        return f"ShoppingCart #{self.pk}"
+
     def merge_with(self, other_cart):
         # Get CompleteSet IDs from both carts
         current_set_ids = set(self.eyeglasses_set.values_list('id', flat=True))
@@ -121,6 +127,12 @@ class WishList(models.Model):
     product = models.ManyToManyField('Product.ProductInfo', blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        customer = self.customer.first()
+        if customer:
+            return f"WishList #{self.pk} ({customer.username})"
+        return f"WishList #{self.pk}"
 
     class Meta:
         db_table = 'WishList'

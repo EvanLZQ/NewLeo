@@ -92,7 +92,7 @@ def _serialize_value(field, instance):
 _SENSITIVE_FIELDS = {"password"}
 
 
-@admin.action(description="Export selected to Excel (.xlsx)")
+@admin.action(description="导出所选项为 Excel (.xlsx)")
 def export_as_xlsx(modeladmin, request, queryset):
     """Generic admin action: dump the queryset to an .xlsx download."""
     # Local import so test suites / management commands that don't need
