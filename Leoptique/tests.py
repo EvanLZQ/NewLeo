@@ -5,7 +5,7 @@ Run:
     /tmp/elw-be-venv/bin/python manage.py test Leoptique
 """
 
-from django.test import TestCase, RequestFactory, override_settings
+from django.test import TestCase, RequestFactory, override_settings, Client
 from django.contrib import admin
 from django.utils import translation
 from django.utils.translation import get_language
@@ -251,3 +251,235 @@ class AdminLocaleMiddlewareTest(TestCase):
         with translation.override('en-us'):
             lang = self._run_middleware('/api/products/')
         self.assertEqual(lang, 'en-us')
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T7: Admin page Chinese label fixes (PR-16 fix verification)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class AdminZhFixesTest(TestCase):
+    """Verify that admin pages render Chinese labels after the PR-16 fixes.
+
+    Uses the Django test client logged in as a superuser to request admin
+    change/changelist pages and asserts that known-fixed English strings are
+    absent and their Chinese replacements are present.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        from Customer.models import CustomerInfo
+        cls.su = CustomerInfo.objects.create_superuser(
+            username='zh_fix_su@test.com',
+            email='zh_fix_su@test.com',
+            password='testpass123',
+        )
+        # Minimal Product data so we can open change pages
+        from Product.models import ProductInfo, ProductInstance
+        cls.product = ProductInfo.objects.create(
+            model_number='ZHTEST01',
+            name='ZH Test Frame',
+            price='99.00',
+            frame_weight=20,
+            frame_width=136,
+            lens_width=48,
+            bridge=20,
+            temple_length=142,
+            lens_height=40,
+            upper_wearable_width=140,
+            lower_wearable_width=130,
+        )
+        cls.sku = ProductInstance.objects.create(
+            product=cls.product,
+            sku='ZHTEST01-BLK',
+            color_display_name='Black',
+            color_base_name='black',
+            price='99.00',
+        )
+        # Minimal Order data
+        from General.models import Address
+        from Order.models import OrderInfo
+        cls.address = Address.objects.create(
+            full_name='Test User',
+            phone='1234567890',
+            address='123 Main St',
+            city='Toronto',
+            province_state='ON',
+            country='Canada',
+            post_code='M1M1M1',
+        )
+        cls.order = OrderInfo.objects.create(
+            email='testorder@test.com',
+            order_number='TEST-ORD-001',
+            refound_amount='0.00',
+            store_credit_used='0.00',
+            store_credit_gained='0.00',
+            shipping_cost='0.00',
+            customs_fee='0.00',
+            accessory_total='0.00',
+            sub_total='0.00',
+            total_amount='0.00',
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        from Customer.models import CustomerInfo
+        CustomerInfo.objects.filter(username='zh_fix_su@test.com').delete()
+        super().tearDownClass()
+
+    def _client(self):
+        c = Client()
+        c.force_login(self.su)
+        return c
+
+    def _get_admin(self, path):
+        """GET an admin page and return the response (forced zh-hans via middleware)."""
+        return self._client().get(path)
+
+    # ── Issue 1: ProductInstance slug label ──────────────────────────────────
+
+    def test_sku_change_slug_label_is_chinese(self):
+        url = f'/admin/Product/productinstance/{self.sku.pk}/change/'
+        resp = self._get_admin(url)
+        self.assertEqual(resp.status_code, 200)
+        content = resp.content.decode()
+        self.assertIn('URL 别名', content, 'slug field label should be "URL 别名"')
+        # The old English label should not appear as a form label
+        # (note: "Slug" may appear in JS/breadcrumbs but should not be a field label)
+        self.assertNotIn('>Slug<', content, 'raw "Slug" label should not appear')
+
+    # ── Issue 2: ProductInfo Highlights / String size labels ─────────────────
+
+    def test_product_change_highlights_label_is_chinese(self):
+        url = f'/admin/Product/productinfo/{self.product.pk}/change/'
+        resp = self._get_admin(url)
+        self.assertEqual(resp.status_code, 200)
+        content = resp.content.decode()
+        self.assertIn('卖点亮点', content, '"卖点亮点" label should appear')
+        self.assertNotIn('>Highlights<', content, 'English "Highlights" label should be gone')
+
+    def test_product_change_string_size_label_is_chinese(self):
+        url = f'/admin/Product/productinfo/{self.product.pk}/change/'
+        resp = self._get_admin(url)
+        content = resp.content.decode()
+        self.assertIn('数值尺码', content, '"数值尺码" label should appear')
+        self.assertNotIn('>String size<', content, 'English "String size" label should be gone')
+
+    def test_product_change_highlights_help_is_chinese(self):
+        url = f'/admin/Product/productinfo/{self.product.pk}/change/'
+        resp = self._get_admin(url)
+        content = resp.content.decode()
+        self.assertNotIn('Optional, up to', content, 'English help text should be gone')
+        self.assertIn('留空则隐藏卖点卡片', content, 'Chinese help text should appear')
+
+    # ── Issue 3: "Product Tags" inline label ─────────────────────────────────
+
+    def test_product_change_product_tags_inline_is_chinese(self):
+        url = f'/admin/Product/productinfo/{self.product.pk}/change/'
+        resp = self._get_admin(url)
+        content = resp.content.decode()
+        self.assertIn('产品标签', content, '"产品标签" inline header should appear')
+        self.assertNotIn('Product Tags', content, 'English "Product Tags" should be gone')
+
+    # ── Issue 5: Order comment / payment_type labels ──────────────────────────
+
+    def test_order_change_comment_label_is_chinese(self):
+        url = f'/admin/Order/orderinfo/{self.order.pk}/change/'
+        resp = self._get_admin(url)
+        self.assertEqual(resp.status_code, 200)
+        content = resp.content.decode()
+        self.assertIn('备注', content, '"备注" label should appear for comment field')
+        self.assertNotIn('>Comment<', content, 'English "Comment" label should be gone')
+
+    def test_order_change_payment_type_label_is_chinese(self):
+        url = f'/admin/Order/orderinfo/{self.order.pk}/change/'
+        resp = self._get_admin(url)
+        content = resp.content.decode()
+        self.assertIn('支付方式', content, '"支付方式" label should appear')
+        self.assertNotIn('>Payment type<', content, 'English "Payment type" should be gone')
+
+    # ── Issue 5: __str__ for Address, WishList, ShoppingCart ─────────────────
+
+    def test_address_str(self):
+        from General.models import Address
+        addr = Address(full_name='Alice Wong', address='100 Queen St', city='Ottawa',
+                       province_state='ON', country='Canada', post_code='K1A0A6')
+        self.assertEqual(str(addr), 'Alice Wong, 100 Queen St, Ottawa')
+
+    def test_wishlist_str(self):
+        from Customer.models import WishList
+        wl = WishList.objects.create()
+        self.assertIn('WishList #', str(wl))
+        wl.delete()
+
+    def test_shoppingcart_str(self):
+        from Customer.models import ShoppingCart
+        sc = ShoppingCart.objects.create()
+        self.assertIn('ShoppingCart #', str(sc))
+        sc.delete()
+
+    def test_wishlist_str_with_customer(self):
+        from Customer.models import CustomerInfo
+        # CustomerInfo.save() auto-creates WishList and ShoppingCart
+        user = CustomerInfo.objects.create_user(
+            username='wl_test_str@test.com', password='pass')
+        try:
+            wl = user.wish_list
+            self.assertIn('WishList #', str(wl))
+            self.assertIn('wl_test_str@test.com', str(wl))
+        finally:
+            user.delete()
+
+    def test_shoppingcart_str_with_customer(self):
+        from Customer.models import CustomerInfo
+        user = CustomerInfo.objects.create_user(
+            username='sc_test_str@test.com', password='pass')
+        try:
+            sc = user.shopping_cart
+            self.assertIn('ShoppingCart #', str(sc))
+            self.assertIn('sc_test_str@test.com', str(sc))
+        finally:
+            user.delete()
+
+    # ── Issue 6: Export action description ───────────────────────────────────
+
+    def test_export_action_description_is_chinese(self):
+        url = '/admin/Product/productinfo/'
+        resp = self._get_admin(url)
+        self.assertEqual(resp.status_code, 200)
+        content = resp.content.decode()
+        self.assertIn('导出所选项为 Excel', content)
+        self.assertNotIn('Export selected to Excel', content)
+
+    # ── API isolation: __str__ changes do not affect serializer output ────────
+
+    def test_address_api_serializer_unaffected(self):
+        """AddressSerializer uses explicit fields, not __str__."""
+        from General.serializer import AddressSerializer
+        addr = self.address
+        data = AddressSerializer(addr).data
+        self.assertEqual(data['full_name'], 'Test User')
+        self.assertEqual(data['city'], 'Toronto')
+        # __str__ representation should NOT appear as a serializer field
+        combined_str = str(addr)
+        self.assertNotIn(combined_str, str(data))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T8: Jazzmin "General" tab translation (locale .mo)
+# ─────────────────────────────────────────────────────────────────────────────
+
+class JazzminGeneralTabTranslationTest(TestCase):
+    """Verify that the project locale .mo translates 'General' to '常规' in zh-hans."""
+
+    def test_general_translates_to_zh(self):
+        from django.utils.translation import gettext as _
+        with translation.override('zh-hans'):
+            result = _('General')
+        self.assertEqual(result, '常规',
+                         "Django should translate 'General' → '常规' via project locale .mo")
+
+    def test_general_stays_english_in_en(self):
+        from django.utils.translation import gettext as _
+        with translation.override('en'):
+            result = _('General')
+        self.assertEqual(result, 'General')

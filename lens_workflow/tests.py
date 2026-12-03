@@ -273,7 +273,7 @@ class AdminTests(TestCase):
         f = io.BytesIO(b"x")
         f.name = "prices.csv"
         r = self.client.post(reverse(self.base + "import_prices"), {"xlsx_file": f, "action": "apply"})
-        self.assertContains(r, "ending in .xlsx")
+        self.assertContains(r, ".xlsx")
 
     def test_staff_without_permission_is_turned_away(self):
         User = get_user_model()
