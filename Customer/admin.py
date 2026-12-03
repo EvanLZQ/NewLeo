@@ -16,6 +16,10 @@ class CustomerAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
     list_filter = ('is_staff', 'is_superuser', 'in_blacklist')
     PRICE_FIELDS = ()
 
+    @admin.display(description='姓名')
+    def full_name(self, obj):
+        return obj.full_name
+
     def get_readonly_fields(self, request, obj=None):
         readonly = list(super().get_readonly_fields(request, obj))
         # 非 superuser 不能修改账号安全字段

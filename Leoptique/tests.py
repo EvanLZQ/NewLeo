@@ -483,3 +483,169 @@ class JazzminGeneralTabTranslationTest(TestCase):
         with translation.override('en'):
             result = _('General')
         self.assertEqual(result, 'General')
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# T9: Admin choices regression — form-level dropdowns and full_name column
+# ─────────────────────────────────────────────────────────────────────────────
+
+class AdminChoicesZhTest(TestCase):
+    """
+    Regression tests for admin dropdown choices and column headers.
+
+    Covers:
+    1. _CarouselDetailForm / _TryonMaskForm image_type choices must be Chinese
+       (not 'Carousel' / 'Detail' / 'Try-on' / 'Mask').
+    2. SKU change page rendered HTML must not contain English option text for
+       image_type dropdowns.
+    3. CustomerAdmin list_display 'full_name' column header must be '姓名'.
+    4. Every model CharField/TextField with non-empty choices (across all
+       project apps) has a corresponding entry in admin_zh.CHOICES, unless
+       it appears in the documented WHITELIST below.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        from Customer.models import CustomerInfo
+        cls.su = CustomerInfo.objects.create_superuser(
+            username='choices_reg_su@test.com',
+            email='choices_reg_su@test.com',
+            password='testpass123',
+        )
+        from Product.models import ProductInfo, ProductInstance
+        cls.product = ProductInfo.objects.create(
+            model_number='CHOICESREG01',
+            name='Choices Reg Frame',
+            price='99.00',
+            frame_weight=20,
+            frame_width=136,
+            lens_width=48,
+            bridge=20,
+            temple_length=142,
+            lens_height=40,
+            upper_wearable_width=140,
+            lower_wearable_width=130,
+        )
+        cls.sku = ProductInstance.objects.create(
+            product=cls.product,
+            sku='CHOICESREG01-BLK',
+            color_display_name='Black',
+            color_base_name='black',
+            price='99.00',
+        )
+
+    @classmethod
+    def tearDownClass(cls):
+        from Customer.models import CustomerInfo
+        CustomerInfo.objects.filter(username='choices_reg_su@test.com').delete()
+        super().tearDownClass()
+
+    def _client(self):
+        c = Client()
+        c.force_login(self.su)
+        return c
+
+    # ── 1. Form-level choices ────────────────────────────────────────────────
+
+    def test_carousel_detail_form_choices_are_chinese(self):
+        from Product.admin import _CarouselDetailForm
+        form = _CarouselDetailForm()
+        labels = [label for _, label in form.fields['image_type'].choices]
+        for english in ('Carousel', 'Detail'):
+            self.assertNotIn(english, labels,
+                f"'{english}' should not appear in _CarouselDetailForm choices")
+        self.assertIn('轮播图', labels)
+        self.assertIn('详情图', labels)
+
+    def test_tryon_mask_form_choices_are_chinese(self):
+        from Product.admin import _TryonMaskForm
+        form = _TryonMaskForm()
+        labels = [label for _, label in form.fields['image_type'].choices]
+        for english in ('Try-on', 'Mask'):
+            self.assertNotIn(english, labels,
+                f"'{english}' should not appear in _TryonMaskForm choices")
+        self.assertIn('试戴图', labels)
+        self.assertIn('遮罩图', labels)
+
+    def test_carousel_detail_form_choice_values_unchanged(self):
+        """Value keys must remain English so API/filter logic is unaffected."""
+        from Product.admin import _CarouselDetailForm
+        form = _CarouselDetailForm()
+        values = {v for v, _ in form.fields['image_type'].choices}
+        self.assertEqual(values, {'carousel', 'detail'})
+
+    def test_tryon_mask_form_choice_values_unchanged(self):
+        from Product.admin import _TryonMaskForm
+        form = _TryonMaskForm()
+        values = {v for v, _ in form.fields['image_type'].choices}
+        self.assertEqual(values, {'tryon', 'mask'})
+
+    # ── 2. SKU change page HTML ───────────────────────────────────────────────
+
+    def test_sku_change_page_image_type_options_no_english(self):
+        url = f'/admin/Product/productinstance/{self.sku.pk}/change/'
+        resp = self._client().get(url)
+        self.assertEqual(resp.status_code, 200)
+        content = resp.content.decode()
+        for english in ('Carousel', 'Detail', 'Try-on', 'Mask'):
+            self.assertNotIn(f'>{english}<', content,
+                f"English option '{english}' should not appear in SKU change page HTML")
+
+    # ── 3. CustomerAdmin full_name column header ──────────────────────────────
+
+    def test_customer_changelist_full_name_header_is_chinese(self):
+        url = '/admin/Customer/customerinfo/'
+        resp = self._client().get(url)
+        self.assertEqual(resp.status_code, 200)
+        content = resp.content.decode()
+        self.assertIn('姓名', content, '"姓名" should appear as column header')
+        self.assertNotIn('>Full name<', content,
+            '"Full name" should not appear as a changelist column header')
+
+    # ── 4. Comprehensive choices coverage ────────────────────────────────────
+
+    def test_all_model_choices_fields_covered_by_admin_zh(self):
+        """
+        Every CharField/Field with non-empty choices in a project app must have
+        a corresponding entry in admin_zh.CHOICES.
+
+        WHITELIST: fields whose choice values are intentionally omitted because
+        they are third-party, internal-only, or legitimately English-only in the
+        admin UI (document the reason beside each entry).
+        """
+        from django.apps import apps as django_apps
+        from Leoptique import admin_zh
+
+        # App labels whose models are third-party or Django core — skip entirely
+        SKIP_APP_LABELS = {
+            'oauth2_provider', 'social_django', 'drf_social_oauth2',
+            'admin', 'auth', 'contenttypes', 'sessions',
+            'authtoken', 'tinymce',
+        }
+
+        # Individual field keys to skip (format: "AppLabel.ModelName.field_name")
+        # Each entry must include a reason comment.
+        WHITELIST: set[str] = set()
+        # (currently empty — all project choices fields are covered)
+
+        missing = []
+        for model in django_apps.get_models():
+            if model._meta.app_label in SKIP_APP_LABELS:
+                continue
+            model_name = model.__name__
+            app_label = model._meta.app_label
+            for field in model._meta.get_fields():
+                choices = getattr(field, 'choices', None)
+                if not choices:
+                    continue
+                field_key = f'{app_label}.{model_name}.{field.name}'
+                if field_key in WHITELIST:
+                    continue
+                if field_key not in admin_zh.CHOICES:
+                    missing.append(field_key)
+
+        self.assertEqual(
+            missing, [],
+            f"These choices fields have no entry in admin_zh.CHOICES "
+            f"(add an entry or add to WHITELIST with a reason): {missing!r}",
+        )

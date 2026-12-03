@@ -154,7 +154,7 @@ class _ImageFormBase(forms.ModelForm):
 
 class _CarouselDetailForm(_ImageFormBase):
     image_type = forms.ChoiceField(
-        choices=[('carousel', 'Carousel'), ('detail', 'Detail')],
+        choices=[('carousel', '轮播图'), ('detail', '详情图')],
         initial='carousel',
         label='类型',
     )
@@ -162,7 +162,7 @@ class _CarouselDetailForm(_ImageFormBase):
 
 class _TryonMaskForm(_ImageFormBase):
     image_type = forms.ChoiceField(
-        choices=[('tryon', 'Try-on'), ('mask', 'Mask')],
+        choices=[('tryon', '试戴图'), ('mask', '遮罩图')],
         initial='tryon',
         label='类型',
     )
