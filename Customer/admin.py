@@ -22,12 +22,22 @@ class CustomerAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
 
     def get_readonly_fields(self, request, obj=None):
         readonly = list(super().get_readonly_fields(request, obj))
-        # 非 superuser 不能修改账号安全字段
+        if not request.user.is_superuser:
+            # Security fields are hidden entirely via get_exclude; remove them
+            # from readonly so they don't re-appear as readonly divs through
+            # the get_fields() path (which appends readonly_fields to fields).
+            for f in _SECURITY_FIELDS:
+                if f in readonly:
+                    readonly.remove(f)
+        return readonly
+
+    def get_exclude(self, request, obj=None):
+        exclude = list(super().get_exclude(request, obj) or [])
         if not request.user.is_superuser:
             for f in _SECURITY_FIELDS:
-                if f not in readonly:
-                    readonly.append(f)
-        return readonly
+                if f not in exclude:
+                    exclude.append(f)
+        return exclude
 
     def has_change_permission(self, request, obj=None):
         # 非 superuser 不能编辑 superuser 账号（防提权）
