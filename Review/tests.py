@@ -384,7 +384,8 @@ class InviteTests(Base):
         order, item, token = self._sent_token(customer=None)
         c = _client()
         self.assertEqual(c.get('/api/reviews/invite/' + 'x' * 43).status_code, 404)
-        self.assertEqual(c.get(f'/api/reviews/invite/{token[:-1]}A').status_code, 404)
+        bad_char = 'B' if token[-1] == 'A' else 'A'
+        self.assertEqual(c.get(f'/api/reviews/invite/{token[:-1] + bad_char}').status_code, 404)
         # An item of another order can't be reviewed with this link.
         other_order, other_item = make_order(_frame('RV-9-BLK', '30.00'), customer=None, email='x@example.com')
         res = c.post(f'/api/reviews/invite/{token}', {**GOOD, 'order_item': other_item.id}, format='json')
