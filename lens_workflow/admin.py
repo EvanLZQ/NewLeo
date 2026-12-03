@@ -105,7 +105,7 @@ class LensColorOptionAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
     autocomplete_fields = ("function_path",)
     ordering = ("function_path__sort_order", "sort_order", "id")
 
-    @admin.display(description="Swatch")
+    @admin.display(description="色块预览")
     def swatch_preview(self, obj):
         if not obj.swatch_hex:
             return "—"
@@ -167,14 +167,14 @@ class LensPriceBlockAdmin(admin.ModelAdmin):
         return (super().get_queryset(request)
                 .annotate(_n=Count("cells"), _lo=Min("cells__price"), _hi=Max("cells__price")))
 
-    @admin.display(description="Priced powers", ordering="_n")
+    @admin.display(description="定价度数数量", ordering="_n")
     def priced_cells(self, obj):
         return obj._n
 
-    @admin.display(description="Price range")
+    @admin.display(description="价格范围")
     def price_range(self, obj):
         if not obj._n:
-            return "no prices"
+            return "无价格"
         return f"{obj._lo} - {obj._hi}" if obj._lo != obj._hi else f"{obj._lo}"
 
     # Prices change only through the Excel upload.
@@ -219,7 +219,7 @@ class LensPriceBlockAdmin(admin.ModelAdmin):
 
     def export_view(self, request):
         if not self._can_manage(request):
-            messages.error(request, "You don't have permission to export the price table.")
+            messages.error(request, "您没有导出价格表的权限。")
             return redirect("admin:lens_workflow_lenspriceblock_changelist")
         data = price_table.build_workbook()
         stamp = timezone.localtime().strftime("%m%d%Y-%H%M")
@@ -232,13 +232,13 @@ class LensPriceBlockAdmin(admin.ModelAdmin):
         info = self.model._meta.app_label, self.model._meta.model_name
         changelist = reverse("admin:%s_%s_changelist" % info)
         if not self._can_manage(request):
-            messages.error(request, "You don't have permission to replace the price table.")
+            messages.error(request, "您没有替换价格表的权限。")
             return redirect(changelist)
 
         context = {
             **self.admin_site.each_context(request),
             "opts": self.model._meta,
-            "title": "Replace the lens price table from Excel",
+            "title": "从 Excel 替换镜片价格表",
             "changelist_url": changelist,
             "export_url": reverse("admin:%s_%s_export_prices" % info),
             "recent_imports": LensPriceImport.objects.all()[:10],
@@ -248,9 +248,9 @@ class LensPriceBlockAdmin(admin.ModelAdmin):
             upload = request.FILES.get("xlsx_file")
             apply_it = request.POST.get("action") == "apply"
             if upload is None:
-                context["form_error"] = "Choose an .xlsx file first."
+                context["form_error"] = "请先选择一个 .xlsx 文件。"
             elif not upload.name.lower().endswith(".xlsx"):
-                context["form_error"] = "The file must be an Excel workbook ending in .xlsx."
+                context["form_error"] = "文件必须是以 .xlsx 结尾的 Excel 工作簿。"
             else:
                 data = upload.read()
                 result = price_table.parse_workbook(io.BytesIO(data))
@@ -279,9 +279,9 @@ class LensPriceImportAdmin(admin.ModelAdmin):
                        "summary", "file")
     ordering = ("-created_at",)
 
-    @admin.display(description="File")
+    @admin.display(description="文件")
     def download(self, obj):
-        return format_html('<a href="{}">download</a>', obj.file.url) if obj.file else "-"
+        return format_html('<a href="{}">下载</a>', obj.file.url) if obj.file else "-"
 
     def get_actions(self, request):
         return {}
@@ -325,13 +325,13 @@ class PriceTableVersionAdmin(admin.ModelAdmin):
     def has_delete_permission(self, request, obj=None):
         return False
 
-    @admin.action(description="Activate the selected version (switch / roll back prices)")
+    @admin.action(description="激活所选版本（切换/回滚价格）")
     def activate_version(self, request, queryset):
         if queryset.count() != 1:
-            self.message_user(request, "Select exactly one version.", messages.ERROR)
+            self.message_user(request, "请选择且仅选择一个版本。", messages.ERROR)
             return
         v = v2_importer.activate(queryset.first(), user=request.user.get_username())
-        self.message_user(request, f"Version {v.pk} ({v.label}) is now active.", messages.SUCCESS)
+        self.message_user(request, f"版本 {v.pk}（{v.label}）已激活。", messages.SUCCESS)
 
 
 @admin.register(PriceBlock)

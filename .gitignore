@@ -54,6 +54,8 @@ coverage.xml
 # Translations
 *.mo
 *.pot
+# Project-level admin override catalog must ship with the Docker build (compiled by hand, see locale/*/django.po)
+!locale/**/*.mo
 
 # Django stuff:
 *.log

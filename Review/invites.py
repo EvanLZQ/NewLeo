@@ -24,7 +24,7 @@ from django.core import signing
 from django.core.mail import EmailMultiAlternatives
 from django.db.models import OuterRef, Q, Subquery
 from django.template.loader import render_to_string
-from django.utils import timezone
+from django.utils import timezone, translation
 
 from Order.models import OrderInfo, OrderStatusEvent
 
@@ -143,14 +143,15 @@ def build_invite_email(invite, raw_token, items):
         'link_days': settings.REVIEW_INVITE_LINK_DAYS,
     }
     names = [p['name'] for p in products]
-    subject = (f'How are your {names[0]} glasses?' if len(names) == 1
-               else 'How are your new Eyelovewear glasses?')
-    text = render_to_string('review/email/invite.txt', context)
-    html = render_to_string('review/email/invite.html', context)
-    msg = EmailMultiAlternatives(subject=subject, body=text, from_email=settings.REVIEW_INVITE_FROM_EMAIL,
-                                 to=[invite.email],
-                                 headers={'List-Unsubscribe': f"<{context['optout_url']}>"})
-    msg.attach_alternative(html, 'text/html')
+    with translation.override('en'):
+        subject = (f'How are your {names[0]} glasses?' if len(names) == 1
+                   else 'How are your new Eyelovewear glasses?')
+        text = render_to_string('review/email/invite.txt', context)
+        html = render_to_string('review/email/invite.html', context)
+        msg = EmailMultiAlternatives(subject=subject, body=text, from_email=settings.REVIEW_INVITE_FROM_EMAIL,
+                                     to=[invite.email],
+                                     headers={'List-Unsubscribe': f"<{context['optout_url']}>"})
+        msg.attach_alternative(html, 'text/html')
     return msg
 
 

@@ -326,14 +326,14 @@ def import_xlsx(model, file_obj):
 
 class _UploadForm(forms.Form):
     xlsx_file = forms.FileField(
-        label="Excel file (.xlsx)",
+        label="Excel 文件（.xlsx）",
         widget=forms.FileInput(attrs={"accept": ".xlsx"}),
     )
 
     def clean_xlsx_file(self):
         f = self.cleaned_data["xlsx_file"]
         if not f.name.lower().endswith(".xlsx"):
-            raise forms.ValidationError("Please upload a .xlsx file.")
+            raise forms.ValidationError("请上传 .xlsx 格式的文件。")
         return f
 
 
@@ -359,7 +359,7 @@ def _import_view(modeladmin, request):
                 messages.error(request, str(e))
                 return HttpResponseRedirect(request.path)
             except Exception as e:  # noqa: BLE001 — last-resort safety net
-                messages.error(request, f"Import failed: {e}")
+                messages.error(request, f"导入失败：{e}")
                 return HttpResponseRedirect(request.path)
 
             if errors:
@@ -369,20 +369,18 @@ def _import_view(modeladmin, request):
                 if len(errors) > 20:
                     messages.error(
                         request,
-                        f"… and {len(errors) - 20} more errors. "
-                        "Nothing was saved (transaction rolled back).",
+                        f"……以及另外 {len(errors) - 20} 条错误。未保存（已回滚事务）。",
                     )
                 else:
                     messages.error(
                         request,
-                        "Import aborted — nothing was saved "
-                        "(transaction rolled back).",
+                        "导入已中止——未保存任何内容（已回滚事务）。",
                     )
                 return HttpResponseRedirect(request.path)
 
             messages.success(
                 request,
-                f"Import complete: {created} created, {updated} updated.",
+                f"导入完成：新建 {created} 条，更新 {updated} 条。",
             )
             return HttpResponseRedirect(changelist_url)
     else:
@@ -392,7 +390,7 @@ def _import_view(modeladmin, request):
         **modeladmin.admin_site.each_context(request),
         "opts": opts,
         "form": form,
-        "title": f"Import {opts.verbose_name_plural} from Excel",
+        "title": f"从 Excel 导入{opts.verbose_name_plural}",
         "changelist_url": changelist_url,
         "has_view_permission": True,
     }

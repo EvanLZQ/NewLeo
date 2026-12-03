@@ -1,7 +1,7 @@
 from django.contrib import admin
 
 from Leoptique.admin_roles import RoleFieldPermissionMixin
-from .models import CustomerInfo, ShoppingCart, WishList, CustomerMessage, CustomerNotification
+from .models import CustomerInfo, CustomerMessage, CustomerNotification
 
 # 非 superuser 不可编辑的账号安全字段
 _SECURITY_FIELDS = (
@@ -15,6 +15,10 @@ class CustomerAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
     search_fields = ('username', 'first_name', 'last_name', 'phone')
     list_filter = ('is_staff', 'is_superuser', 'in_blacklist')
     PRICE_FIELDS = ()
+
+    @admin.display(description='姓名')
+    def full_name(self, obj):
+        return obj.full_name
 
     def get_readonly_fields(self, request, obj=None):
         readonly = list(super().get_readonly_fields(request, obj))
@@ -63,7 +67,6 @@ class CustomerNotificationAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
 
 
 admin.site.register(CustomerInfo, CustomerAdmin)
-admin.site.register(ShoppingCart)
-admin.site.register(WishList)
+# ShoppingCart and WishList are hidden from admin (no standalone admin value).
 admin.site.register(CustomerNotification, CustomerNotificationAdmin)
 admin.site.register(CustomerMessage, CustomerMessageAdmin)

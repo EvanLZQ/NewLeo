@@ -36,15 +36,13 @@ class HighlightsField(forms.CharField):
 class ProductInfoAdminForm(forms.ModelForm):
     highlights = HighlightsField(
         required=False,
-        label='Highlights',
-        help_text=(f'Optional, up to {MAX_HIGHLIGHTS}. One per line: '
-                   f'<code>Title {LINE_SEPARATOR} short text</code>. '
-                   'Leave empty to hide the highlight cards on the product page.'))
+        label='卖点亮点',
+        help_text=(f'每行一条，格式：标题 | 简短描述（上限 {MAX_HIGHLIGHTS} 条）。留空则隐藏卖点卡片。'))
 
     # string_size 在前台只展示，自动从尺寸推导；选填，空时 clean() 自动填充。
     string_size = forms.CharField(
         required=False,
-        label='String size',
+        label='数值尺码',
         help_text='留空时自动按"镜片宽-鼻梁宽-腿长"推导（如 48-20-142）。',
     )
 
@@ -124,8 +122,8 @@ class ProductTagInline(admin.TabularInline):
 class ProductTagProductInline(admin.TabularInline):
     model = ProductTag.product.through
     extra = 1
-    verbose_name = "Product"
-    verbose_name_plural = "Products"
+    verbose_name = "产品（型号）"
+    verbose_name_plural = "产品（型号）"
     autocomplete_fields = ["productinfo"]
 
 
@@ -156,7 +154,7 @@ class _ImageFormBase(forms.ModelForm):
 
 class _CarouselDetailForm(_ImageFormBase):
     image_type = forms.ChoiceField(
-        choices=[('carousel', 'Carousel'), ('detail', 'Detail')],
+        choices=[('carousel', '轮播图'), ('detail', '详情图')],
         initial='carousel',
         label='类型',
     )
@@ -164,7 +162,7 @@ class _CarouselDetailForm(_ImageFormBase):
 
 class _TryonMaskForm(_ImageFormBase):
     image_type = forms.ChoiceField(
-        choices=[('tryon', 'Try-on'), ('mask', 'Mask')],
+        choices=[('tryon', '试戴图'), ('mask', '遮罩图')],
         initial='tryon',
         label='类型',
     )
@@ -232,7 +230,7 @@ class ProductInstanceAdminForm(forms.ModelForm):
     slug = forms.SlugField(
         max_length=200,
         required=False,
-        label='Slug',
+        label='URL 别名',
         help_text='留空自动生成。已有 SKU 清空后仍保留原 slug（前台 URL 不变）。',
     )
     color_img = forms.ModelChoiceField(
@@ -303,7 +301,7 @@ class ProductInstanceAdmin(
     inlines = [CarouselDetailImageInline, TryonMaskImageInline]
     PRICE_FIELDS = ('price', 'reduced_price')
 
-    @admin.display(description="Model Number")
+    @admin.display(description="型号")
     def get_model_number(self, obj):
         return obj.product.model_number if obj.product else "-"
 
@@ -354,11 +352,11 @@ class ProductInfoAdmin(
     form = ProductInfoAdminForm  # highlights 用一行一条的文本框编辑
     PRICE_FIELDS = ('price', 'rmb_price')
 
-    @admin.display(description="Model Number")
+    @admin.display(description="型号")
     def display_model_number(self, obj):
         return obj.model_number
 
-    @admin.display(description="Online SKUs")
+    @admin.display(description="上架 SKU 数")
     def online_skus(self, obj):
         return obj.productInstance.filter(online=True).count()
 
@@ -368,13 +366,13 @@ class ProductInfoAdmin(
     change_list_template = "product_import/productinfo_change_list.html"  # 关键：指向你当前模板真实路径
     change_form_template = "product_admin/productinfo_change_form.html"
 
-    def get_inline_instances(self, request, obj=None):  # 你原来的逻辑：改 verbose_name
-        inline_instances = super().get_inline_instances(request, obj)  # 获取 inline
-        for inline_instance in inline_instances:  # 遍历 inline
-            if isinstance(inline_instance, ProductTagInline):  # 找到 ProductTagInline
-                inline_instance.verbose_name = "Product Tag"  # 单数
-                inline_instance.verbose_name_plural = "Product Tags"  # 复数
-        return inline_instances  # 返回
+    def get_inline_instances(self, request, obj=None):
+        inline_instances = super().get_inline_instances(request, obj)
+        for inline_instance in inline_instances:
+            if isinstance(inline_instance, ProductTagInline):
+                inline_instance.verbose_name = "产品标签"
+                inline_instance.verbose_name_plural = "产品标签"
+        return inline_instances
 
     def get_urls(self):
         info = self.model._meta.app_label, self.model._meta.model_name
@@ -561,14 +559,14 @@ class ProductImportBatchAdmin(admin.ModelAdmin):
     readonly_fields = [f.name for f in ProductImportBatch._meta.fields]
     ordering = ["-id"]
 
-    @admin.display(description="Summary")
+    @admin.display(description="导入摘要")
     def short_summary(self, obj):
         s = obj.summary or {}
         return (f"新建 {s.get('models_create', 0)} 型号 / {s.get('skus_create', 0)} SKU，"
                 f"更新 {s.get('models_update', 0)} / {s.get('skus_update', 0)}，"
                 f"下架 {s.get('retire_skus', 0)} SKU")
 
-    @admin.display(description="Rollback")
+    @admin.display(description="回滚")
     def rollback_link(self, obj):
         if obj.status != ProductImportBatch.STATUS_APPLIED:
             return "-"
@@ -604,13 +602,13 @@ class ProductColorImgAdmin(NoGenericImportMixin, admin.ModelAdmin):
     def color_image_preview(self, obj):
         return mark_safe(f'<img src="https://admin.eyelovewear.com{obj.color_img.url}" style="max-width: 300px; margin: 5px; border-style: solid;">')
 
-    color_image_preview.short_description = 'Color Image Preview'
+    color_image_preview.short_description = '色块图预览'
 
-    @admin.display(description="Name")
+    @admin.display(description="名称")
     def display_title(self, obj):
         return obj.title
 
-    @admin.display(description="Image")
+    @admin.display(description="图片")
     def display_color_img(self, obj):
         if obj.color_img:
             return mark_safe(f'<img src="{obj.color_img.url}" width="40" height="40">')
@@ -626,7 +624,7 @@ class ProductTagAdmin(NoGenericImportMixin, admin.ModelAdmin):
 
 
 class ProductPromotionAdmin(NoGenericImportMixin, admin.ModelAdmin):
-    @admin.display(description="Type")
+    @admin.display(description="促销类型")
     def display_promo_type(self, obj):
         return obj.get_promo_type_display()
 

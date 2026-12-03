@@ -113,6 +113,7 @@ INSTALLED_APPS = [
     'oauth2_provider',
     'social_django',
     'drf_social_oauth2',
+    "Leoptique.apps.AdminI18nConfig",
 ]
 
 SOCIALACCOUNT_PROVIDERS = {
@@ -132,6 +133,7 @@ MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "Leoptique.admin_timezone.AdminTimezoneMiddleware",
+    "Leoptique.admin_locale.AdminLocaleMiddleware",
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
@@ -212,6 +214,10 @@ TIME_ZONE = "UTC"
 USE_I18N = True
 
 USE_TZ = True
+
+# Project-level locale directory (overrides for strings not covered by installed apps).
+# The compiled django.mo must be committed to git so it is available in Docker builds.
+LOCALE_PATHS = [str(BASE_DIR / "locale")]
 
 
 # Static files (CSS, JavaScript, Images)

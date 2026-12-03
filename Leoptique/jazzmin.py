@@ -1,6 +1,6 @@
 JAZZMIN_SETTINGS = {
     # title of the window (Will default to current_admin_site.site_title if absent or None)
-    "site_title": "Eyelovewear Admin",
+    "site_title": "ELW 管理后台",
 
     # Title on the login screen (19 chars max) (defaults to current_admin_site.site_header if absent or None)
     "site_header": "Eyelovewear",
@@ -24,7 +24,7 @@ JAZZMIN_SETTINGS = {
     "site_icon": None,
 
     # Welcome text on the login screen
-    "welcome_sign": "Welcome to the Eyelovewear Admin Site",
+    "welcome_sign": "欢迎使用 Eyelovewear 管理后台",
 
     # Copyright on the footer
     "copyright": "eyelovewear.com",
@@ -44,18 +44,11 @@ JAZZMIN_SETTINGS = {
     "topmenu_links": [
 
         # Url that gets reversed (Permissions can be added)
-        {"name": "Home",  "url": "admin:index",
+        {"name": "首页",  "url": "admin:index",
             "permissions": ["auth.view_user"]},
-
-        # external url that opens in a new window (Permissions can be added)
-        # {"name": "Support", "url": "https://github.com/farridav/django-jazzmin/issues",
-        #     "new_window": True},
 
         # model admin to link to (Permissions checked against model)
         {"model": "auth.User"},
-
-        # App with dropdown menu to all its models pages (Permissions checked against models)
-        # {"app": "books"},
     ],
 
     #############
@@ -83,7 +76,13 @@ JAZZMIN_SETTINGS = {
     "hide_apps": [],
 
     # Hide these models when generating side menu (e.g auth.user)
-    "hide_models": ["auth.group"],
+    "hide_models": [
+        "auth.group",
+        "Lens.LensUsage", "Lens.LensColor", "Lens.LensDensity",
+        "Lens.LensCoating", "Lens.LensIndex",
+        "Customer.ShoppingCart", "Customer.WishList",
+        "Order.OrderImage",
+    ],
 
     # List of apps (and/or models) to base side menu ordering off of (does not need to contain all apps/models)
     "order_with_respect_to": ["auth", "Product", "Customer"],
@@ -107,17 +106,14 @@ JAZZMIN_SETTINGS = {
         "Product.ProductTag": "fas fa-tags",
         "Product.ProductReview": "fas fa-pen-nib",
         "Product.ProductInstance": "fas fa-image",
-        "Product.ProductColorImage": "fa-regular fa-brush",
-        "Product.ProductDimension": "fas fa-ruler",
+        "Product.ProductColorImg": "fa-regular fa-brush",
         "Product.ProductPromotion": "fa-solid fa-percent",
         "Customer.CustomerInfo": "fas fa-user",
-        "Customer.ShoppingList": "fas fa-list",
         "Accessory.AccessoryInfo": "fas fa-gift",
         "Accessory.AccessoryImage": "fas fa-images",
         "General.Address": "fas fa-address-book",
         "Order.OrderInfo": "fas fa-file-invoice-dollar",
         "Order.OrderUpdates": "fas fa-pen",
-        "Order.OrderImage": "fas fa-camera",
         "Order.CompleteSet": "fas fa-check-square",
         "Prescription.PrescriptionInfo": "fas fa-user-md",
         "Prescription.PrescriptionPrism": "far fa-eye",

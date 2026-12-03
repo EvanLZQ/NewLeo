@@ -119,7 +119,8 @@ class ProtectFKTests(TestCase):
         # Our Chinese message in delete_model fires only for bulk-delete (delete_queryset).
         self.assertEqual(resp.status_code, 200)
         content = resp.content.decode()
-        self.assertIn('Cannot delete', content)
+        # #16 localizes the admin to zh-hans, so accept the English or Chinese page title.
+        self.assertTrue('Cannot delete' in content or '无法删除' in content)
         self.assertTrue(ProductInstance.objects.filter(pk=self.sku.pk).exists())
 
     def test_admin_bulk_delete_blocked(self):

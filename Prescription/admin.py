@@ -32,25 +32,25 @@ class PrescriptionUploadAdmin(admin.ModelAdmin):
     def has_add_permission(self, request):
         return False
 
-    @admin.display(description='Size')
+    @admin.display(description='大小')
     def size_kb(self, obj):
         return f"{obj.size / 1024:.0f} KB"
 
-    @admin.display(description='Cart items / orders')
+    @admin.display(description='购物车/订单')
     def complete_sets_list(self, obj):
         sets = list(obj.complete_sets.all()[:5])
         return ", ".join(
-            f"#{s.id}" + (f" (order {s.order.order_number})" if s.order_id else "")
+            f"#{s.id}" + (f"（订单 {s.order.order_number}）" if s.order_id else "")
             for s in sets) or "-"
 
-    @admin.display(description='File')
+    @admin.display(description='文件')
     def file_link(self, obj):
         if not obj.file:
             return "-"
-        return format_html('<a href="{}" target="_blank" rel="noopener">Download</a>',
+        return format_html('<a href="{}" target="_blank" rel="noopener">下载</a>',
                            reverse('prescription-upload-file', args=[obj.pk]))
 
-    @admin.display(description='Preview')
+    @admin.display(description='预览')
     def preview(self, obj):
         if not obj.file or obj.is_pdf:
             return self.file_link(obj)
