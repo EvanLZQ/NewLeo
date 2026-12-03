@@ -13,6 +13,7 @@ from .models import *  # noqa: F403
 from .models import ProductImportBatch
 from .highlights import (LINE_SEPARATOR, MAX_HIGHLIGHTS, format_highlight_lines,
                          parse_highlight_lines)
+from .admin_create import ProductInfoCreateMixin, ProductInstanceCreateMixin
 
 
 class HighlightsField(forms.CharField):
@@ -40,9 +41,27 @@ class ProductInfoAdminForm(forms.ModelForm):
                    f'<code>Title {LINE_SEPARATOR} short text</code>. '
                    'Leave empty to hide the highlight cards on the product page.'))
 
+    # string_size 在前台只展示，自动从尺寸推导；选填，空时 clean() 自动填充。
+    string_size = forms.CharField(
+        required=False,
+        label='String size',
+        help_text='留空时自动按"镜片宽-鼻梁宽-腿长"推导（如 48-20-142）。',
+    )
+
     class Meta:
         model = ProductInfo
         fields = '__all__'
+
+    def clean(self):
+        cleaned = super().clean()
+        # 仅在 string_size 为空时才自动推导，不覆盖已有值
+        if not cleaned.get('string_size'):
+            lw = cleaned.get('lens_width')
+            br = cleaned.get('bridge')
+            tl = cleaned.get('temple_length')
+            if lw is not None and br is not None and tl is not None:
+                cleaned['string_size'] = f'{lw}-{br}-{tl}'
+        return cleaned
 
 
 class ProductImportForm(forms.Form):
@@ -110,34 +129,178 @@ class ProductTagProductInline(admin.TabularInline):
     autocomplete_fields = ["productinfo"]
 
 
-class ProductImageInline(admin.StackedInline):
-    model = ProductImage  # 图片模型
-    extra = 1  # 默认多一行
-    readonly_fields = ["image_preview"]  # 只读预览
+# ---- Image inline helpers ----
 
-    def image_preview(self, obj):  # 预览函数
-        if not obj or not obj.image:  # 没有图片就显示占位
-            return "-"  # 占位
-        # 用 obj.image.url 更稳
-        if obj.image_type == 'tryon':
-            # 试戴图是透明 PNG/WebP：放在棋盘格上，方便看出透明区域和残留底色
-            checker = ('background:repeating-conic-gradient(#ddd 0% 25%, #fff 0% 50%) '
-                       '50% / 16px 16px;')
-            return mark_safe(f'<img src="{obj.image.url}" style="max-width: 300px; '
-                             f'margin: 5px; {checker}">')
-        return mark_safe(f'<img src="{obj.image.url}" style="max-width: 300px; margin: 5px;">')
-
-    image_preview.short_description = "Preview"  # 列名
+def _thumb(obj, checkerboard=False):
+    """Return an <img> tag for the inline preview (60 px thumbnail)."""
+    if not obj or not obj.image:
+        return '-'
+    style = 'max-width:60px; max-height:60px; margin:2px;'
+    if checkerboard:
+        style += (' background:repeating-conic-gradient(#ddd 0% 25%,#fff 0% 50%)'
+                  ' 0 0 / 12px 12px;')
+    return mark_safe(f'<img src="{obj.image.url}" style="{style}">')
 
 
-class ProductInstanceInline(RoleFieldPermissionMixin, admin.StackedInline):
-    model = ProductInstance
+class _ImageFormBase(forms.ModelForm):
+    alt = forms.CharField(
+        required=False,
+        label='Alt',
+        help_text='留空时自动填"型号 颜色英文名"。',
+    )
+
+    class Meta:
+        model = ProductImage
+        fields = '__all__'
+
+
+class _CarouselDetailForm(_ImageFormBase):
+    image_type = forms.ChoiceField(
+        choices=[('carousel', 'Carousel'), ('detail', 'Detail')],
+        initial='carousel',
+        label='类型',
+    )
+
+
+class _TryonMaskForm(_ImageFormBase):
+    image_type = forms.ChoiceField(
+        choices=[('tryon', 'Try-on'), ('mask', 'Mask')],
+        initial='tryon',
+        label='类型',
+    )
+
+
+class CarouselDetailImageInline(RoleFieldPermissionMixin, admin.TabularInline):
+    """轮播图 / 详情图（carousel / detail）"""
+    model = ProductImage
+    form = _CarouselDetailForm
     extra = 1
+    verbose_name = '轮播/详情图'
+    verbose_name_plural = '轮播/详情图'
+    readonly_fields = ['_preview']
+    fields = ['image', 'alt', 'image_type', 'sort_order', '_preview']
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).filter(
+            image_type__in=['carousel', 'detail']
+        )
+
+    def _preview(self, obj):
+        return _thumb(obj)
+    _preview.short_description = '预览'
+
+    @staticmethod
+    def _fill_alt(obj):
+        if not obj.alt and obj.productInstance_id:
+            inst = obj.productInstance
+            mn = inst.product.model_number if inst.product_id else ''
+            raw = f'{mn} {inst.color_display_name}'.strip()
+            obj.alt = raw[:100]
+
+
+class TryonMaskImageInline(RoleFieldPermissionMixin, admin.TabularInline):
+    """试戴图 / 遮罩图（tryon / mask）"""
+    model = ProductImage
+    form = _TryonMaskForm
+    extra = 1
+    verbose_name = '试戴/遮罩图'
+    verbose_name_plural = '试戴/遮罩图'
+    readonly_fields = ['_preview']
+    fields = ['image', 'alt', 'image_type', 'sort_order', '_preview']
+
+    def get_queryset(self, request):
+        return super().get_queryset(request).filter(
+            image_type__in=['tryon', 'mask']
+        )
+
+    def _preview(self, obj):
+        return _thumb(obj, checkerboard=True)
+    _preview.short_description = '预览'
+
+    @staticmethod
+    def _fill_alt(obj):
+        if not obj.alt and obj.productInstance_id:
+            inst = obj.productInstance
+            mn = inst.product.model_number if inst.product_id else ''
+            raw = f'{mn} {inst.color_display_name}'.strip()
+            obj.alt = raw[:100]
+
+
+# ---- ProductInstanceAdmin standalone form (Symptoms 1 & 2) ----
+
+class ProductInstanceAdminForm(forms.ModelForm):
+    slug = forms.SlugField(
+        max_length=200,
+        required=False,
+        label='Slug',
+        help_text='留空自动生成。已有 SKU 清空后仍保留原 slug（前台 URL 不变）。',
+    )
+    color_img = forms.ModelChoiceField(
+        queryset=ProductColorImg.objects.all(),
+        required=False,
+        label='色块',
+        help_text='如无色块可留空。',
+    )
+
+    class Meta:
+        model = ProductInstance
+        fields = '__all__'
+
+    def clean_slug(self):
+        slug = (self.cleaned_data.get('slug') or '').strip()
+        if not slug:
+            return None  # let model save() generate it; restore in clean() for existing
+        return slug
+
+    def clean(self):
+        cleaned = super().clean()
+        slug = cleaned.get('slug')
+        if slug is None and self.instance.pk:
+            # Existing SKU with slug cleared → preserve current DB slug (URL unchanged)
+            cleaned['slug'] = self.instance.slug
+        return cleaned
+
+
+# ---- SKU inline (compact TabularInline) ----
+
+class _ProductInstanceInlineForm(forms.ModelForm):
+    # color_img 选填
+    color_img = forms.ModelChoiceField(
+        queryset=ProductColorImg.objects.all(),
+        required=False,
+        label='色块',
+        help_text='如无色块可留空。',
+    )
+
+    class Meta:
+        model = ProductInstance
+        fields = '__all__'
+
+
+class ProductInstanceInline(RoleFieldPermissionMixin, admin.TabularInline):
+    model = ProductInstance
+    form = _ProductInstanceInlineForm
+    extra = 1
+    show_change_link = True
     PRICE_FIELDS = ('price', 'reduced_price')
+    # slug 自动生成，不在 inline 显示
+    fields = ('sku', 'color_display_name', 'color_base_name',
+              'stock', 'online', 'color_img', 'reduced_price', '_price_ro')
+    readonly_fields = ('_price_ro',)
+
+    def _price_ro(self, obj):
+        return obj.price if obj.pk else '-'
+    _price_ro.short_description = '原价（只读）'
 
 
-class ProductInstanceAdmin(RoleFieldPermissionMixin, NoGenericImportMixin, admin.ModelAdmin):
-    inlines = [ProductImageInline, ]
+class ProductInstanceAdmin(
+    ProductInstanceCreateMixin,
+    RoleFieldPermissionMixin,
+    NoGenericImportMixin,
+    admin.ModelAdmin,
+):
+    form = ProductInstanceAdminForm
+    inlines = [CarouselDetailImageInline, TryonMaskImageInline]
     PRICE_FIELDS = ('price', 'reduced_price')
 
     @admin.display(description="Model Number")
@@ -146,6 +309,11 @@ class ProductInstanceAdmin(RoleFieldPermissionMixin, NoGenericImportMixin, admin
 
     list_display = ["get_model_number", "sku", "online"]
     search_fields = ["sku", "product__model_number"]
+    change_form_template = "product_admin/productinstance_change_form.html"
+
+    def change_view(self, request, object_id, form_url='', extra_context=None):
+        # ProductInstanceCreateMixin.change_view() sets copy_sku_url
+        return super().change_view(request, object_id, form_url, extra_context)
 
     def delete_model(self, request, obj):
         from Order.models import CompleteSet, OrderLineItem
@@ -176,7 +344,12 @@ class ProductInstanceAdmin(RoleFieldPermissionMixin, NoGenericImportMixin, admin
         queryset.delete()
 
 
-class ProductInfoAdmin(RoleFieldPermissionMixin, NoGenericImportMixin, admin.ModelAdmin):
+class ProductInfoAdmin(
+    ProductInfoCreateMixin,
+    RoleFieldPermissionMixin,
+    NoGenericImportMixin,
+    admin.ModelAdmin,
+):
     inlines = [ProductInstanceInline, ProductTagInline]  # 保留你原有 inline
     form = ProductInfoAdminForm  # highlights 用一行一条的文本框编辑
     PRICE_FIELDS = ('price', 'rmb_price')
@@ -193,6 +366,7 @@ class ProductInfoAdmin(RoleFieldPermissionMixin, NoGenericImportMixin, admin.Mod
     search_fields = ["model_number", "name"]
 
     change_list_template = "product_import/productinfo_change_list.html"  # 关键：指向你当前模板真实路径
+    change_form_template = "product_admin/productinfo_change_form.html"
 
     def get_inline_instances(self, request, obj=None):  # 你原来的逻辑：改 verbose_name
         inline_instances = super().get_inline_instances(request, obj)  # 获取 inline
@@ -212,6 +386,7 @@ class ProductInfoAdmin(RoleFieldPermissionMixin, NoGenericImportMixin, admin.Mod
             path("import/<int:batch_id>/rollback/", view(self.import_rollback_view),
                  name="%s_%s_import_rollback" % info),
         ]
+        # ProductInfoCreateMixin.get_urls() adds copy URL
         return custom + super().get_urls()
 
     def changelist_view(self, request, extra_context=None):
@@ -219,10 +394,27 @@ class ProductInfoAdmin(RoleFieldPermissionMixin, NoGenericImportMixin, admin.Mod
         extra_context["can_import_products"] = request.user.is_superuser
         return super().changelist_view(request, extra_context=extra_context)
 
+    def change_view(self, request, object_id, form_url='', extra_context=None):
+        # ProductInfoCreateMixin.change_view() injects copy_product_url
+        # and also injects bulk_add link via extra_context below
+        extra_context = extra_context or {}
+        obj = self.get_object(request, object_id)
+        if obj and self.has_add_permission(request):
+            # Provide bulk-add URL referencing ProductInstance admin
+            inst_info = (ProductInstance._meta.app_label, ProductInstance._meta.model_name)
+            extra_context['bulk_add_colors_url'] = reverse(
+                'admin:%s_%s_bulk_add_colors' % inst_info,
+                args=[object_id],
+            )
+        return super().change_view(request, object_id, form_url, extra_context)
+
     def delete_model(self, request, obj):
-        from Order.models import CompleteSet
+        from Order.models import CompleteSet, OrderLineItem
         from Product.models import ProductReview
-        has_orders = CompleteSet.objects.filter(frame__product=obj).exists()
+        has_orders = (
+            CompleteSet.objects.filter(frame__product=obj).exists()
+            or OrderLineItem.objects.filter(product__product=obj).exists()
+        )
         has_reviews = ProductReview.objects.filter(product=obj).exists()
         if has_orders or has_reviews:
             reason = '已有订单引用' if has_orders else '已有评价引用'
@@ -235,11 +427,14 @@ class ProductInfoAdmin(RoleFieldPermissionMixin, NoGenericImportMixin, admin.Mod
         super().delete_model(request, obj)
 
     def delete_queryset(self, request, queryset):
-        from Order.models import CompleteSet
+        from Order.models import CompleteSet, OrderLineItem
         from Product.models import ProductReview
         blocked_orders = set(
             CompleteSet.objects.filter(frame__product__in=queryset)
             .values_list('frame__product_id', flat=True)
+        ) | set(
+            OrderLineItem.objects.filter(product__product__in=queryset)
+            .values_list('product__product_id', flat=True)
         )
         blocked_reviews = set(
             ProductReview.objects.filter(product__in=queryset)

@@ -82,7 +82,7 @@ class RoleFieldPermissionMixin:
                 return readonly
 
             model_key = (
-                f"{self.model._meta.app_label}.{self.model._meta.model_name}"
+                f"{self.model._meta.app_label.lower()}.{self.model._meta.model_name}"
             )
             editable: set = set()
             for group in restricted:

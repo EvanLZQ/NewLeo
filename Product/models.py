@@ -145,6 +145,9 @@ class ProductInstance(models.Model):
     def save(self, *args, **kwargs):
         if not self.price and self.product_id:
             self.price = self.product.price
+        if not self.slug and self.sku:
+            from Product.utils import generate_unique_slug  # noqa: PLC0415
+            self.slug = generate_unique_slug(self.sku, exclude_pk=self.pk)
         super().save(*args, **kwargs)
 
     def color_image_preview(self):
@@ -176,6 +179,14 @@ class ProductImage(models.Model):
     sort_order = models.PositiveSmallIntegerField(default=0)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+
+    def save(self, *args, **kwargs):
+        if not self.alt and self.productInstance_id:
+            inst = self.productInstance
+            mn = inst.product.model_number if inst.product_id else ''
+            raw = f'{mn} {inst.color_display_name}'.strip()
+            self.alt = raw[:100]
+        super().save(*args, **kwargs)
 
     class Meta:
         db_table = 'ProductImage'
