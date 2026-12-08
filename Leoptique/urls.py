@@ -19,12 +19,14 @@ from . import views
 from .views import csrf
 from . import admin_export  # noqa: F401  (registers site-wide "Export to Excel" action)
 from . import admin_import  # noqa: F401  (registers site-wide "Import from Excel" URL on every ModelAdmin)
+from Blog.tinymce_upload import upload_tinymce_image
 
 admin.site.site_header = 'Eyelovewear Admin Site'
 admin.site.site_title = 'Eyelovewear Admin'
 admin.site.index_title = 'Home Page'
 
 urlpatterns = [
+    path('tinymce/upload', upload_tinymce_image, name='tinymce_upload'),
     path("admin/", admin.site.urls),
     path("api/products/", include("Product.urls")),
     path("api/lens/", include("Lens.urls")),

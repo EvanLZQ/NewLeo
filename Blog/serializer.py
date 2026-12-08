@@ -59,6 +59,7 @@ class BlogSerializer(serializers.ModelSerializer):
             'home_page_img',
             'created_at',
             'updated_at',
+            'published_at',
         ]
 
 

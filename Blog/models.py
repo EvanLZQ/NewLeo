@@ -77,6 +77,8 @@ class BlogInfo(models.Model):
     brief = models.TextField(blank=True, null=True)
     home_page_img = models.ImageField(
         upload_to='blog_images/', blank=True, null=True)
+    is_published = models.BooleanField(default=False, db_index=True)
+    published_at = models.DateTimeField(null=True, blank=True, db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -107,6 +109,13 @@ class BlogInfo(models.Model):
             self.brief = strip_html_to_text(self.brief)
 
         self.content = sanitize_blog_html(str(self.content))
+
+        # Auto-set published_at the first time a post is published.
+        # Republishing (after unpublish) keeps the original date so the
+        # post's sort position in the list is stable.
+        if self.is_published and self.published_at is None:
+            from django.utils import timezone
+            self.published_at = timezone.now()
 
         super().save(*args, **kwargs)
 

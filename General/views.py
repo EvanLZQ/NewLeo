@@ -127,9 +127,9 @@ def sitemap_xml(request):
         entries.append((f'/products/{product.model_number}/{instance.sku}',
                         None, 'weekly', '0.8'))
 
-    for blog in BlogInfo.objects.exclude(slug__isnull=True).exclude(slug=''):
-        entries.append((f'/blogs/{blog.slug}', blog.updated_at.date().isoformat(),
-                        'monthly', '0.5'))
+    for blog in BlogInfo.objects.filter(is_published=True).exclude(slug__isnull=True).exclude(slug=''):
+        lastmod = (blog.published_at or blog.updated_at).date().isoformat()
+        entries.append((f'/blogs/{blog.slug}', lastmod, 'monthly', '0.5'))
 
     out = StringIO()
     xml = SimplerXMLGenerator(out, 'utf-8')
