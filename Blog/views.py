@@ -1,34 +1,38 @@
-from rest_framework.response import Response
-from rest_framework.decorators import api_view, permission_classes
-from rest_framework.permissions import IsAdminUser, AllowAny
+from collections import defaultdict
+
+from django.db.models import F
 from rest_framework import status
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import AllowAny, IsAdminUser
+from rest_framework.response import Response
 
 from .models import BlogInfo, BlogPreview
-from .serializer import BlogBriefSerializer, BlogSerializer, BlogPreviewSerializer
+from .serializer import BlogBriefSerializer, BlogPreviewSerializer, BlogSerializer
+
+# Shared ordering: newest published first; posts with no published_at
+# (shouldn't happen post-migration but defensive) sort last; tiebreak by
+# created_at so the order is fully deterministic.
+_BLOG_ORDER = [F('published_at').desc(nulls_last=True), '-created_at']
 
 
 @api_view(["GET"])
 def getBlogBrief(request):
-    blog = BlogInfo.objects.all()
-    serializer = BlogBriefSerializer(blog, many=True, context={'request': request})
+    blogs = BlogInfo.objects.filter(is_published=True).order_by(*_BLOG_ORDER)
+    serializer = BlogBriefSerializer(blogs, many=True, context={'request': request})
     return Response(serializer.data)
 
 
 @api_view(["GET"])
 def getAllBlogs(request):
-    blog = BlogInfo.objects.all()
-    serializer = BlogSerializer(blog, many=True, context={'request': request})
+    blogs = BlogInfo.objects.filter(is_published=True).order_by(*_BLOG_ORDER)
+    serializer = BlogSerializer(blogs, many=True, context={'request': request})
     return Response(serializer.data)
 
 
 @api_view(["GET"])
 def getTargetBlogBrief(request, blog_slug):
     try:
-        # blog_slug is a slug (see urls.py's <slug:blog_slug> converter and
-        # the parameter name) — this used to look it up by `id`, which
-        # raised an uncaught ValueError on any real slug (500 instead of
-        # the intended 404 JSON response).
-        blog = BlogInfo.objects.get(slug=blog_slug)
+        blog = BlogInfo.objects.get(slug=blog_slug, is_published=True)
     except BlogInfo.DoesNotExist:
         return Response({'error': 'Blog not found'}, status=status.HTTP_404_NOT_FOUND)
     serializer = BlogBriefSerializer(blog, context={'request': request})
@@ -37,7 +41,9 @@ def getTargetBlogBrief(request, blog_slug):
 
 @api_view(["GET"])
 def getFirstBlogBrief(request):
-    blog = BlogInfo.objects.first()
+    blog = BlogInfo.objects.filter(is_published=True).order_by(*_BLOG_ORDER).first()
+    if blog is None:
+        return Response({})
     serializer = BlogBriefSerializer(blog, context={'request': request})
     return Response(serializer.data)
 
@@ -45,7 +51,7 @@ def getFirstBlogBrief(request):
 @api_view(["GET"])
 def getBlogDetails(request, blog_slug):
     try:
-        blog = BlogInfo.objects.get(slug=blog_slug)
+        blog = BlogInfo.objects.get(slug=blog_slug, is_published=True)
     except BlogInfo.DoesNotExist:
         return Response({'error': 'Blog not found'}, status=status.HTTP_404_NOT_FOUND)
     serializer = BlogSerializer(blog, context={'request': request})
@@ -54,9 +60,9 @@ def getBlogDetails(request, blog_slug):
 
 @api_view(["GET"])
 def getBlogsInEachCategory(request):
-    # Single query — group by category in Python
-    from collections import defaultdict
-    blogs = BlogInfo.objects.all()
+    # Single query — group by category in Python; ordering applied before
+    # iteration so each category's list is already newest-first.
+    blogs = BlogInfo.objects.filter(is_published=True).order_by(*_BLOG_ORDER)
     grouped = defaultdict(list)
     for blog in blogs:
         grouped[blog.category].append(

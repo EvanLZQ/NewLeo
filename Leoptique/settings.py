@@ -299,7 +299,7 @@ TINYMCE_DEFAULT_CONFIG = {
     'image_advtab': True,
     'width': 'auto',
     "height": "600px",
-    "images_upload_url": "tinymce/upload_image",
+    "images_upload_url": "tinymce/upload",
     "images_upload_handler": "tinymce_image_upload_handler"
 }
 
