@@ -2,6 +2,7 @@
 pages, admin, e-mails). The cart serializer used to show the labels of the
 legacy step rows in these same keys, so the storefront needs no change."""
 from . import config as C
+from lens_workflow.display import display_index
 
 
 def selection_labels(sel, cfg=None):
@@ -45,7 +46,7 @@ def selection_labels(sel, cfg=None):
         if line:
             from lens_workflow.models import LensLine
             ln = LensLine.objects.filter(code=line).first()
-            out["index_option"] = f"{ln.display_name if ln else line} · Index {sel.get('index')}"
+            out["index_option"] = f"{ln.display_name if ln else line} · Index {display_index(sel.get('index'))}"
             bits.append(out["index_option"])
     out["summary"] = " / ".join(str(b) for b in bits if b)
     return out

@@ -281,7 +281,7 @@ class OrderLevelCouponTests(TestCase):
         }, format='json')
         self.assertEqual(res.status_code, 201, res.data)
         self.assertEqual(Decimal(res.data['sub_total']), Decimal('45.00'))
-        # $45 is under the $59 free-shipping threshold.
+        # $45 is under the $69 free-shipping threshold.
         self.assertEqual(Decimal(res.data['shipping_cost']), Decimal('8.95'))
         self.assertEqual(Decimal(res.data['total_amount']), Decimal('53.95'))
         self.assertEqual(Decimal(res.data['discount_amount']), Decimal('5.00'))
@@ -329,6 +329,69 @@ class OrderLevelCouponTests(TestCase):
         self.assertEqual(Decimal(res.data['discount_amount']), Decimal('1200.00'))
         order = OrderInfo.objects.get(pk=res.data['order_id'])
         self.assertEqual(order.discount, Decimal('1200.00'))
+
+    def test_subtotal_above_threshold_ships_free_without_coupon(self):
+        pricey = _frame('QA-CPN-FREE', Decimal('70.00'))
+        cs = CompleteSet.objects.create(frame=pricey)
+        self.user.shopping_cart.eyeglasses_set.add(cs)
+        res = self.client.post('/api/order/create_pending', {
+            'complete_set_ids': [cs.id], 'address_id': self.address.id,
+            'shipping_method': 'Priority Shipping', 'country': 'Canada', 'email': '',
+        }, format='json')
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertEqual(Decimal(res.data['sub_total']), Decimal('70.00'))
+        self.assertEqual(Decimal(res.data['shipping_cost']), Decimal('0'))
+
+    def test_coupon_reducing_subtotal_below_threshold_adds_shipping(self):
+        # Shipping threshold uses post-discount sub_total: $70 frame minus
+        # 10 % order coupon = $63.00, which is below the $69 threshold.
+        pricey = _frame('QA-CPN-SHIP', Decimal('70.00'))
+        cs = CompleteSet.objects.create(frame=pricey)
+        self.user.shopping_cart.eyeglasses_set.add(cs)
+        res = self.client.post('/api/order/create_pending', {
+            'complete_set_ids': [cs.id], 'address_id': self.address.id,
+            'shipping_method': 'Priority Shipping', 'country': 'Canada', 'email': '',
+            'coupon_code': 'TENOFF',
+        }, format='json')
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertEqual(Decimal(res.data['sub_total']), Decimal('63.00'))
+        self.assertEqual(Decimal(res.data['shipping_cost']), Decimal('8.95'))
+
+
+class ShippingThresholdTests(TestCase):
+    """Unit tests for OrderService.calculate_shipping_cost — $69 threshold."""
+
+    def _shipping(self, sub_total, country='United States',
+                  method='Priority Shipping', pairs=1):
+        return OrderService.calculate_shipping_cost(country, sub_total, method, pairs)
+
+    def test_exactly_at_threshold_is_free(self):
+        self.assertEqual(self._shipping(Decimal('69.00')), Decimal('0'))
+
+    def test_one_cent_below_threshold_is_charged(self):
+        self.assertEqual(self._shipping(Decimal('68.99')), Decimal('8.95'))
+
+    def test_one_cent_above_threshold_is_free(self):
+        self.assertEqual(self._shipping(Decimal('69.01')), Decimal('0'))
+
+    def test_old_59_threshold_is_now_charged(self):
+        self.assertEqual(self._shipping(Decimal('59.00')), Decimal('8.95'))
+
+    def test_canada_ups_always_charged_regardless_of_subtotal(self):
+        self.assertEqual(
+            self._shipping(Decimal('200.00'), country='Canada', method='UPS'),
+            Decimal('24.95'))
+
+    def test_priority_rate_is_8_95_when_below_threshold(self):
+        self.assertEqual(self._shipping(Decimal('50.00')), Decimal('8.95'))
+
+    def test_two_pairs_still_free_above_threshold(self):
+        # pairs=2 < FREE_SHIPPING_MAX_PAIRS (3): free shipping applies.
+        self.assertEqual(self._shipping(Decimal('100.00'), pairs=2), Decimal('0'))
+
+    def test_three_pairs_charged_regardless_of_subtotal(self):
+        # pairs=3 >= FREE_SHIPPING_MAX_PAIRS (3): free shipping does not apply.
+        self.assertEqual(self._shipping(Decimal('200.00'), pairs=3), Decimal('8.95'))
 
 
 def _svd_catalog():
@@ -400,7 +463,7 @@ class LensSheetCheckoutTests(TestCase):
         response = self._checkout(complete_set)
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(Decimal(response.data['sub_total']), Decimal('104.95'))
-        # Shipping rules are unchanged: US, subtotal over $59, one pair.
+        # Shipping rules are unchanged: US, subtotal over $69, one pair.
         self.assertEqual(Decimal(response.data['shipping_cost']), Decimal('0'))
         self.assertEqual(
             Decimal(response.data['customs_fee']),

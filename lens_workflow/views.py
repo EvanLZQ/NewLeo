@@ -5,6 +5,8 @@ from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from lens_workflow.display import display_text
+
 from .models import (
     LensType,
     LensFunctionPath,
@@ -157,9 +159,11 @@ def _index_option_dict(index_option, is_recommended=False, group=None,
         }
         metadata.update(extra)
     payload = _option_dict(
-        id=index_option.id, code=index_option.option_label, name=index_option.option_label,
+        id=index_option.id,
+        code=display_text(index_option.option_label),
+        name=display_text(index_option.option_label),
         option_type="INDEX", price=index_option.price,
-        description=index_option.notes,
+        description=display_text(index_option.notes),
         metadata=metadata,
     )
     payload.update(extra)
