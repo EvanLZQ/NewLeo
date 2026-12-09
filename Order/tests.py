@@ -98,6 +98,11 @@ class CustomsFeeTests(TestCase):
         )
         self.assertEqual(
             OrderService.calculate_shipping_cost('Canada', Decimal('100'), 'UPS', 1),
+            Decimal('0'),
+        )
+        # below threshold: Canada UPS still charged
+        self.assertEqual(
+            OrderService.calculate_shipping_cost('Canada', Decimal('50'), 'UPS', 1),
             Decimal('24.95'),
         )
 
@@ -214,7 +219,8 @@ class CreatePendingAddressTests(TestCase):
             shipping_method='UPS')
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(Decimal(response.data['customs_fee']), Decimal('0'))
-        self.assertEqual(Decimal(response.data['shipping_cost']), Decimal('24.95'))
+        # frame=$100 >= $69 threshold, 1 pair < 3 → UPS now free
+        self.assertEqual(Decimal(response.data['shipping_cost']), Decimal('0'))
 
     def test_small_us_order_uses_customs_minimum(self):
         cheap = _frame('QA-40', Decimal('40.00'))
@@ -377,11 +383,6 @@ class ShippingThresholdTests(TestCase):
     def test_old_59_threshold_is_now_charged(self):
         self.assertEqual(self._shipping(Decimal('59.00')), Decimal('8.95'))
 
-    def test_canada_ups_always_charged_regardless_of_subtotal(self):
-        self.assertEqual(
-            self._shipping(Decimal('200.00'), country='Canada', method='UPS'),
-            Decimal('24.95'))
-
     def test_priority_rate_is_8_95_when_below_threshold(self):
         self.assertEqual(self._shipping(Decimal('50.00')), Decimal('8.95'))
 
@@ -392,6 +393,54 @@ class ShippingThresholdTests(TestCase):
     def test_three_pairs_charged_regardless_of_subtotal(self):
         # pairs=3 >= FREE_SHIPPING_MAX_PAIRS (3): free shipping does not apply.
         self.assertEqual(self._shipping(Decimal('200.00'), pairs=3), Decimal('8.95'))
+
+    # ── Canada UPS boundary tests ──────────────────────────────────────────
+
+    def test_canada_ups_free_at_exactly_69(self):
+        self.assertEqual(
+            self._shipping(Decimal('69.00'), country='Canada', method='UPS'),
+            Decimal('0'))
+
+    def test_canada_ups_charged_at_68_99(self):
+        self.assertEqual(
+            self._shipping(Decimal('68.99'), country='Canada', method='UPS'),
+            Decimal('24.95'))
+
+    def test_canada_ups_free_above_69(self):
+        self.assertEqual(
+            self._shipping(Decimal('69.01'), country='Canada', method='UPS'),
+            Decimal('0'))
+
+    def test_canada_ups_free_with_two_pairs(self):
+        # pairs=2 < 3: free UPS applies.
+        self.assertEqual(
+            self._shipping(Decimal('100.00'), country='Canada', method='UPS', pairs=2),
+            Decimal('0'))
+
+    def test_canada_ups_charged_at_three_pairs(self):
+        # pairs=3 >= FREE_SHIPPING_MAX_PAIRS: charged even above threshold.
+        self.assertEqual(
+            self._shipping(Decimal('200.00'), country='Canada', method='UPS', pairs=3),
+            Decimal('24.95'))
+
+    def test_canada_priority_free_above_threshold(self):
+        # Canada Priority (not UPS) also free above threshold — unchanged.
+        self.assertEqual(
+            self._shipping(Decimal('69.00'), country='Canada', method='Priority Shipping'),
+            Decimal('0'))
+
+    def test_canada_priority_charged_below_threshold(self):
+        # Canada Priority below threshold — unchanged.
+        self.assertEqual(
+            self._shipping(Decimal('68.99'), country='Canada', method='Priority Shipping'),
+            Decimal('8.95'))
+
+    def test_us_priority_unchanged_free_at_69(self):
+        # US Priority behavior unchanged by Canada change.
+        self.assertEqual(self._shipping(Decimal('69.00')), Decimal('0'))
+
+    def test_us_priority_unchanged_charged_below_69(self):
+        self.assertEqual(self._shipping(Decimal('68.99')), Decimal('8.95'))
 
 
 def _svd_catalog():

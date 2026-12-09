@@ -7,9 +7,10 @@ OLD_CONTENT = (
     "Orders to the United States ship by Priority Shipping."
 )
 NEW_CONTENT = (
-    "Priority Shipping is free on orders of $69.00 or more with fewer than "
-    "3 pairs of glasses. Otherwise Priority Shipping is $8.95.\n\n"
-    "UPS is $24.95 and is available for addresses in Canada only. "
+    "Priority Shipping and UPS are both free on orders of $69.00 or more "
+    "with fewer than 3 pairs of glasses. Otherwise Priority Shipping is $8.95 "
+    "and UPS is $24.95.\n\n"
+    "UPS is available for addresses in Canada only. "
     "Orders to the United States ship by Priority Shipping."
 )
 
