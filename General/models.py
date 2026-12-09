@@ -161,6 +161,43 @@ class PageImage(models.Model):
         verbose_name_plural = 'Page Images'
 
 
+class ContentCard(models.Model):
+    PLACEMENT_CHOICES = [
+        ('listing_banner',  'Listing Banner'),
+        ('listing_grid',    'Listing Grid Card'),
+        ('mega_menu_promo', 'Mega Menu Promo'),
+        ('homepage_banner', 'Homepage Banner'),
+        ('pdp_related',     'PDP Related Section'),
+    ]
+
+    title      = models.CharField(max_length=200)
+    subtitle   = models.CharField(max_length=300, blank=True)
+    image      = models.ImageField(upload_to='content_cards/')
+    link       = models.CharField(max_length=500, blank=True)
+    link_label = models.CharField(max_length=100, blank=True)
+    placement  = models.CharField(max_length=50, choices=PLACEMENT_CHOICES, db_index=True)
+    sort_order = models.PositiveSmallIntegerField(default=0, db_index=True)
+    is_active  = models.BooleanField(default=True)
+    start_at   = models.DateTimeField(null=True, blank=True)
+    end_at     = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        if self.start_at and self.end_at and self.start_at >= self.end_at:
+            raise ValidationError({'end_at': 'end_at must be after start_at.'})
+
+    def __str__(self):
+        return f'{self.placement} — {self.title}'
+
+    class Meta:
+        db_table = 'ContentCard'
+        ordering = ['placement', 'sort_order', 'id']
+        verbose_name = 'Content Card'
+        verbose_name_plural = 'Content Cards'
+
+
 class NewsletterSubscriber(models.Model):
     email = models.EmailField(unique=True)
     subscribed_at = models.DateTimeField(auto_now_add=True)

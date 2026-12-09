@@ -247,6 +247,31 @@ def filterProduct(request):
 
         products = products.distinct()
 
+    # Price range filter (applied after all facets, before sort and pagination)
+    from decimal import Decimal, InvalidOperation
+    min_price = request.GET.get('min_price')
+    max_price = request.GET.get('max_price')
+    if min_price:
+        try:
+            products = products.filter(price__gte=Decimal(min_price))
+        except (InvalidOperation, ValueError):
+            return Response({'error': 'Invalid min_price: must be a number.'}, status=400)
+    if max_price:
+        try:
+            products = products.filter(price__lte=Decimal(max_price))
+        except (InvalidOperation, ValueError):
+            return Response({'error': 'Invalid max_price: must be a number.'}, status=400)
+
+    # Sort (safe: ProductInfo own fields only, compatible with DISTINCT)
+    sort = request.GET.get('sort')
+    if sort == 'price_asc':
+        products = products.order_by('price', 'id')
+    elif sort == 'price_desc':
+        products = products.order_by('-price', 'id')
+    elif sort == 'newest':
+        products = products.order_by('-created_at', '-id')
+    # Unknown or absent sort: preserve default DB order (no change)
+
     # Pagination
     number_of_page = request.GET.get('number', 30)
     try:

@@ -1,5 +1,6 @@
 from rest_framework import serializers
-from .models import Address, ImageUpload, Coupon, CurrencyConversion, FAQ, PageImage
+from django.conf import settings
+from .models import Address, ImageUpload, Coupon, CurrencyConversion, FAQ, PageImage, ContentCard
 
 
 class AddressSerializer(serializers.ModelSerializer):
@@ -114,3 +115,16 @@ class PageImageSerializer(serializers.ModelSerializer):
             'section',
             'order'
         ]
+
+
+class ContentCardSerializer(serializers.ModelSerializer):
+    image = serializers.SerializerMethodField()
+
+    def get_image(self, obj):
+        if obj.image:
+            return f'{settings.MEDIA_BASE_URL}{obj.image.url}'
+        return None
+
+    class Meta:
+        model = ContentCard
+        fields = ['id', 'title', 'subtitle', 'image', 'link', 'link_label', 'placement', 'sort_order']
