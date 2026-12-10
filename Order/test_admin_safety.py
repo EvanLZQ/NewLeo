@@ -209,12 +209,28 @@ class SkipTotalsTests(TestCase):
         self.assertEqual(self.order.total_amount, Decimal('999.99'))
 
     def test_direct_save_recalculates(self):
-        order = OrderInfo.objects.get(pk=self.order.pk)
-        # Direct save (no _skip_totals) → recalculates
-        order.save()
-        order.refresh_from_db()
-        # total_amount should now differ from frozen 999.99
-        self.assertNotEqual(order.total_amount, Decimal('999.99'))
+        # The paid-order guard protects PAID orders even without _skip_totals.
+        # Use an UNPAID order to test that direct save (no _skip_totals) does
+        # recalculate when the guard does not apply.
+        unpaid = OrderInfo.objects.create(
+            email=self.user.username, customer=self.user,
+            order_number='TEST-ORD-RECALC',
+            order_status='PROCESSING', payment_status='UNPAID',
+            shipping_company='Canada Post', tracking_number='',
+            shipping_cost=Decimal('8.95'), sub_total=Decimal('100.00'),
+            total_amount=Decimal('108.95'), refound_amount=Decimal('0'),
+            comment='', address=self.order.address,
+        )
+        CompleteSet.objects.create(frame=self.sku, order=unpaid)
+        OrderInfo.objects.filter(pk=unpaid.pk).update(
+            total_amount=Decimal('999.99'), sub_total=Decimal('999.99'),
+        )
+        unpaid.refresh_from_db()
+
+        # Direct save on UNPAID order (no _skip_totals) → must recalculate
+        unpaid.save()
+        unpaid.refresh_from_db()
+        self.assertNotEqual(unpaid.total_amount, Decimal('999.99'))
 
 
 # ── T3 邮件跳过开关 ───────────────────────────────────────────────────────────

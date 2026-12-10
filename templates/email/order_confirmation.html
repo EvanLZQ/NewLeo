@@ -85,7 +85,7 @@
               {% endif %}
               {% if order.discount > 0 %}
               <tr>
-                <td style="padding:4px 0;font-size:14px;color:#27ae60;">Discount</td>
+                <td style="padding:4px 0;font-size:14px;color:#27ae60;">{% if order.coupon_used %}Coupon discount{% else %}Buy 1 Get 1 Free discount{% endif %}</td>
                 <td style="padding:4px 0;font-size:14px;color:#27ae60;text-align:right;">-${{ order.discount }}</td>
               </tr>
               {% endif %}

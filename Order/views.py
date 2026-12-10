@@ -20,7 +20,10 @@ from Leoptique.authentication import AccessTokenAuthentication
 from .models import *
 from .serializer import CompleteSetSerializer, OrderSerializer, CompleteSetObjectSerializer
 from .ownership import caller_owns_complete_set, get_owned_complete_set, stamp_new_complete_set
-from .service.order_service import OrderService, get_complete_set_line_items, money
+from .service.order_service import (
+    OrderService, get_complete_set_line_items, money,
+    bogo_discount_for_sets, bogo_free_item_ids,
+)
 from lens_workflow.pricing import LensNotOffered
 
 AUTH_CLASSES = [SessionAuthentication, AccessTokenAuthentication]
@@ -546,13 +549,20 @@ def validateCoupon(request):
         )
 
     complete_sets = list(CompleteSet.objects.filter(
-        id__in=complete_set_ids, saved_for_later=False, order__isnull=True))
-    discount = _preview_coupon_discount(coupon, customer, complete_sets)
+        id__in=complete_set_ids, saved_for_later=False, order__isnull=True,
+    ).select_related('frame').prefetch_related('frame__productPromotion'))
+    coupon_discount = _preview_coupon_discount(coupon, customer, complete_sets)
+    bogo = bogo_discount_for_sets(complete_sets)
+    bogo_ids = bogo_free_item_ids(complete_sets)
+    applied = 'bogo' if bogo > coupon_discount else 'coupon'
 
     return Response({
         'code': coupon.code,
         'description': coupon.description or '',
-        'discount_amount': str(discount),
+        'discount_amount': str(coupon_discount),
+        'bogo_discount': str(bogo),
+        'bogo_free_item_ids': bogo_ids,
+        'applied_discount': applied,
     }, status=status.HTTP_200_OK)
 
 
@@ -710,11 +720,35 @@ def createPendingOrder(request):
         if refused is not None:
             return refused
 
+        # ── BOGO vs coupon ─────────────────────────────────────────────────────
+        # Decide which discount applies (bigger saving wins; tie goes to coupon).
+        # Must run before calculate_sub_total, which reads order.coupon_used.
+        linked_sets_list = list(
+            CompleteSet.objects
+            .select_related('frame')
+            .prefetch_related('frame__productPromotion')
+            .filter(order=order)
+        )
+        bogo = bogo_discount_for_sets(linked_sets_list)
+        bogo_ids = bogo_free_item_ids(linked_sets_list)
+        coupon_saving = Decimal('0')
+        applied_discount = 'none'
+
+        if coupon:
+            coupon_saving = _preview_coupon_discount(coupon, request.user, linked_sets_list)
+            if bogo > coupon_saving:
+                order.coupon_used = None
+                OrderInfo.objects.filter(pk=order.pk).update(coupon_used=None)
+                applied_discount = 'bogo'
+            else:
+                applied_discount = 'coupon'
+        elif bogo > 0:
+            applied_discount = 'bogo'
+
         # ── Step 3: calculate totals ───────────────────────────────────────────
-        # calculate_sub_total already applies the frame/lens coupon discount
-        # per item (via is_coupon_applicable, reading order.coupon_used set
-        # above); calculate_shipping_discount is a no-op when coupon_used is
-        # None, so it's safe to call unconditionally.
+        # order.coupon_used is correct now (None if BOGO won above), so
+        # calculate_sub_total takes the right path and calculate_shipping_discount
+        # returns 0 when no coupon is active.
         order.sub_total     = OrderService.calculate_sub_total(order)
         order.shipping_cost = OrderService.calculate_shipping_cost(
             country, float(order.sub_total), shipping_method,
@@ -732,28 +766,29 @@ def createPendingOrder(request):
             total_amount=order.total_amount,
         )
 
-        # Informational only — order.sub_total above already has the frame/lens
-        # discount baked in; this is just for the frontend to show "you saved $X".
-        discount_amount = Decimal('0')
-        if coupon:
-            discount_amount = _preview_coupon_discount(
-                coupon, request.user, list(CompleteSet.objects.filter(order=order)),
-            ) + Decimal(str(shipping_discount))
-            discount_amount = Decimal(discount_amount).quantize(Decimal('0.01'))
-            # Stored for the order page/admin ("you saved"); totals above
-            # already include it.
+        # "You saved $X" — stored for admin/email; totals already include it.
+        if applied_discount == 'coupon':
+            discount_amount = money(coupon_saving + Decimal(str(shipping_discount)))
+        elif applied_discount == 'bogo':
+            discount_amount = bogo
+        else:
+            discount_amount = Decimal('0')
+        if discount_amount > 0:
             OrderInfo.objects.filter(pk=order.pk).update(discount=discount_amount)
 
     return Response(
         {
-            'order_id':         order.pk,
-            'order_number':     order.order_number,
-            'sub_total':        str(money(order.sub_total)),
-            'shipping_cost':    str(money(order.shipping_cost)),
-            'customs_fee':      str(money(order.customs_fee)),
-            'total_amount':     str(money(order.total_amount)),
-            'coupon_code':      coupon.code if coupon else None,
-            'discount_amount':  str(discount_amount),
+            'order_id':           order.pk,
+            'order_number':       order.order_number,
+            'sub_total':          str(money(order.sub_total)),
+            'shipping_cost':      str(money(order.shipping_cost)),
+            'customs_fee':        str(money(order.customs_fee)),
+            'total_amount':       str(money(order.total_amount)),
+            'coupon_code':        order.coupon_used.code if order.coupon_used else None,
+            'discount_amount':    str(discount_amount),
+            'bogo_discount':      str(bogo),
+            'bogo_free_item_ids': bogo_ids,
+            'applied_discount':   applied_discount,
         },
         status=status.HTTP_201_CREATED,
     )
@@ -1054,8 +1089,30 @@ def createPendingOrderGuest(request):
         if refused is not None:
             return refused
 
-        # Calculate totals — see createPendingOrder above for why calling
-        # calculate_shipping_discount unconditionally is safe.
+        # ── BOGO vs coupon ─────────────────────────────────────────────────────
+        linked_sets_list = list(
+            CompleteSet.objects
+            .select_related('frame')
+            .prefetch_related('frame__productPromotion')
+            .filter(order=order)
+        )
+        bogo = bogo_discount_for_sets(linked_sets_list)
+        bogo_ids = bogo_free_item_ids(linked_sets_list)
+        coupon_saving = Decimal('0')
+        applied_discount = 'none'
+
+        if coupon:
+            coupon_saving = _preview_coupon_discount(coupon, None, linked_sets_list)
+            if bogo > coupon_saving:
+                order.coupon_used = None
+                OrderInfo.objects.filter(pk=order.pk).update(coupon_used=None)
+                applied_discount = 'bogo'
+            else:
+                applied_discount = 'coupon'
+        elif bogo > 0:
+            applied_discount = 'bogo'
+
+        # Calculate totals
         order.sub_total = OrderService.calculate_sub_total(order)
         order.shipping_cost = OrderService.calculate_shipping_cost(
             country, float(order.sub_total), shipping_method,
@@ -1072,28 +1129,30 @@ def createPendingOrderGuest(request):
             total_amount=order.total_amount,
         )
 
-        discount_amount = Decimal('0')
-        if coupon:
-            discount_amount = _preview_coupon_discount(
-                coupon, None, list(CompleteSet.objects.filter(order=order)),
-            ) + Decimal(str(shipping_discount))
-            discount_amount = Decimal(discount_amount).quantize(Decimal('0.01'))
-            # Stored for the order page/admin ("you saved"); totals above
-            # already include it.
+        if applied_discount == 'coupon':
+            discount_amount = money(coupon_saving + Decimal(str(shipping_discount)))
+        elif applied_discount == 'bogo':
+            discount_amount = bogo
+        else:
+            discount_amount = Decimal('0')
+        if discount_amount > 0:
             OrderInfo.objects.filter(pk=order.pk).update(discount=discount_amount)
 
     # Track in session for ownership
     request.session['guest_pending_order_id'] = order.pk
 
     return Response({
-        'order_id':         order.pk,
-        'order_number':     order.order_number,
-        'sub_total':        str(money(order.sub_total)),
-        'shipping_cost':    str(money(order.shipping_cost)),
-        'customs_fee':      str(money(order.customs_fee)),
-        'total_amount':     str(money(order.total_amount)),
-        'coupon_code':      coupon.code if coupon else None,
-        'discount_amount':  str(discount_amount),
+        'order_id':           order.pk,
+        'order_number':       order.order_number,
+        'sub_total':          str(money(order.sub_total)),
+        'shipping_cost':      str(money(order.shipping_cost)),
+        'customs_fee':        str(money(order.customs_fee)),
+        'total_amount':       str(money(order.total_amount)),
+        'coupon_code':        order.coupon_used.code if order.coupon_used else None,
+        'discount_amount':    str(discount_amount),
+        'bogo_discount':      str(bogo),
+        'bogo_free_item_ids': bogo_ids,
+        'applied_discount':   applied_discount,
     }, status=status.HTTP_201_CREATED)
 
 

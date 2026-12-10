@@ -6,6 +6,7 @@ from .models import *
 from General.serializer import AddressSerializer
 from Product.serializer import *
 from Order.serializer import CompleteSetSerializer
+from Order.service.order_service import bogo_discount_for_sets, bogo_free_item_ids
 
 __all__ = ['CustomerProfileSerializer', 'CustomerSerializer', 'CustomerSavedPaymentSerializer',
            'CustomerSavedAddresses', 'ShoppingCartSerializer', 'CustomerCreateSerializer', 'StoreCreditActivitySerializer',
@@ -98,6 +99,8 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
     eyeglasses_set = serializers.ListField(
         child=serializers.DictField(), required=False, write_only=True)
     active_subtotal = serializers.SerializerMethodField()
+    bogo_discount = serializers.SerializerMethodField()
+    bogo_free_item_ids = serializers.SerializerMethodField()
 
     class Meta:
         model = ShoppingCart
@@ -105,6 +108,8 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
             'id',
             'eyeglasses_set',
             'active_subtotal',
+            'bogo_discount',
+            'bogo_free_item_ids',
             'created_at',
             'updated_at',
         ]
@@ -155,6 +160,20 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
 
     def get_active_subtotal(self, obj):
         return obj.active_sets_subtotal()
+
+    def _active_bogo_sets(self, obj):
+        return list(
+            obj.eyeglasses_set
+            .filter(saved_for_later=False, order__isnull=True)
+            .select_related('frame')
+            .prefetch_related('frame__productPromotion')
+        )
+
+    def get_bogo_discount(self, obj):
+        return str(bogo_discount_for_sets(self._active_bogo_sets(obj)))
+
+    def get_bogo_free_item_ids(self, obj):
+        return bogo_free_item_ids(self._active_bogo_sets(obj))
 
 
 class StoreCreditActivitySerializer(serializers.ModelSerializer):
