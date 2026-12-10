@@ -13,6 +13,7 @@ from decimal import Decimal
 from django.utils import timezone
 
 from . import config as C
+from lens_workflow.display import display_index
 from . import engine as E
 from . import store
 
@@ -119,7 +120,7 @@ def price(complete_set):
         if hit is None:
             raise LensUnavailable(REASON_GONE)
         unit = hit["price"]
-        label = f"Readers +{extra['power']} / {hit['display_name']} · Index {hit['index']} / {hit['label']}"
+        label = f"Readers +{extra['power']} / {hit['display_name']} · Index {display_index(str(hit['index']))} / {hit['label']}"
         snapshot = {"category": category, "line": hit["line"], "index": str(hit["index"]),
                     "charged_index": str(hit["charged_index"]), "unit_price": str(unit),
                     "blocks": [hit["block"]], "power": str(extra["power"]), "coating": hit["coating"]}

@@ -206,6 +206,16 @@ class LensIndexOption(TimeStampedModel):
     def __str__(self):
         return f"{self.lens_type.code} / {self.option_label}"
 
+    @property
+    def display_option_label(self) -> str:
+        from lens_workflow.display import display_text
+        return display_text(self.option_label)
+
+    @property
+    def display_notes(self) -> str:
+        from lens_workflow.display import display_text
+        return display_text(self.notes)
+
 
 class LensColorOption(TimeStampedModel):
     """
@@ -439,7 +449,7 @@ class LensIndexRecommendationRule(TimeStampedModel):
 
 class LensPriceBlock(TimeStampedModel):
     class Tier(models.TextChoices):
-        PREMIUM = "premium", "Premium Lens (Conant)"
+        PREMIUM = "premium", "Digital Relax Lens (Conant)"
         ECONOMIC = "economic", "Economic Lens (Value)"
 
     tier = models.CharField(max_length=20, choices=Tier.choices, db_index=True)
