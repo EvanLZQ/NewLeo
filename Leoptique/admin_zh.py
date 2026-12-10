@@ -1040,7 +1040,7 @@ CHOICES: dict = {
         "FARSIGHTED":  "远视",
     },
     "lens_workflow.LensPriceBlock.tier": {
-        "premium":  "高端镜片（康奈特）",
+        "premium":  "数码放松镜片（康奈特）",
         "economic": "经济镜片（实惠）",
     },
     "lens_workflow.PriceTableVersion.status": {
