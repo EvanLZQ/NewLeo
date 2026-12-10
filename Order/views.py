@@ -251,6 +251,38 @@ def _preview_coupon_discount(coupon, customer, complete_sets):
     return total_discount
 
 
+def _total_coupon_saving(coupon, customer, complete_sets,
+                         country=None, shipping_method=None, pair_count=None):
+    """
+    Returns (total_saving, item_saving).
+
+    total_saving = per-item/lens/order coupon discount + the coupon's own
+    shipping_discount_type/amount applied to the gross shipping cost the order
+    would actually pay.  When country/shipping_method are absent (cart preview
+    without full checkout context), ship_saving is 0.
+
+    Note: BOGO may itself push sub_total below the free-shipping threshold,
+    but that secondary threshold effect is NOT counted on the BOGO side —
+    only the direct frame-price discount is used for the comparison.
+    Consistently, we count only the coupon's explicit shipping_discount_type/
+    amount here, not threshold effects on either side.
+    """
+    item_saving = _preview_coupon_discount(coupon, customer, complete_sets)
+
+    if country and shipping_method and pair_count is not None:
+        raw_total = sum(Decimal(str(cs.sub_total)) for cs in complete_sets)
+        post_coupon_sub = max(Decimal('0'), raw_total - item_saving)
+        gross_shipping = OrderService.calculate_shipping_cost(
+            country, float(post_coupon_sub), shipping_method, pair_count,
+        )
+        shell = OrderInfo(customer=customer, coupon_used=coupon)
+        ship_saving = OrderService.calculate_shipping_discount(shell, gross_shipping)
+    else:
+        ship_saving = Decimal('0')
+
+    return item_saving + ship_saving, item_saving
+
+
 # ── PayPal server-side verification ─────────────────────────────────────────
 # The legacy `paypalrestsdk` SDK only speaks PayPal's Payments v1
 # API. The frontend's PayPal JS SDK (PayPalButton.tsx) creates/captures
@@ -551,10 +583,17 @@ def validateCoupon(request):
     complete_sets = list(CompleteSet.objects.filter(
         id__in=complete_set_ids, saved_for_later=False, order__isnull=True,
     ).select_related('frame').prefetch_related('frame__productPromotion'))
+    country = request.data.get('country') or ''
+    shipping_method = request.data.get('shipping_method') or ''
+    pair_count = len(complete_sets) if (country and shipping_method) else None
     coupon_discount = _preview_coupon_discount(coupon, customer, complete_sets)
     bogo = bogo_discount_for_sets(complete_sets)
     bogo_ids = bogo_free_item_ids(complete_sets)
-    applied = 'bogo' if bogo > coupon_discount else 'coupon'
+    total_coupon, _ = _total_coupon_saving(
+        coupon, customer, complete_sets,
+        country or None, shipping_method or None, pair_count,
+    )
+    applied = 'bogo' if bogo > total_coupon else 'coupon'
 
     return Response({
         'code': coupon.code,
@@ -735,8 +774,11 @@ def createPendingOrder(request):
         applied_discount = 'none'
 
         if coupon:
-            coupon_saving = _preview_coupon_discount(coupon, request.user, linked_sets_list)
-            if bogo > coupon_saving:
+            total_coupon, coupon_saving = _total_coupon_saving(
+                coupon, request.user, linked_sets_list,
+                country, shipping_method, len(linked_sets_list),
+            )
+            if bogo > total_coupon:
                 order.coupon_used = None
                 OrderInfo.objects.filter(pk=order.pk).update(coupon_used=None)
                 applied_discount = 'bogo'
@@ -1102,8 +1144,11 @@ def createPendingOrderGuest(request):
         applied_discount = 'none'
 
         if coupon:
-            coupon_saving = _preview_coupon_discount(coupon, None, linked_sets_list)
-            if bogo > coupon_saving:
+            total_coupon, coupon_saving = _total_coupon_saving(
+                coupon, None, linked_sets_list,
+                country, shipping_method, len(linked_sets_list),
+            )
+            if bogo > total_coupon:
                 order.coupon_used = None
                 OrderInfo.objects.filter(pk=order.pk).update(coupon_used=None)
                 applied_discount = 'bogo'

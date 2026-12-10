@@ -441,6 +441,124 @@ class BogoCouponComparisonTests(TestCase):
                          checkout_res.data['applied_discount'])
 
 
+# ── BOGO vs coupon comparison — shipping discount counted ─────────────────────
+
+class BogoCouponShippingTests(TestCase):
+    """
+    Verify that the BOGO vs coupon comparison uses the coupon's TOTAL saving
+    (item + shipping discount), not just the item discount.  Tests that would
+    pass with the old _preview_coupon_discount-only comparison are marked to
+    show which direction the bug pointed.
+    """
+
+    def setUp(self):
+        from General.models import Coupon
+        self.promo = _bogo_promo()
+        self.user = User.objects.create_user(
+            username='bogo-ship@example.com', password='pw')
+        self.user.refresh_from_db()
+        self.client = APIClient()
+        self.client.force_login(self.user)
+        # Canada: no customs fee; Priority Shipping = $8.95 when sub_total < $59
+        self.address = Address.objects.create(
+            customer=self.user,
+            **_address_fields(country='Canada', province_state='Ontario (ON)',
+                              city='Toronto', post_code='M5V 2T6'))
+        # Shipping-only coupon: 100% off shipping, no item/order discount.
+        self.ship_coupon = Coupon.objects.create(
+            code='SHIPFREE', online=True,
+            shipping_discount_type='Percentage', shipping_discount_amount=Decimal('100'),
+        )
+
+    def _bogo_set(self, price, tag):
+        frame = _frame(f'SH-{tag}-{int(Decimal(str(price)) * 100)}', Decimal(str(price)))
+        self.promo.productInstance.add(frame)
+        cs = CompleteSet.objects.create(frame=frame)
+        self.user.shopping_cart.eyeglasses_set.add(cs)
+        return cs
+
+    def _checkout(self, sets, coupon_code=None):
+        body = {
+            'complete_set_ids': [cs.id for cs in sets],
+            'address_id': self.address.id,
+            'shipping_method': 'Priority Shipping',
+            'country': 'Canada',
+            'email': '',
+        }
+        if coupon_code:
+            body['coupon_code'] = coupon_code
+        return self.client.post('/api/order/create_pending', body, format='json')
+
+    def test_shipping_only_coupon_beats_small_bogo(self):
+        """
+        BOGO $5 < shipping saving $8.95 → coupon wins.
+        Old code (item-only comparison) would give total_coupon=$0 < $5 → BOGO.
+        """
+        s1 = self._bogo_set(20, 'so1')
+        s2 = self._bogo_set(5, 'so2')   # BOGO discount = $5
+        # sub_total = $25 < $59 → gross shipping = $8.95; 100% off → ship_saving = $8.95
+        res = self._checkout([s1, s2], coupon_code='SHIPFREE')
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertEqual(res.data['applied_discount'], 'coupon')
+        self.assertEqual(res.data['coupon_code'], 'SHIPFREE')
+        order = OrderInfo.objects.get(pk=res.data['order_id'])
+        self.assertIsNotNone(order.coupon_used_id)
+
+    def test_large_bogo_beats_shipping_coupon(self):
+        """
+        BOGO $50 > shipping saving $8.95 → BOGO wins even after counting shipping.
+        """
+        s1 = self._bogo_set(100, 'lb1')
+        s2 = self._bogo_set(50, 'lb2')  # BOGO discount = $50
+        res = self._checkout([s1, s2], coupon_code='SHIPFREE')
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertEqual(res.data['applied_discount'], 'bogo')
+        self.assertIsNone(res.data['coupon_code'])
+
+    def test_tie_with_shipping_goes_to_coupon(self):
+        """
+        BOGO = $5; coupon Amount shipping discount = $5 (capped at $8.95 actual)
+        → total_coupon = $5 = bogo → tie → coupon.
+        Old code: total_coupon = $0 < $5 → BOGO.
+        """
+        from General.models import Coupon
+        tie_coupon = Coupon.objects.create(
+            code='SHIPAMT5', online=True,
+            shipping_discount_type='Amount', shipping_discount_amount=Decimal('5'),
+        )
+        s1 = self._bogo_set(20, 'ti1')
+        s2 = self._bogo_set(5, 'ti2')   # BOGO discount = $5; sub_total = $25 → shipping $8.95
+        res = self._checkout([s1, s2], coupon_code='SHIPAMT5')
+        self.assertEqual(res.status_code, 201, res.data)
+        self.assertEqual(res.data['applied_discount'], 'coupon')
+        order = OrderInfo.objects.get(pk=res.data['order_id'])
+        self.assertIsNotNone(order.coupon_used_id)
+
+    def test_validate_coupon_and_create_pending_agree_with_shipping_context(self):
+        """
+        validate_coupon with country+shipping_method and create_pending both
+        return applied_discount='coupon' for the shipping-coupon-beats-BOGO case.
+        """
+        s1 = self._bogo_set(20, 'ag1')
+        s2 = self._bogo_set(5, 'ag2')
+
+        validate_res = self.client.post('/api/order/validate_coupon', {
+            'code': 'SHIPFREE',
+            'complete_set_ids': [s1.id, s2.id],
+            'country': 'Canada',
+            'shipping_method': 'Priority Shipping',
+        }, format='json')
+        self.assertEqual(validate_res.status_code, 200, validate_res.data)
+        self.assertEqual(validate_res.data['applied_discount'], 'coupon')
+
+        checkout_res = self._checkout([s1, s2], coupon_code='SHIPFREE')
+        self.assertEqual(checkout_res.status_code, 201, checkout_res.data)
+        self.assertEqual(checkout_res.data['applied_discount'], 'coupon')
+
+        self.assertEqual(validate_res.data['applied_discount'],
+                         checkout_res.data['applied_discount'])
+
+
 # ── ShoppingCart serializer BOGO fields ───────────────────────────────────────
 
 class BogoCartSerializerTests(TestCase):
