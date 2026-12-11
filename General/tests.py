@@ -66,7 +66,8 @@ class LaunchFAQTests(TestCase):
 
         response = self.client.get('/api/general/faq')
         self.assertEqual(response.status_code, 200)
-        self.assertEqual([row['title'] for row in response.json()], titles)
+        # Launch FAQs keep their order; later migrations (0016) append after them.
+        self.assertEqual([row['title'] for row in response.json()][:len(titles)], titles)
 
 
 class ContactFormTests(TestCase):
@@ -228,3 +229,58 @@ class ContentCardAPITest(TestCase):
         from rest_framework.test import APIClient
         res = APIClient().get('/api/general/content_cards')
         self.assertEqual(res.status_code, 200)
+
+
+class Dec8FAQTests(TestCase):
+    """Boss's four FAQs (migration 0016)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.mod = importlib.import_module('General.migrations.0016_add_dec8_faqs')
+
+    def test_migration_seeded_the_four_faqs_once(self):
+        for _order, title, content in self.mod.DEC8_FAQS:
+            rows = FAQ.objects.filter(title=title)
+            self.assertEqual(rows.count(), 1, title)
+            self.assertEqual(rows.get().content, content)
+        # existing launch FAQs are still there
+        self.assertTrue(FAQ.objects.filter(title="How can I pay?").exists())
+
+    def test_shipping_answer_matches_live_rule(self):
+        from Order.service.order_service import FREE_SHIPPING_MAX_PAIRS, FREE_SHIPPING_THRESHOLD
+        content = FAQ.objects.get(title="Do you ship across the United States?").content
+        self.assertIn(f"${FREE_SHIPPING_THRESHOLD:.0f}+", content)
+        self.assertIn(f"up to {FREE_SHIPPING_MAX_PAIRS - 1} pairs", content)
+
+    def test_rerun_is_idempotent(self):
+        before = FAQ.objects.count()
+        self.mod.add_faqs(apps, None)
+        self.assertEqual(FAQ.objects.count(), before)
+
+    def test_equivalent_existing_question_is_updated_not_duplicated(self):
+        FAQ.objects.filter(title="What is your return policy?").delete()
+        old = FAQ.objects.create(title="  what is your return policy ", content="old", sort_order=5)
+        other = FAQ.objects.get(title="How can I pay?")
+        self.mod.add_faqs(apps, None)
+        self.assertEqual(FAQ.objects.filter(title__icontains="return policy").count(), 1)
+        old.refresh_from_db()
+        self.assertIn("30-Day Wear Test", old.content)
+        self.assertEqual(old.sort_order, 5)
+        other.refresh_from_db()
+        self.assertEqual(other.content, "Checkout is through PayPal. You can pay with PayPal, Pay Later, or a "
+                                        "debit or credit card.")
+
+    def test_reverse_removes_only_seeded_rows(self):
+        self.mod.remove_faqs(apps, None)
+        for _order, title, _content in self.mod.DEC8_FAQS:
+            self.assertFalse(FAQ.objects.filter(title=title).exists())
+        self.assertTrue(FAQ.objects.filter(title="How can I pay?").exists())
+        self.mod.add_faqs(apps, None)
+        self.assertEqual(FAQ.objects.filter(title="What is your return policy?").count(), 1)
+
+    def test_api_returns_them(self):
+        data = self.client.get('/api/general/faq').json()
+        titles = [f['title'] for f in data]
+        self.assertIn("Do I need a valid prescription to order?", titles)
+        self.assertIn("What is the Digital Relax lens for?", titles)
