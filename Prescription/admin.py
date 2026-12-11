@@ -8,7 +8,8 @@ from .models import *
 
 @admin.register(PrescriptionInfo)
 class PrescriptionInfoAdmin(admin.ModelAdmin):
-    list_display = ('id', 'nickname', 'created_at')
+    list_display = ('id', 'nickname', 'customer', 'created_at', 'archived_at')
+    list_filter = ('archived_at',)
 
 
 @admin.register(PrescriptionPrism)

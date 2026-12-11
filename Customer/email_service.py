@@ -5,9 +5,19 @@ from django.template.loader import render_to_string
 from django.conf import settings
 from django.utils import translation
 
+from Order.service.order_service import FREE_SHIPPING_MAX_PAIRS, FREE_SHIPPING_THRESHOLD
+
 logger = logging.getLogger(__name__)
 
 SITE_URL = 'https://www.eyelovewear.com'
+
+WELCOME_SUBJECT = 'Welcome to Eyelovewear — Glasses Your Eyes Love to Wear'
+# Mirrors the live rule in Order/service/order_service.py:
+# free when subtotal >= FREE_SHIPPING_THRESHOLD and pairs < FREE_SHIPPING_MAX_PAIRS.
+WELCOME_SHIPPING_FOOTNOTE = (
+    f'*Free standard shipping on US orders of ${FREE_SHIPPING_THRESHOLD:.0f}+ '
+    f'(up to {FREE_SHIPPING_MAX_PAIRS - 1} pairs).'
+)
 
 
 def send_welcome_email(customer) -> None:
@@ -16,20 +26,32 @@ def send_welcome_email(customer) -> None:
         logger.warning('send_welcome_email: customer has no email — skipped.')
         return
 
-    first_name = customer.first_name or customer.username or 'there'
+    first_name = (customer.first_name or '').strip() or 'there'
 
     context = {
-        'customer':   customer,
-        'first_name': first_name,
-        'site_url':   SITE_URL,
+        'customer':          customer,
+        'first_name':        first_name,
+        'site_url':          SITE_URL,
+        'shipping_footnote': WELCOME_SHIPPING_FOOTNOTE,
     }
 
     with translation.override('en'):
-        subject      = 'Welcome to Eyelovewear! 👓'
+        subject      = WELCOME_SUBJECT
         html_content = render_to_string('email/welcome.html', context)
         text_content = (
-            f'Welcome to Eyelovewear, {first_name}!\n\n'
-            f'Your account is ready. Browse our collection at {SITE_URL}/products'
+            f'Hi {first_name},\n\n'
+            'Thanks for joining us.\n\n'
+            'We built Eyelovewear for people who need prescription vision correction, '
+            'spend lots of time on screens, and want glasses that look as good as they feel.\n\n'
+            f'✨ Shop our curated frames: {SITE_URL}/products\n'
+            f'✨ Try on instantly with AI Try-On: {SITE_URL}/products\n'
+            f'✨ Explore our Digital Relax strain-relief lenses: {SITE_URL}/ourLens\n\n'
+            'All orders ship free within the US*, backed by our 30-Day Wear Test.\n\n'
+            'If you have questions about your prescription, PD measurement or lens options, '
+            'our support team is here to help.\n\n'
+            'Happy shopping,\n'
+            'The Eyelovewear Team\n\n'
+            f'{WELCOME_SHIPPING_FOOTNOTE}\n'
         )
 
         msg = EmailMultiAlternatives(

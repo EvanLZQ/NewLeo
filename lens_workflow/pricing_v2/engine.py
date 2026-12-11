@@ -360,6 +360,34 @@ def product_blocks(catalog, cfg, line, rx_type, sel):
 # ── one eye ──────────────────────────────────────────────────────────────────
 
 RECOMMENDABLE = (C.LABEL_RECOMMENDED, C.LABEL_FREE_UPGRADE)
+# Labels whose sheet rationale argues FOR the index. An AVAILABLE row's
+# rationale is a reason NOT to pick it ("Upgrade yields little visual
+# thinning; unnecessary extra expense", "Index 1.56 hits its power ceiling").
+_POSITIVE_LABELS = RECOMMENDABLE + (C.LABEL_RECOMMENDED_IF_UNAVAILABLE,)
+
+
+def block_positive_rationale(block):
+    """The block's own "why choose this index" text: that of its
+    Recommended / Free-Upgrade row (the sheet gives each index one), or ""
+    when it has none -- never a rationale of an Available row."""
+    if not block.is_v3:
+        return block.rationale or ""
+    for r in block.rows:
+        if r.label in _POSITIVE_LABELS and r.rationale:
+            return r.rationale
+    return ""
+
+
+def recommended_rationale(*options):
+    """Rationale for an option shown as RECOMMENDED: from an eye whose row is
+    itself positive, else the block's positive text. A fallback target (e.g.
+    1.60 promoted because the usual index is not made for this tint /
+    progressive) can sit on an Available row; its "upgrade is not worth it"
+    reason must not be shown under a Recommended badge."""
+    for o in options:
+        if o.label in _POSITIVE_LABELS and o.rationale:
+            return o.rationale
+    return block_positive_rationale(options[0].block)
 
 
 @dataclass
@@ -494,7 +522,10 @@ def _material(catalog, block, delivered):
 
 def _pair_option(catalog, idx, o_od, o_os, recommended, label):
     a, b = o_od[idx], o_os[idx]
-    rationale = (a.rationale if a.label else "") or (b.rationale if b.label else "") or a.block.rationale
+    if recommended:
+        rationale = recommended_rationale(a, b)
+    else:
+        rationale = (a.rationale if a.label else "") or (b.rationale if b.label else "") or a.block.rationale
     delivered = a.delivered
     return CardOption(
         index=delivered, price=max(a.price, b.price), material=_material(catalog, a.block, delivered),
@@ -657,7 +688,7 @@ def quote_reader(catalog, cfg, power):
             o = opts[rec[0]]
             out.append({"coating": coat["code"], "label": coat["label"], "line": line.code,
                         "display_name": line.display_name, "price": o.price, "index": o.delivered,
-                        "charged_index": o.index, "rationale": o.rationale or o.block.rationale,
+                        "charged_index": o.index, "rationale": recommended_rationale(o),
                         "block": o.block.ref()})
     return out
 

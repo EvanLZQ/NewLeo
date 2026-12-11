@@ -20,12 +20,24 @@
         <!-- Body -->
         <tr>
           <td style="padding:36px 32px;">
-            <h2 style="margin:0 0 12px;color:#333333;font-size:22px;">Welcome, {{ first_name }}! 👓</h2>
+            <p style="margin:0 0 16px;color:#333333;font-size:16px;line-height:1.6;">Hi {{ first_name }},</p>
+            <p style="margin:0 0 16px;color:#555555;font-size:15px;line-height:1.6;">Thanks for joining us.</p>
             <p style="margin:0 0 16px;color:#555555;font-size:15px;line-height:1.6;">
-              Your Eyelovewear account is all set. We're thrilled to have you join us!
+              We built Eyelovewear for people who need prescription vision correction, spend lots of time on screens, and want glasses that look as good as they feel.
+            </p>
+            <p style="margin:0 0 16px;color:#555555;font-size:15px;line-height:1.8;">
+              ✨ <a href="{{ site_url }}/products" style="color:#e7468c;text-decoration:none;">Shop our curated frames</a><br />
+              ✨ <a href="{{ site_url }}/products" style="color:#e7468c;text-decoration:none;">Try on instantly with AI Try-On</a><br />
+              ✨ <a href="{{ site_url }}/ourLens" style="color:#e7468c;text-decoration:none;">Explore our Digital Relax strain-relief lenses</a>
+            </p>
+            <p style="margin:0 0 16px;color:#555555;font-size:15px;line-height:1.6;">
+              All orders ship free within the US*, backed by our 30-Day Wear Test.
             </p>
             <p style="margin:0 0 28px;color:#555555;font-size:15px;line-height:1.6;">
-              Browse our collection of premium eyeglasses and sunglasses — and configure your perfect pair with custom lenses in just a few clicks.
+              If you have questions about your prescription, PD measurement or lens options, our support team is here to help.
+            </p>
+            <p style="margin:0 0 28px;color:#555555;font-size:15px;line-height:1.6;">
+              Happy shopping,<br />The Eyelovewear Team
             </p>
             <table cellpadding="0" cellspacing="0">
               <tr>
@@ -47,6 +59,13 @@
               &copy; 2026 Eyelovewear &nbsp;|&nbsp;
               <a href="{{ site_url }}" style="color:#e7468c;text-decoration:none;">eyelovewear.com</a>
             </p>
+          </td>
+        </tr>
+
+        <!-- Free-shipping footnote -->
+        <tr>
+          <td style="padding:0 32px 24px;text-align:left;">
+            <p style="margin:0;color:#555555;font-size:12px;line-height:1.5;">{{ shipping_footnote }}</p>
           </td>
         </tr>
 

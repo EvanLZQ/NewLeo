@@ -423,7 +423,8 @@ def getCustomerStoreCreditActivity(request):
 @permission_classes([IsAuthenticated])
 def getCustomerPrescription(request):
     user = request.user
-    prescription = PrescriptionInfo.objects.filter(customer=user)
+    prescription = PrescriptionInfo.objects.filter(
+        customer=user, archived_at__isnull=True)
     serializer = PrescriptionSerializer(prescription, many=True)
     return Response(serializer.data)
 
@@ -468,8 +469,8 @@ def addCustomerPrescription(request):
     user = request.user
     serializer = PrescriptionSerializer(data=request.data)
     if serializer.is_valid():
-        serializer.save(customer=user)
-        return Response(serializer.data, status=201)
+        from Prescription.limits import create_with_cap
+        return create_with_cap(request, serializer, customer=user)
     return Response(serializer.errors, status=400)
 
 
@@ -478,7 +479,8 @@ def addCustomerPrescription(request):
 @permission_classes([IsAuthenticated])
 def updateCustomerPrescription(request, prescription_id):
     try:
-        prescription = PrescriptionInfo.objects.get(id=prescription_id, customer=request.user)
+        prescription = PrescriptionInfo.objects.get(
+            id=prescription_id, customer=request.user, archived_at__isnull=True)
     except PrescriptionInfo.DoesNotExist:
         return Response({'error': 'Prescription not found'}, status=status.HTTP_404_NOT_FOUND)
 
