@@ -833,6 +833,14 @@ HELP: dict = {
 # key: "AppLabel.ModelName.field_name"
 # value: {str(raw_value): zh_label}
 CHOICES: dict = {
+    # General.ContentCard.placement
+    "General.ContentCard.placement": {
+        "listing_banner":  "列表页横幅",
+        "listing_grid":    "列表页网格卡片",
+        "mega_menu_promo": "大菜单推广",
+        "homepage_banner": "首页横幅",
+        "pdp_related":     "商品详情页相关推荐",
+    },
     # Customer.CustomerInfo.gender
     "Customer.CustomerInfo.gender": {
         "MALE":   "男",

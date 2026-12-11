@@ -8,4 +8,5 @@ urlpatterns = [
     path('page_image', views.getPageImage, name='page_image'),
     path('newsletter/subscribe', views.subscribe_newsletter, name='newsletter_subscribe'),
     path('contact', views.contact_us, name='contact_us'),
+    path('content_cards', views.get_content_cards, name='content_cards'),
 ]

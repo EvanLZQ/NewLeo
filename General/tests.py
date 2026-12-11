@@ -1,7 +1,8 @@
 import importlib
+import tempfile
 
 from django.apps import apps
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
 from General.models import FAQ
 
@@ -124,3 +125,106 @@ class ProductSearchFilterTests(TestCase):
             self.assertEqual(res.data['total_count'], 1, search)
         res = client.get('/api/products/filter', {'filter': json.dumps({'Search': ['zzz']})})
         self.assertEqual(res.data['total_count'], 0)
+
+
+_TINY_PNG = (
+    b'\x89PNG\r\n\x1a\n'
+    b'\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00'
+    b'\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\x0f\x00\x00\x01\x01\x00'
+    b'\x05\x18\xd8N\x00\x00\x00\x00IEND\xaeB`\x82'
+)
+
+
+@override_settings(MEDIA_ROOT=tempfile.mkdtemp())
+class ContentCardAPITest(TestCase):
+    """GET /api/general/content_cards — placement filter, time window, sort, permissions."""
+
+    def _make_card(self, placement='listing_banner', is_active=True,
+                   start_at=None, end_at=None, sort_order=0, title='Test Card'):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from General.models import ContentCard
+        img = SimpleUploadedFile('x.png', _TINY_PNG, content_type='image/png')
+        return ContentCard.objects.create(
+            title=title, placement=placement, is_active=is_active,
+            start_at=start_at, end_at=end_at, sort_order=sort_order, image=img)
+
+    def test_active_card_no_window_is_returned(self):
+        self._make_card()
+        res = self.client.get('/api/general/content_cards?placement=listing_banner')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.json()), 1)
+
+    def test_inactive_card_not_returned(self):
+        self._make_card(is_active=False)
+        res = self.client.get('/api/general/content_cards?placement=listing_banner')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.json()), 0)
+
+    def test_card_before_start_not_returned(self):
+        from django.utils import timezone
+        from datetime import timedelta
+        self._make_card(start_at=timezone.now() + timedelta(hours=1))
+        res = self.client.get('/api/general/content_cards?placement=listing_banner')
+        self.assertEqual(len(res.json()), 0)
+
+    def test_card_after_end_not_returned(self):
+        from django.utils import timezone
+        from datetime import timedelta
+        self._make_card(end_at=timezone.now() - timedelta(hours=1))
+        res = self.client.get('/api/general/content_cards?placement=listing_banner')
+        self.assertEqual(len(res.json()), 0)
+
+    def test_card_in_window_is_returned(self):
+        from django.utils import timezone
+        from datetime import timedelta
+        now = timezone.now()
+        self._make_card(start_at=now - timedelta(hours=1), end_at=now + timedelta(hours=1))
+        res = self.client.get('/api/general/content_cards?placement=listing_banner')
+        self.assertEqual(len(res.json()), 1)
+
+    def test_placement_filter_isolates_cards(self):
+        self._make_card(placement='listing_banner', title='Banner')
+        self._make_card(placement='mega_menu_promo', title='Mega')
+        res = self.client.get('/api/general/content_cards?placement=listing_banner')
+        self.assertEqual(len(res.json()), 1)
+        self.assertEqual(res.json()[0]['title'], 'Banner')
+
+    def test_unknown_placement_returns_empty_list(self):
+        self._make_card(placement='listing_banner')
+        res = self.client.get('/api/general/content_cards?placement=does_not_exist')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.json()), 0)
+
+    def test_no_placement_returns_all_active_cards(self):
+        self._make_card(placement='listing_banner', title='Banner')
+        self._make_card(placement='mega_menu_promo', title='Mega')
+        res = self.client.get('/api/general/content_cards')
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.json()), 2)
+
+    def test_sort_order_ascending(self):
+        self._make_card(title='Second', sort_order=10)
+        self._make_card(title='First', sort_order=1)
+        res = self.client.get('/api/general/content_cards?placement=listing_banner')
+        titles = [c['title'] for c in res.json()]
+        self.assertEqual(titles, ['First', 'Second'])
+
+    def test_response_does_not_expose_internal_fields(self):
+        self._make_card()
+        data = self.client.get('/api/general/content_cards?placement=listing_banner').json()[0]
+        for field in ('is_active', 'start_at', 'end_at'):
+            self.assertNotIn(field, data)
+
+    def test_response_includes_link_label(self):
+        from General.models import ContentCard
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        img = SimpleUploadedFile('y.png', _TINY_PNG, content_type='image/png')
+        ContentCard.objects.create(
+            title='CTA Card', placement='listing_banner', link_label='Shop now', image=img)
+        data = self.client.get('/api/general/content_cards?placement=listing_banner').json()[0]
+        self.assertEqual(data['link_label'], 'Shop now')
+
+    def test_anonymous_access_allowed(self):
+        from rest_framework.test import APIClient
+        res = APIClient().get('/api/general/content_cards')
+        self.assertEqual(res.status_code, 200)

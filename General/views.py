@@ -3,8 +3,8 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from django.core.validators import validate_email
 from django.core.exceptions import ValidationError
-from .models import CurrencyConversion, FAQ, PageImage, NewsletterSubscriber
-from .serializer import CurrencySerializer, FAQSerializer, PageImageSerializer
+from .models import CurrencyConversion, FAQ, PageImage, NewsletterSubscriber, ContentCard
+from .serializer import CurrencySerializer, FAQSerializer, PageImageSerializer, ContentCardSerializer
 from django.conf import settings
 from django.http import HttpResponse
 from django.utils.xmlutils import SimplerXMLGenerator
@@ -75,6 +75,29 @@ def subscribe_newsletter(request):
             logging.getLogger(__name__).exception('Failed to send newsletter confirmation to %s', email)
 
     return Response({'message': 'Thank you for subscribing!'}, status=200)
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def get_content_cards(request):
+    from django.utils import timezone
+    from django.db.models import Q
+
+    placement = request.query_params.get('placement')
+    now = timezone.now()
+
+    cards = ContentCard.objects.filter(is_active=True)
+    if placement:
+        cards = cards.filter(placement=placement)
+
+    cards = cards.filter(
+        Q(start_at__isnull=True) | Q(start_at__lte=now)
+    ).filter(
+        Q(end_at__isnull=True) | Q(end_at__gte=now)
+    ).order_by('sort_order', 'id')
+
+    serializer = ContentCardSerializer(cards, many=True)
+    return Response(serializer.data)
 
 
 # Public pages worth indexing. Account, cart, checkout, order tracking and the
