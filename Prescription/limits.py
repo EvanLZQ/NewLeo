@@ -24,11 +24,12 @@ def _owned_qs(request):
     from Order.ownership import get_guest_tokens
     user = getattr(request, 'user', None)
     if user is not None and user.is_authenticated:
-        return PrescriptionInfo.objects.filter(customer=user)
+        return PrescriptionInfo.objects.filter(customer=user, archived_at__isnull=True)
     tokens = get_guest_tokens(request)
     if not tokens:
         return PrescriptionInfo.objects.none()
-    return PrescriptionInfo.objects.filter(customer__isnull=True, guest_token__in=tokens)
+    return PrescriptionInfo.objects.filter(
+        customer__isnull=True, guest_token__in=tokens, archived_at__isnull=True)
 
 
 def saved_count(request):

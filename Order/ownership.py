@@ -238,15 +238,21 @@ def owned_prescriptions_q(request, include_staff=True):
     return q
 
 
-def owned_prescriptions(request, include_staff=True):
+def owned_prescriptions(request, include_staff=True, include_archived=False):
+    """Prescriptions this request may access. Archived ones (deleted by the
+    customer but still referenced by a cart item / order) are left out unless
+    ``include_archived`` (read-only lookups of what is already on a cart item)."""
     from Prescription.models import PrescriptionInfo
     q = owned_prescriptions_q(request, include_staff=include_staff)
     if q is None:
         return PrescriptionInfo.objects.none()
-    return PrescriptionInfo.objects.filter(q).distinct()
+    qs = PrescriptionInfo.objects.filter(q).distinct()
+    if not include_archived:
+        qs = qs.filter(archived_at__isnull=True)
+    return qs
 
 
-def get_owned_prescription(request, rx_id, include_staff=True):
+def get_owned_prescription(request, rx_id, include_staff=True, include_archived=False):
     """The PrescriptionInfo if this request may access it, else None (the
     caller answers 404 / "not found", same as a missing id)."""
     from Prescription.models import PrescriptionInfo
@@ -254,7 +260,8 @@ def get_owned_prescription(request, rx_id, include_staff=True):
         rx_id = int(rx_id)
     except (TypeError, ValueError):
         return None
-    pk = (owned_prescriptions(request, include_staff=include_staff)
+    pk = (owned_prescriptions(request, include_staff=include_staff,
+                              include_archived=include_archived)
           .filter(id=rx_id).values_list('id', flat=True).first())
     if pk is None:
         return None
@@ -285,11 +292,12 @@ def claim_guest_prescriptions(request):
     # Respect the per-customer cap: claim the newest guest rows that still
     # fit; the rest stay with this browser's guest token (not lost).
     room = MAX_SAVED_PRESCRIPTIONS - PrescriptionInfo.objects.filter(
-        customer=request.user).count()
+        customer=request.user, archived_at__isnull=True).count()
     if room <= 0:
         return 0
     ids = list(PrescriptionInfo.objects
-               .filter(customer__isnull=True, guest_token__in=tokens)
+               .filter(customer__isnull=True, guest_token__in=tokens,
+                       archived_at__isnull=True)
                .order_by('-created_at', '-id')
                .values_list('id', flat=True)[:room])
     if not ids:

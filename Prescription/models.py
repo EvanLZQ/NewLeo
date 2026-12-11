@@ -47,6 +47,16 @@ class PrescriptionInfo(models.Model):
     )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    # Set when the customer "deletes" a saved prescription that a cart item or
+    # order still points at (CompleteSet.prescription is SET_NULL, so a hard
+    # delete would wipe the Rx from that item/order). Archived rows are hidden
+    # from every customer-facing list and from the 9-prescription cap, but the
+    # cart, orders, emails, exports and the admin keep showing them.
+    archived_at = models.DateTimeField(null=True, blank=True, db_index=True)
+
+    @property
+    def is_archived(self):
+        return self.archived_at is not None
 
     class Meta:
         verbose_name = 'Prescription'

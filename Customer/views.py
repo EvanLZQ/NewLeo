@@ -423,7 +423,8 @@ def getCustomerStoreCreditActivity(request):
 @permission_classes([IsAuthenticated])
 def getCustomerPrescription(request):
     user = request.user
-    prescription = PrescriptionInfo.objects.filter(customer=user)
+    prescription = PrescriptionInfo.objects.filter(
+        customer=user, archived_at__isnull=True)
     serializer = PrescriptionSerializer(prescription, many=True)
     return Response(serializer.data)
 
@@ -478,7 +479,8 @@ def addCustomerPrescription(request):
 @permission_classes([IsAuthenticated])
 def updateCustomerPrescription(request, prescription_id):
     try:
-        prescription = PrescriptionInfo.objects.get(id=prescription_id, customer=request.user)
+        prescription = PrescriptionInfo.objects.get(
+            id=prescription_id, customer=request.user, archived_at__isnull=True)
     except PrescriptionInfo.DoesNotExist:
         return Response({'error': 'Prescription not found'}, status=status.HTTP_404_NOT_FOUND)
 

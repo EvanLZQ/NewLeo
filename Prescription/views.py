@@ -1,3 +1,4 @@
+from django.utils import timezone
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from rest_framework import status
@@ -11,6 +12,12 @@ from .limits import create_with_cap
 # by-id access now goes through Order/ownership.py (owner account, the same
 # signed-out session, or staff); everything else is 404, exactly like an id
 # that does not exist.
+
+def _in_use(prescription):
+    """True when any cart item / order line (CompleteSet) references it."""
+    from Order.models import CompleteSet
+    return CompleteSet.objects.filter(prescription=prescription).exists()
+
 
 def _rx_not_found():
     return Response({"error": "Not found"}, status=status.HTTP_404_NOT_FOUND)
@@ -28,7 +35,7 @@ def prescription_list_create(request):
             # signs in or signs up still finds them here.
             claim_guest_prescriptions(request)
             prescriptions = PrescriptionInfo.objects.filter(
-                customer=request.user)
+                customer=request.user, archived_at__isnull=True)
         else:
             prescriptions = PrescriptionInfo.objects.none()
         serializer = PrescriptionSerializer(prescriptions, many=True)
@@ -50,7 +57,10 @@ def prescription_list_create(request):
 @api_view(['GET', 'PATCH', 'DELETE'])
 def prescription_detail(request, pk):
     from Order.ownership import get_owned_prescription
-    prescription = get_owned_prescription(request, pk)
+    # Archived rows stay readable (the cart item that still uses one shows it)
+    # but can't be edited or deleted again.
+    prescription = get_owned_prescription(
+        request, pk, include_archived=request.method == 'GET')
     if prescription is None:
         # Same answer for "doesn't exist" and "not yours" (no id probing).
         return _rx_not_found()
@@ -68,7 +78,14 @@ def prescription_detail(request, pk):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
     elif request.method == 'DELETE':
-        prescription.delete()
+        # A prescription a cart item or order still points at is archived, not
+        # deleted: CompleteSet.prescription is SET_NULL, so a hard delete would
+        # blank the Rx on a placed order. Unreferenced rows are really deleted.
+        if _in_use(prescription):
+            prescription.archived_at = timezone.now()
+            prescription.save(update_fields=['archived_at', 'updated_at'])
+        else:
+            prescription.delete()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
 
