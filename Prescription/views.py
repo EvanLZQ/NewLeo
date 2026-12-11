@@ -3,6 +3,7 @@ from rest_framework.response import Response
 from rest_framework import status
 from .models import PrescriptionInfo
 from .serializer import PrescriptionSerializer
+from .limits import create_with_cap
 
 
 # Security fix 2026-11-11: guest prescriptions (customer NULL) used to be
@@ -36,11 +37,13 @@ def prescription_list_create(request):
     elif request.method == 'POST':
         serializer = PrescriptionSerializer(data=request.data)
         if serializer.is_valid():
+            # At most MAX_SAVED_PRESCRIPTIONS per customer / guest browser
+            # (400 prescription_limit_reached past that).
             # Signed in: linked to the account. Signed out: bound to this
             # browser session's server-side guest token, so only this session
             # (or whoever owns the cart item it is put on) can read it back.
-            serializer.save(**prescription_owner_fields(request))
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
+            return create_with_cap(
+                request, serializer, **prescription_owner_fields(request))
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 

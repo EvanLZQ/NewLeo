@@ -281,8 +281,20 @@ def claim_guest_prescriptions(request):
     if not tokens:
         return 0
     from Prescription.models import PrescriptionInfo
-    return (PrescriptionInfo.objects
-            .filter(customer__isnull=True, guest_token__in=tokens)
+    from Prescription.limits import MAX_SAVED_PRESCRIPTIONS
+    # Respect the per-customer cap: claim the newest guest rows that still
+    # fit; the rest stay with this browser's guest token (not lost).
+    room = MAX_SAVED_PRESCRIPTIONS - PrescriptionInfo.objects.filter(
+        customer=request.user).count()
+    if room <= 0:
+        return 0
+    ids = list(PrescriptionInfo.objects
+               .filter(customer__isnull=True, guest_token__in=tokens)
+               .order_by('-created_at', '-id')
+               .values_list('id', flat=True)[:room])
+    if not ids:
+        return 0
+    return (PrescriptionInfo.objects.filter(id__in=ids)
             .update(customer=request.user, guest_token=''))
 
 

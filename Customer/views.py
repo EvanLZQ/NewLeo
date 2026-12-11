@@ -468,8 +468,8 @@ def addCustomerPrescription(request):
     user = request.user
     serializer = PrescriptionSerializer(data=request.data)
     if serializer.is_valid():
-        serializer.save(customer=user)
-        return Response(serializer.data, status=201)
+        from Prescription.limits import create_with_cap
+        return create_with_cap(request, serializer, customer=user)
     return Response(serializer.errors, status=400)
 
 
