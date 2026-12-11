@@ -22,18 +22,17 @@ def money(value):
     return Decimal(str(value)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
 
 
-# Shipping. Priority Shipping (7-15 business days) is free for orders of at
-# least FREE_SHIPPING_THRESHOLD (USD, the order's sub_total) with fewer than
-# FREE_SHIPPING_MAX_PAIRS pairs of glasses; UPS (Canada only, 5-10 business
-# days) is never free. Times exclude lens processing (usually another 3-7
-# business days). Keep UserSite/src/config/helper.ts shippingOptions in step.
-# NOTE: open PRs ELW #27 and NewLeo #21 raise this to $69. Code reads the
-# constant so both values work without a code change here.
+# Shipping. Priority Shipping (7-15 business days) and UPS (Canada only,
+# 5-10 business days) are both free when the post-discount sub_total reaches
+# FREE_SHIPPING_THRESHOLD and the order has fewer than FREE_SHIPPING_MAX_PAIRS
+# pairs of glasses. Otherwise Priority is $8.95 and UPS is $24.95. Times
+# exclude lens processing (usually another 3-7 business days). Keep
+# UserSite/src/config/helper.ts shippingOptions in step.
 SHIPPING_PRIORITY = "Priority Shipping"
 SHIPPING_UPS = "UPS"
 PRIORITY_SHIPPING_COST = Decimal("8.95")
 UPS_SHIPPING_COST = Decimal("24.95")
-FREE_SHIPPING_THRESHOLD = Decimal("59")
+FREE_SHIPPING_THRESHOLD = Decimal("69")
 FREE_SHIPPING_MAX_PAIRS = 3
 
 # Slug used by the active Buy-1-Get-1-Free ProductPromotion row.
@@ -313,15 +312,17 @@ class OrderService:
     @staticmethod
     def calculate_shipping_cost(country, sub_total, shipping_method, pairs=0):
         """
-        Priority Shipping: 8.95, free from FREE_SHIPPING_THRESHOLD of sub_total
-        as long as the order has fewer than FREE_SHIPPING_MAX_PAIRS pairs of
-        glasses. UPS (Canada only): flat 24.95, never free. Returns Decimal.
+        Priority Shipping and UPS are both free when sub_total >=
+        FREE_SHIPPING_THRESHOLD and pairs < FREE_SHIPPING_MAX_PAIRS.
+        Below the threshold: Priority $8.95, UPS (Canada only) $24.95.
+        Returns Decimal.
         """
         method = OrderService.normalize_shipping_method(country, shipping_method)
+        is_free = (Decimal(str(sub_total)) >= FREE_SHIPPING_THRESHOLD
+                   and pairs < FREE_SHIPPING_MAX_PAIRS)
         if method == SHIPPING_UPS:
-            return UPS_SHIPPING_COST
-        if (Decimal(str(sub_total)) >= FREE_SHIPPING_THRESHOLD
-                and pairs < FREE_SHIPPING_MAX_PAIRS):
+            return Decimal('0') if is_free else UPS_SHIPPING_COST
+        if is_free:
             return Decimal('0')
         return PRIORITY_SHIPPING_COST
 

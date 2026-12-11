@@ -99,7 +99,7 @@ class RoundedPendingOrderTests(TestCase):
 
     def test_us_80_10_total_is_92_12_everywhere(self):
         res = self._create_pending(self._set('80.10', 'QA-MONEY-8010'))
-        # 80.10 >= $59 and one pair: Priority Shipping is free.
+        # 80.10 >= $69 and one pair: Priority Shipping is free.
         self.assertEqual(res.data['sub_total'], '80.10')
         self.assertEqual(res.data['shipping_cost'], '0.00')
         self.assertEqual(res.data['customs_fee'], '12.02')
@@ -136,7 +136,7 @@ class RoundedPendingOrderTests(TestCase):
         self._assert_browser_matches_db(res)
 
     def test_percentage_shipping_coupon_is_whole_cents(self):
-        # 15% off 8.95 shipping is 1.3425. Sub_total 40 stays under $59.
+        # 15% off 8.95 shipping is 1.3425. Sub_total 40 stays under $69.
         Coupon.objects.create(
             code='SHIP15', online=True,
             shipping_discount_type='Percentage', shipping_discount_amount=Decimal('15'))

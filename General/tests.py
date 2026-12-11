@@ -22,7 +22,7 @@ class LaunchFAQTests(TestCase):
         shipping = by_title["How much is shipping?"]
         delivery = by_title["How long does delivery take?"]
         self.assertIn("Canada and the United States only", by_title["Where do you ship?"])
-        self.assertIn("$59.00", shipping)
+        self.assertIn("$69.00", shipping)
         self.assertIn("fewer than 3 pairs", shipping)
         self.assertIn("$8.95", shipping)
         self.assertIn("$24.95", shipping)

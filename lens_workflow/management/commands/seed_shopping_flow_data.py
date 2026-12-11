@@ -132,7 +132,7 @@ TINT_PRICING = {
 INDEX_TIERS_FULL = [
     # index_value, price,     tier,        option_label
     ("1.50", D("4.95"),  "Basic",    "Basic - 1.50 Index"),
-    ("1.56", D("6.95"),  "Standard", "Standard - 1.56 Index"),
+    ("1.56", D("6.95"),  "Standard", "Standard - 1.57 Index"),
     ("1.61", D("19.95"), "Popular",  "Popular - 1.61 Index"),
     ("1.67", D("39.95"), "Advanced", "Advanced - 1.67 Index"),
     ("1.74", D("79.95"), "Premium",  "Premium - 1.74 Index"),
