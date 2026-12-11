@@ -6,7 +6,7 @@ from django.db import migrations, models
 class Migration(migrations.Migration):
 
     dependencies = [
-        ('General', '0013_seed_launch_faqs'),
+        ('General', '0014_update_shipping_faq'),
     ]
 
     operations = [
