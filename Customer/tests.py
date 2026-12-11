@@ -211,3 +211,59 @@ class CustomerOrderListTests(TestCase):
         res = client.get('/api/user/get_customer_order')
         self.assertEqual(res.status_code, 200)
         self.assertEqual([o['order_number'] for o in res.data], ['ELW-T-PAID'])
+
+
+@LOCMEM_EMAIL
+class WelcomeEmailCopyTests(TestCase):
+    SUBJECT = 'Welcome to Eyelovewear — Glasses Your Eyes Love to Wear'
+    FOOTNOTE = '*Free standard shipping on US orders of $69+ (up to 2 pairs).'
+
+    def _send(self, **kwargs):
+        from Customer.email_service import send_welcome_email
+        user = User.objects.create_user(
+            username=kwargs.pop('username', 'welcome@example.com'),
+            email='welcome@example.com', password=GOOD_PASSWORD, **kwargs)
+        mail.outbox.clear()
+        send_welcome_email(user)
+        self.assertEqual(len(mail.outbox), 1)
+        msg = mail.outbox[0]
+        return msg, msg.alternatives[0][0]
+
+    def test_subject_and_body_copy(self):
+        msg, html = self._send(first_name='Alice')
+        self.assertEqual(msg.subject, self.SUBJECT)
+        for text in ('Hi Alice,', 'Thanks for joining us.',
+                     'Shop our curated frames', 'Try on instantly with AI Try-On',
+                     'Explore our Digital Relax strain-relief lenses',
+                     'All orders ship free within the US*, backed by our 30-Day Wear Test.',
+                     'The Eyelovewear Team'):
+            self.assertIn(text, html)
+            self.assertIn(text, msg.body)
+        self.assertNotIn('Your Eyelovewear account is all set', html)
+
+    def test_footnote_is_last_visible_text_and_legible(self):
+        msg, html = self._send(first_name='Alice')
+        self.assertIn(self.FOOTNOTE, html)
+        self.assertTrue(msg.body.rstrip().endswith(self.FOOTNOTE))
+        # after the copyright footer, i.e. at the very bottom
+        self.assertGreater(html.index(self.FOOTNOTE), html.index('eyelovewear.com</a>'))
+        self.assertRegex(html, r'font-size:12px[^"]*"[^>]*>' + r'\*Free standard')
+        self.assertNotIn('#aaaaaa;font-size:12px;">\n              *Free', html)
+
+    def test_footnote_matches_live_shipping_rule(self):
+        from Order.service.order_service import FREE_SHIPPING_MAX_PAIRS, FREE_SHIPPING_THRESHOLD
+        self.assertEqual(FREE_SHIPPING_THRESHOLD, Decimal('69'))
+        self.assertEqual(FREE_SHIPPING_MAX_PAIRS - 1, 2)
+
+    def test_first_name_fallback(self):
+        for kwargs in ({}, {'first_name': '   '}):
+            msg, html = self._send(**kwargs)
+            self.assertIn('Hi there,', html)
+            self.assertIn('Hi there,', msg.body)
+            self.assertNotIn('welcome@example.com,', msg.body)
+            User.objects.all().delete()
+
+    def test_links_use_real_routes(self):
+        _msg, html = self._send(first_name='A')
+        self.assertIn('https://www.eyelovewear.com/products"', html)
+        self.assertIn('https://www.eyelovewear.com/ourLens"', html)
