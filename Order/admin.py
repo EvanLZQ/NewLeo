@@ -99,7 +99,7 @@ class CompleteSetInline(RoleFieldPermissionMixin, admin.TabularInline):
 
 _AMOUNT_READONLY = (
     'sub_total', 'shipping_cost', 'customs_fee', 'discount',
-    'total_amount', 'accessory_total',
+    'discount_type_display', 'total_amount', 'accessory_total',
     'store_credit_used', 'store_credit_gained',
 )
 
@@ -133,8 +133,8 @@ class OrderInfoAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
         }),
         ('金额（只读）', {
             'fields': ('sub_total', 'shipping_cost', 'customs_fee', 'discount',
-                       'total_amount', 'accessory_total', 'store_credit_used',
-                       'store_credit_gained'),
+                       'discount_type_display', 'total_amount', 'accessory_total',
+                       'store_credit_used', 'store_credit_gained'),
         }),
         ('退款', {
             'classes': ('collapse',),
@@ -145,6 +145,14 @@ class OrderInfoAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
             'fields': ('coupon_used', 'order_device'),
         }),
     ]
+
+    @admin.display(description='折扣类型')
+    def discount_type_display(self, obj):
+        if obj.discount and obj.discount > 0:
+            if obj.coupon_used_id:
+                return f'Coupon ({obj.coupon_used.code})'
+            return 'Buy 1 Get 1 Free'
+        return '-'
 
     def has_add_permission(self, request):
         # 订单应从前台支付流程创建；superuser 保留紧急入口

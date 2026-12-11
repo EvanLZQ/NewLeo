@@ -35,6 +35,9 @@ UPS_SHIPPING_COST = Decimal("24.95")
 FREE_SHIPPING_THRESHOLD = Decimal("69")
 FREE_SHIPPING_MAX_PAIRS = 3
 
+# Slug used by the active Buy-1-Get-1-Free ProductPromotion row.
+BOGO_SLUG = 'buy_one_get_one_free'
+
 
 def has_prism(complete_set):
     """True when this CompleteSet's attached prescription has Prism values set."""
@@ -42,6 +45,60 @@ def has_prism(complete_set):
         complete_set.prescription_id
         and complete_set.prescription.prism.exists()
     )
+
+
+def _is_bogo_eligible(cs):
+    """True if cs.frame carries the active 1+1 BOGO promotion.
+
+    Iterates cs.frame.productPromotion.all() so callers that have already
+    prefetch_related('frame__productPromotion') pay zero extra DB queries.
+    Three conditions must all hold: correct slug, is_active=True, promo_type='1+1'.
+    """
+    if not cs.frame:
+        return False
+    for promo in cs.frame.productPromotion.all():
+        if promo.slug == BOGO_SLUG and promo.is_active and promo.promo_type == '1+1':
+            return True
+    return False
+
+
+def _bogo_eligible_sorted(complete_sets):
+    """BOGO-eligible sets from *complete_sets*, sorted for pairing.
+
+    Sort key: frame price descending, CompleteSet.id ascending.  The
+    descending-price sort pairs the most expensive items first (cheapest of
+    each pair is free).  The id tie-break makes the selection deterministic
+    when two frames share the same price.
+    """
+    eligible = [cs for cs in complete_sets if _is_bogo_eligible(cs)]
+    return sorted(eligible, key=lambda cs: (-Decimal(str(cs.frame.price)), cs.id))
+
+
+def bogo_discount_for_sets(complete_sets):
+    """BOGO discount for an iterable of CompleteSet objects.
+
+    Pairs up eligible frames by price (most expensive first; id as tie-break).
+    In each pair the second item (the cheaper one) is free — frame price only;
+    lens/coatings are still charged.  An odd leftover pays full.  Returns a
+    money()-rounded Decimal (0.00 when fewer than 2 eligible frames).
+
+    Callers must ensure frame__productPromotion is prefetched to avoid N+1.
+    """
+    sorted_eligible = _bogo_eligible_sorted(complete_sets)
+    return money(sum(
+        Decimal(str(sorted_eligible[i].frame.price))
+        for i in range(1, len(sorted_eligible), 2)
+    ))
+
+
+def bogo_free_item_ids(complete_sets):
+    """CompleteSet PKs that would receive a free-frame discount under BOGO.
+
+    Indices 1, 3, 5, … in the price-descending, id-ascending sorted list of
+    eligible sets.  Deterministic for the same cart contents.
+    """
+    sorted_eligible = _bogo_eligible_sorted(complete_sets)
+    return [sorted_eligible[i].id for i in range(1, len(sorted_eligible), 2)]
 
 
 def get_complete_set_line_items(complete_set):
@@ -199,10 +256,44 @@ class OrderService:
         return CompleteSet.objects.filter(order_id=order.pk)
 
     @staticmethod
+    def calculate_bogo_discount(order):
+        """BOGO discount for a saved order.
+
+        Fetches the order's sets with frame__productPromotion prefetched so
+        _is_bogo_eligible() makes no extra DB queries.
+        """
+        sets = (
+            OrderService.complete_sets_for_order(order)
+            .select_related('frame')
+            .prefetch_related('frame__productPromotion')
+        )
+        return bogo_discount_for_sets(sets)
+
+    @staticmethod
     def calculate_sub_total(order):
+        """Order sub-total after the applied discount (BOGO or coupon).
+
+        Coupon path  — coupon_used is set and applicable: apply per-item
+            frame/lens discounts (via calculate_items_total) then the
+            order-level coupon discount.
+        BOGO path    — coupon_used is None (or not applicable): subtract the
+            BOGO frame-price discount from the raw items total.  BOGO amount
+            is 0.00 when no eligible frames are present, so non-BOGO orders
+            are unaffected.
+        """
         complete_sets = OrderService.complete_sets_for_order(order)
         total = OrderService.calculate_items_total(order, complete_sets)
-        return money(total - OrderService.calculate_order_discount(order, total))
+        if OrderService.is_coupon_applicable(order):
+            # Coupon path — unchanged behaviour
+            return money(total - OrderService.calculate_order_discount(order, total))
+        # BOGO path: prefetch promotions to avoid N+1 for the eligibility check.
+        complete_sets_with_promos = (
+            OrderService.complete_sets_for_order(order)
+            .select_related('frame')
+            .prefetch_related('frame__productPromotion')
+        )
+        bogo = bogo_discount_for_sets(complete_sets_with_promos)
+        return money(max(Decimal('0'), total - bogo))
 
     @staticmethod
     def normalize_shipping_method(country, shipping_method):
@@ -258,6 +349,13 @@ class OrderService:
 
     @staticmethod
     def update_order_totals(order):
+        # Paid orders have frozen totals — never reprice after payment.
+        # Admin edits use _skip_totals=True; this guard catches any other
+        # code path that might call order.save() on a paid order.
+        if (getattr(order, 'pk', None) is not None
+                and getattr(order, 'payment_status', None) == 'PAID'):
+            return
+
         # Calculate sub_total
         order.sub_total = OrderService.calculate_sub_total(order)
 
