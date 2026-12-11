@@ -243,6 +243,40 @@ class EngineTests(SimpleTestCase):
         self.assertTrue(q.card("economic").folded[0].rationale.startswith("Index 1.60 cannot deliver"))
         self.assertEqual(rec(q, "premium"), ("1.67", "34.95"))                          # P!O6
 
+    # A reason NOT to pick an index must never sit under a RECOMMENDED badge
+    # (Dec 8 2026 review: Progressive + Sun/Tint, "Index 1.60 Value Lens").
+    NEGATIVE_REASONS = ("Upgrade yields little", "hits its power ceiling", "cannot deliver acceptable",
+                        "Limited thickness improvement", "pushes effective power")
+
+    def test_recommended_option_never_shows_a_not_recommended_reason(self):
+        sel = sun("green", 30)
+        q = self.q(E.PROGRESSIVE, eye("0.25", "0", 90, add="1.50"), eye("3.00", "-2.00", 90, add="3.25"), sel=sel)
+        self.assertEqual(rec(q, "economic")[0], "1.60")
+        r = q.card("economic").recommended.rationale
+        self.assertTrue(r.startswith("Our high"), r)            # the sheet's 1.60 Recommended text
+        for text in self.NEGATIVE_REASONS:
+            self.assertNotIn(text, r)
+
+    def test_no_recommended_reason_is_negative_across_combos(self):
+        import itertools
+        sels = [CLEAR, BLUE, sun("green", 30), sun("brown", 80), E.Selection("PHOTOCHROMIC")]
+        eyes = [eye(s, c, 90, "2.00") for s, c in itertools.product(
+            ("-8.00", "-4.00", "-1.00", "0.25", "3.00", "5.00"), ("0", "-2.00"))]
+        checked = 0
+        for cat_, sel, od, os_ in itertools.product(
+                (E.SV, E.PROGRESSIVE), sels, eyes[::2], eyes[1::3]):
+            if cat_ == E.SV:
+                od, os_ = eye(od.sph, od.cyl, 90), eye(os_.sph, os_.cyl, 90)
+            try:
+                q = self.q(cat_, od, os_, sel=sel)
+            except E.SelectionError:
+                continue
+            for card in q.cards:
+                for text in self.NEGATIVE_REASONS:
+                    self.assertNotIn(text, card.recommended.rationale, (cat_, sel, od, os_, card.line))
+                checked += 1
+        self.assertGreater(checked, 100)
+
     def test_ex3_174_unavailable_then_167(self):
         q = self.q(E.SV, eye("-5.00", "-3.00"))              # m 8.00, cylinder band P
         self.assertEqual(opts(q, "economic"), [("1.67", "34.95", "RECOMMENDED")])      # E!P17 = N → E!P14
