@@ -10,13 +10,13 @@ from General.models import Coupon, Address
 from General.serializer import CustomerCouponSerializer, ImageSerializer, AddressSerializer
 from rest_framework.parsers import MultiPartParser
 from django.conf import settings
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from Prescription.models import PrescriptionInfo
 from Prescription.serializer import PrescriptionSerializer
 from .serializer import *
 from rest_framework import status
 from rest_framework.authentication import SessionAuthentication
-from Leoptique.authentication import AccessTokenAuthentication
+from Leoptique.throttles import RegisterThrottle
 from google.oauth2 import id_token
 from django.utils import timezone
 import uuid
@@ -70,14 +70,39 @@ def _record_failure(key, window=300):
     cache.set(key, cache.get(key, 0) + 1, window)
 
 
+def _s(value):
+    """Stripped client string; '' for anything else (numbers/lists in a JSON
+    body used to crash .strip() with an HTTP 500)."""
+    return value.strip() if isinstance(value, str) else ''
+
+
 def _normalize_email(value):
-    return (value or '').strip().lower()
+    return _s(value).lower()
 
 
 def _find_user_by_email(email):
     """Case-insensitive lookup; accounts created before emails were
     normalised may have mixed-case usernames."""
     return User.objects.filter(username__iexact=email).order_by('id').first()
+
+
+BLOCKED_ACCOUNT = {
+    'error': 'This account is not able to sign in or place orders. Please contact support.',
+    'code': 'account_blocked',
+}
+
+
+def _blocked_response():
+    return Response(BLOCKED_ACCOUNT, status=status.HTTP_403_FORBIDDEN)
+
+
+def revoke_oauth_tokens(user):
+    """Delete every OAuth access / refresh token of `user` (logout, password
+    reset). Tokens used to outlive both."""
+    if user is None or not getattr(user, 'pk', None):
+        return
+    RefreshToken.objects.filter(user=user).delete()
+    AccessToken.objects.filter(user=user).delete()
 
 
 @api_view(['GET'])
@@ -241,7 +266,8 @@ def login_view(request):
         return _rate_limit_response()
 
     username = _normalize_email(request.data.get('username'))
-    password = request.data.get('password') or ''
+    password = request.data.get('password')
+    password = password if isinstance(password, str) else ''
     existing = _find_user_by_email(username) if username else None
     user = authenticate(
         request,
@@ -249,6 +275,10 @@ def login_view(request):
         password=password,
     )
     if user is not None:
+        if user.in_blacklist:
+            # Right password, blocked account: say so (no enumeration issue,
+            # the caller already proved they know the password).
+            return _blocked_response()
         login(request, user)
         return Response({"message": "Login successful!"})
     _record_failure(rl_key)
@@ -257,10 +287,12 @@ def login_view(request):
 
 @api_view(['POST'])
 def logout_view(request):
+    user = request.user if request.user.is_authenticated else None
     logout(request)
+    revoke_oauth_tokens(user)
     response = Response({"message": "Logged out successfully!"})
-    # Expire the OAuth cookies so AccessTokenAuthentication can no longer
-    # resolve the old user between logout and the next login.
+    # Tokens are revoked above; also expire the legacy OAuth cookies that
+    # earlier Google sign-ins left in the browser.
     response.delete_cookie("access_token",  path="/", domain=settings.COOKIE_DOMAIN, samesite="None")
     response.delete_cookie("refresh_token", path="/", domain=settings.COOKIE_DOMAIN, samesite="None")
     return response
@@ -299,16 +331,31 @@ def google_login(request):
     given_name = id_info.get("given_name", "")
     picture = id_info.get("picture", "")
 
-    user, created = CustomerInfo.objects.get_or_create(
-        username=email,
-        defaults={"first_name": given_name,
-                  "last_name": family_name, "icon_url": picture},
-    )
+    # One account per address, however it is capitalised: sign-up, login and
+    # password reset all match case-insensitively (_find_user_by_email), so
+    # Google must too. A case-sensitive get_or_create made "Jane@x.com" a
+    # second account next to "jane@x.com".
+    user = _find_user_by_email(email)
+    created = False
+    if user is None:
+        try:
+            with transaction.atomic():
+                user = CustomerInfo.objects.create(
+                    username=_normalize_email(email), email=_normalize_email(email),
+                    first_name=given_name, last_name=family_name, icon_url=picture)
+            created = True
+        except IntegrityError:
+            # Two first-time Google sign-ins raced; use the account that won.
+            user = _find_user_by_email(email)
+            if user is None:
+                raise
+    if user.in_blacklist:
+        return _blocked_response()
     if not created:
         user.first_name = given_name
         user.last_name = family_name
         user.icon_url = picture
-        user.save()
+        user.save(update_fields=['first_name', 'last_name', 'icon_url'])
 
     # Send welcome email for first-time Google users
     if created:
@@ -318,34 +365,12 @@ def google_login(request):
         except Exception:
             import logging
             logging.getLogger(__name__).exception(
-                'Failed to send welcome email to %s', email
-            )
+                'Failed to send welcome email to user %s', user.pk)
 
-    # get DOT Application by stable name; create if missing
-    application, _ = Application.objects.get_or_create(
-        name="eyelovewear-web",
-        defaults={
-            "client_type": Application.CLIENT_CONFIDENTIAL,
-            "authorization_grant_type": Application.GRANT_PASSWORD,  # or whatever you use
-        },
-    )
-
-    access_token_value = uuid.uuid4().hex  # better than str(uuid.uuid4())
-    token = AccessToken.objects.create(
-        user=user,
-        token=access_token_value,
-        application=application,
-        expires=timezone.now() + datetime.timedelta(days=1),
-        scope="read write",
-    )
-
-    refresh_token = RefreshToken.objects.create(
-        user=user,
-        token=uuid.uuid4().hex,
-        access_token=token,
-        application=application,
-    )
-
+    # No OAuth access / refresh token is minted any more (audit P2-5): the
+    # storefront signs in through the Django session only and nothing reads
+    # the old access_token / refresh_token cookies. A cookie-borne token also
+    # skipped CSRF checks and survived logout.
     user.backend = "django.contrib.auth.backends.ModelBackend"
     login(request, user)
 
@@ -359,32 +384,11 @@ def google_login(request):
     }
     response = Response(user_brief, status=200)
 
-    # cookie settings: samesite must be "None" string when secure cross-site
-    response.set_cookie(
-        "access_token",
-        token.token,
-        max_age=3600 * 24,
-        samesite="None",
-        domain=settings.COOKIE_DOMAIN,
-        path="/",
-        httponly=True,
-        secure=True,
-    )
-    response.set_cookie(
-        "refresh_token",
-        refresh_token.token,
-        max_age=3600 * 24 * 30,
-        samesite="None",
-        domain=settings.COOKIE_DOMAIN,
-        path="/",
-        httponly=True,
-        secure=True,
-    )
     return response
 
 
 @api_view(['GET'])
-@authentication_classes([AccessTokenAuthentication])
+@authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
 def getCustomerProfile(request):
     user = request.user
@@ -407,12 +411,14 @@ def updateCustomerProfile(request):
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@throttle_classes([RegisterThrottle])
 def createCustomer(request):
     from django.core.validators import validate_email
 
     data = request.data.copy() if hasattr(request.data, 'copy') else dict(request.data)
     email = _normalize_email(data.get('username'))
-    password = data.get('password') or ''
+    password = data.get('password')
+    password = password if isinstance(password, str) else ''
     try:
         validate_email(email)
     except ValidationError:
@@ -435,8 +441,7 @@ def createCustomer(request):
         except Exception:
             import logging
             logging.getLogger(__name__).exception(
-                'Failed to send welcome email to %s', getattr(serializer.instance, 'email', 'unknown')
-            )
+                'Failed to send welcome email to user %s', serializer.instance.pk)
         return Response("User created successfully", status=201)
     return Response(serializer.errors, status=400)
 
@@ -547,7 +552,7 @@ def _reencode_avatar(upload):
 
 
 @api_view(['POST'])
-@authentication_classes([SessionAuthentication, AccessTokenAuthentication])
+@authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
 @parser_classes([MultiPartParser])
 @throttle_classes([AvatarUploadThrottle])
@@ -580,20 +585,6 @@ def addCustomerPrescription(request):
         from Prescription.limits import create_with_cap
         return create_with_cap(request, serializer, customer=user)
     return Response(serializer.errors, status=400)
-
-
-@api_view(['PATCH'])
-@authentication_classes([SessionAuthentication])
-@permission_classes([IsAuthenticated])
-def updateCustomerPrescription(request, prescription_id):
-    try:
-        prescription = PrescriptionInfo.objects.get(
-            id=prescription_id, customer=request.user, archived_at__isnull=True)
-    except PrescriptionInfo.DoesNotExist:
-        return Response({'error': 'Prescription not found'}, status=status.HTTP_404_NOT_FOUND)
-
-    from Prescription.edits import patch_prescription
-    return patch_prescription(prescription, request.data)
 
 
 @api_view(['GET'])
@@ -736,7 +727,7 @@ User = get_user_model()
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def request_password_reset_code(request):
-    email = (request.data.get('email') or '').strip().lower()
+    email = _normalize_email(request.data.get('email'))
     if not email:
         return Response(
             {'error': 'Email is required.'},
@@ -763,8 +754,7 @@ def request_password_reset_code(request):
     except Exception:
         import logging
         logging.getLogger(__name__).exception(
-            'Failed to send password reset code to %s', email
-        )
+            'Failed to send password reset code to user %s', user.pk)
 
     return Response({'message': generic_msg}, status=status.HTTP_200_OK)
 
@@ -772,8 +762,8 @@ def request_password_reset_code(request):
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def verify_password_reset_code(request):
-    email = (request.data.get('email') or '').strip().lower()
-    code = (request.data.get('code') or '').strip()
+    email = _normalize_email(request.data.get('email'))
+    code = _s(request.data.get('code'))
 
     if email and _is_rate_limited(f'rl:verify:{email}'):
         return _rate_limit_response()
@@ -815,10 +805,10 @@ def verify_password_reset_code(request):
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def reset_password(request):
-    email = (request.data.get('email') or '').strip().lower()
-    code = (request.data.get('code') or '').strip()
-    new_password = request.data.get('new_password', '')
-    confirm_password = request.data.get('confirm_password', '')
+    email = _normalize_email(request.data.get('email'))
+    code = _s(request.data.get('code'))
+    new_password = _s(request.data.get('new_password')) and request.data.get('new_password')
+    confirm_password = _s(request.data.get('confirm_password')) and request.data.get('confirm_password')
 
     if email and _is_rate_limited(f'rl:reset:{email}'):
         return _rate_limit_response()
@@ -877,6 +867,9 @@ def reset_password(request):
 
     user.set_password(new_password)
     user.save()
+    # set_password already invalidates the user's other login sessions (the
+    # session hash is derived from the password); OAuth tokens are separate.
+    revoke_oauth_tokens(user)
 
     reset_code.used = True
     reset_code.save(update_fields=['used'])
@@ -892,6 +885,7 @@ def reset_password(request):
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@throttle_classes([RegisterThrottle])
 def createFromGuest(request):
     """
     Create an account from a guest checkout and link the guest order.
@@ -905,8 +899,9 @@ def createFromGuest(request):
     from django.core.exceptions import ValidationError
 
     email        = _normalize_email(request.data.get('email'))
-    password     = request.data.get('password', '')
-    order_number = request.data.get('order_number', '')
+    password     = request.data.get('password')
+    password     = password if isinstance(password, str) else ''
+    order_number = _s(request.data.get('order_number'))
 
     if not email or not password:
         return Response({'error': 'Email and password are required'},
@@ -953,7 +948,7 @@ def createFromGuest(request):
     except Exception:
         import logging
         logging.getLogger(__name__).exception(
-            'Failed to send welcome email to %s', email)
+            'Failed to send welcome email to user %s', user.pk)
 
     return Response({'success': True, 'message': 'Account created successfully'},
                     status=status.HTTP_201_CREATED)

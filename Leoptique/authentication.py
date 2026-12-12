@@ -1,3 +1,7 @@
+# NOT in REST_FRAMEWORK DEFAULT_AUTHENTICATION_CLASSES and not used by any view
+# (audit P2-5): authenticating from a cookie skips CSRF protection, and the
+# storefront only uses the Django session. Kept so an old import does not
+# break; do not wire it into a view without enforcing CSRF.
 from rest_framework.authentication import BaseAuthentication
 from rest_framework.exceptions import AuthenticationFailed
 from oauth2_provider.models import AccessToken

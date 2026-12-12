@@ -39,8 +39,6 @@ urlpatterns = [
 
     # Below is for customer prescription
     path("get_prescription", views.getCustomerPrescription, name="get_prescription"),
-    path("update_prescription", views.updateCustomerPrescription,
-         name="update_prescription"),
     path("add_prescription", views.addCustomerPrescription, name="add_prescription"),
 
     # Below is for customer address
