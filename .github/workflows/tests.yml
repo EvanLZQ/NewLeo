@@ -38,11 +38,12 @@ jobs:
       DB_PORT: "5432"
     steps:
       # psycopg2 has no wheel here (requirements: psycopg2, not -binary), so
-      # build it against libpq; git lets checkout do a real clone.
+      # build it against libpq (gcc + libc6-dev for limits.h etc.; --no-install-recommends
+      # skips libc6-dev otherwise); git lets checkout do a real clone.
       - name: System packages
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends git gcc libpq-dev
+          apt-get install -y --no-install-recommends git gcc libc6-dev libpq-dev
       - uses: actions/checkout@v4
       - run: python --version && pip install -r requirements.txt
       - run: python manage.py makemigrations --check --dry-run
