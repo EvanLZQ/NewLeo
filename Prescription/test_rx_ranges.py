@@ -8,6 +8,11 @@ from rest_framework.test import APIClient
 
 from Prescription.models import PrescriptionInfo
 
+import secrets as _secrets
+
+# Throwaway credentials generated per run (no literal secrets in the repo).
+TEST_PASSWORD = _secrets.token_urlsafe(16)
+
 User = get_user_model()
 
 GOOD = {'nickname': 'ok', 'sphere_r': '-2.50', 'sphere_l': '-2.25', 'cylinder_r': '-1.00',
@@ -69,7 +74,7 @@ class RangeTests(_Base):
         # the same client (session) owns it
         c = APIClient()
         c.defaults['HTTP_X_FORWARDED_PROTO'] = 'https'
-        user = User.objects.create_user(username='p@example.com', password='x-pass-12345')
+        user = User.objects.create_user(username='p@example.com', password=TEST_PASSWORD)
         rx = PrescriptionInfo.objects.create(customer=user, nickname='old', axis_r=Decimal('500'))
         c.force_login(user)
         self.assertEqual(c.patch('/api/prescriptions/%d' % rx.pk, {'nickname': 'renamed'},
@@ -80,7 +85,7 @@ class RangeTests(_Base):
                                  format='json').status_code, 200)
 
     def test_signed_in_add_prescription_validates_too(self):
-        user = User.objects.create_user(username='q@example.com', password='x-pass-12345')
+        user = User.objects.create_user(username='q@example.com', password=TEST_PASSWORD)
         c = _client(user)
         self.assertEqual(c.post('/api/user/add_prescription', {**GOOD, 'axis_r': 999},
                                 format='json').status_code, 400)
@@ -89,7 +94,7 @@ class RangeTests(_Base):
 
 class OrderingTests(_Base):
     def test_default_order_is_newest_first(self):
-        user = User.objects.create_user(username='o@example.com', password='x-pass-12345')
+        user = User.objects.create_user(username='o@example.com', password=TEST_PASSWORD)
         a = PrescriptionInfo.objects.create(customer=user, nickname='a')
         b = PrescriptionInfo.objects.create(customer=user, nickname='b')
         self.assertEqual(list(PrescriptionInfo.objects.all()), [b, a])
@@ -108,7 +113,7 @@ class GuestThrottleAndCapTests(_Base):
     def test_reads_and_signed_in_users_are_not_throttled(self):
         for _ in range(35):
             _client().post('/api/prescriptions/', GOOD, format='json')
-        user = User.objects.create_user(username='u@example.com', password='x-pass-12345')
+        user = User.objects.create_user(username='u@example.com', password=TEST_PASSWORD)
         c = _client(user)
         self.assertEqual(c.get('/api/prescriptions/').status_code, 200)
         self.assertEqual(c.post('/api/prescriptions/', GOOD, format='json').status_code, 201)

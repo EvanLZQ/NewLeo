@@ -11,6 +11,12 @@ from django.utils import timezone
 from oauth2_provider.models import AccessToken, Application, RefreshToken
 from rest_framework.test import APIClient
 
+import secrets as _secrets
+
+# Throwaway credentials generated per run (no literal secrets in the repo).
+TEST_PASSWORD = _secrets.token_urlsafe(16)
+NEW_TEST_PASSWORD = _secrets.token_urlsafe(16)
+
 User = get_user_model()
 GOOGLE = '/api/user/googlelogin'
 
@@ -53,7 +59,7 @@ def _make_token(user):
 
 class GoogleLoginCaseTests(_Base):
     def test_mixed_case_google_email_reuses_the_existing_account(self):
-        existing = User.objects.create_user(username='jane@example.com', password='x-pass-12345')
+        existing = User.objects.create_user(username='jane@example.com', password=TEST_PASSWORD)
         res = self.google(_client(), 'Jane@Example.com')
         self.assertEqual(res.status_code, 200, res.data)
         self.assertEqual(User.objects.filter(username__iexact='jane@example.com').count(), 1)
@@ -65,7 +71,7 @@ class GoogleLoginCaseTests(_Base):
         return int(Session.objects.get(session_key=sid).get_decoded()['_auth_user_id'])
 
     def test_legacy_mixed_case_username_is_found_too(self):
-        legacy = User.objects.create_user(username='Mixed@Example.com', password='x-pass-12345')
+        legacy = User.objects.create_user(username='Mixed@Example.com', password=TEST_PASSWORD)
         self.google(_client(), 'mixed@example.com')
         self.assertEqual(User.objects.filter(username__iexact='mixed@example.com').count(), 1)
         legacy.refresh_from_db()
@@ -97,7 +103,7 @@ class GoogleLoginCaseTests(_Base):
 class TokenLifecycleTests(_Base):
     def setUp(self):
         super().setUp()
-        self.user = User.objects.create_user(username='t@example.com', password='x-pass-12345')
+        self.user = User.objects.create_user(username='t@example.com', password=TEST_PASSWORD)
         self.at = _make_token(self.user)
 
     def test_logout_revokes_tokens(self):
@@ -118,7 +124,7 @@ class TokenLifecycleTests(_Base):
         rc.save()
         res = _client().post('/api/user/forgot-password/reset', {
             'email': self.user.username, 'code': '123456',
-            'new_password': 'Brand-new-pass-77', 'confirm_password': 'Brand-new-pass-77'},
+            'new_password': NEW_TEST_PASSWORD, 'confirm_password': NEW_TEST_PASSWORD},
             format='json')
         self.assertEqual(res.status_code, 200, res.data)
         self.assertFalse(AccessToken.objects.filter(user=self.user).exists())
@@ -153,7 +159,7 @@ class DeadRouteTests(_Base):
     def test_update_prescription_route_is_gone(self):
         with self.assertRaises(NoReverseMatch):
             reverse('update_prescription')
-        user = User.objects.create_user(username='r@example.com', password='x-pass-12345')
+        user = User.objects.create_user(username='r@example.com', password=TEST_PASSWORD)
         c = _client()
         c.force_login(user)
         self.assertEqual(c.patch('/api/user/update_prescription', {}, format='json').status_code, 404)
@@ -162,12 +168,12 @@ class DeadRouteTests(_Base):
 class BlacklistLoginTests(_Base):
     def setUp(self):
         super().setUp()
-        self.user = User.objects.create_user(username='bad@example.com', password='x-pass-12345')
+        self.user = User.objects.create_user(username='bad@example.com', password=TEST_PASSWORD)
         User.objects.filter(pk=self.user.pk).update(in_blacklist=True)
 
     def test_password_login_is_refused_with_a_clear_message(self):
         res = _client().post('/api/user/login', {'username': 'BAD@example.com',
-                                                 'password': 'x-pass-12345'}, format='json')
+                                                 'password': TEST_PASSWORD}, format='json')
         self.assertEqual((res.status_code, res.data['code']), (403, 'account_blocked'))
         self.assertIn('contact support', res.data['error'])
         self.assertNotIn('sessionid', res.cookies)
@@ -182,9 +188,9 @@ class BlacklistLoginTests(_Base):
         self.assertEqual((res.status_code, res.data['code']), (403, 'account_blocked'))
 
     def test_normal_users_log_in_as_before(self):
-        User.objects.create_user(username='ok@example.com', password='x-pass-12345')
+        User.objects.create_user(username='ok@example.com', password=TEST_PASSWORD)
         res = _client().post('/api/user/login', {'username': 'ok@example.com',
-                                                 'password': 'x-pass-12345'}, format='json')
+                                                 'password': TEST_PASSWORD}, format='json')
         self.assertEqual(res.status_code, 200)
 
 

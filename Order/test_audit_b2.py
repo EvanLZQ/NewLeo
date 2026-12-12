@@ -19,6 +19,11 @@ from Order.models import CompleteSet, OrderInfo
 from Order.test_audit_fixes import FETCH, _Base, paypal_order
 from Order.tests import _address_fields, _frame
 
+import secrets as _secrets
+
+# Throwaway credentials generated per run (no literal secrets in the repo).
+TEST_PASSWORD = _secrets.token_urlsafe(16)
+
 
 class _Throttled(_Base):
     def setUp(self):
@@ -447,7 +452,7 @@ class AdminOrderListTests(_Throttled):
         super().setUp()
         from django.contrib.auth import get_user_model
         self.admin = get_user_model().objects.create_superuser(
-            username='root@example.com', password='x-pass-12345')
+            username='root@example.com', password=TEST_PASSWORD)
         self.web = APIClient()
         self.web.force_login(self.admin)
 

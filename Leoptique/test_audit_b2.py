@@ -11,6 +11,11 @@ from django.core import mail
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from rest_framework.test import APIClient
 
+import secrets as _secrets
+
+# Throwaway credentials generated per run (no literal secrets in the repo).
+TEST_PASSWORD = _secrets.token_urlsafe(16)
+
 User = get_user_model()
 
 
@@ -157,7 +162,7 @@ class LoggingTests(TestCase):
 
 class AdminExportTests(TestCase):
     def setUp(self):
-        self.root = User.objects.create_superuser(username='root@example.com', password='x-pass-12345')
+        self.root = User.objects.create_superuser(username='root@example.com', password=TEST_PASSWORD)
 
     def _export(self, user, app, model, ids=None):
         from django.contrib.admin.sites import site
@@ -211,7 +216,7 @@ class AdminExportTests(TestCase):
     def _staff(self, *codenames):
         from django.contrib.auth.models import Permission
         staff = User.objects.create_user(username='s%d@example.com' % User.objects.count(),
-                                         password='x-pass-12345', is_staff=True)
+                                         password=TEST_PASSWORD, is_staff=True)
         for c in codenames:
             staff.user_permissions.add(Permission.objects.get(codename=c))
         return User.objects.get(pk=staff.pk)

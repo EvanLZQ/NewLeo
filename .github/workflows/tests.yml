@@ -8,6 +8,11 @@ on:
 jobs:
   backend:
     runs-on: ubuntu-latest
+    # ubuntu-latest no longer ships Python 3.9, so run the job inside the same
+    # Python/Debian-family image tag line production uses (Dockerfile: python:3.9-*).
+    # Debian (slim) rather than alpine: the runner's node-based actions and the
+    # manylinux wheels (Pillow etc.) work out of the box there.
+    container: python:3.9-slim
     services:
       postgres:
         image: postgres:13
@@ -15,8 +20,6 @@ jobs:
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test
           POSTGRES_DB: test
-        ports:
-          - 5432:5432
         options: >-
           --health-cmd "pg_isready -U test"
           --health-interval 5s
@@ -28,17 +31,19 @@ jobs:
       # in-memory backend, PayPal and Google are never contacted (mocked).
       DJANGO_SETTINGS_MODULE: Leoptique.ci_settings
       SECRET_KEY: ci-only-not-a-secret
-      DB_HOST: 127.0.0.1
+      DB_HOST: postgres   # service hostname (job runs in a container)
       DB_NAME: test
       DB_USER: test
       DB_PASS: test
       DB_PORT: "5432"
     steps:
+      # psycopg2 has no wheel here (requirements: psycopg2, not -binary), so
+      # build it against libpq; git lets checkout do a real clone.
+      - name: System packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git gcc libpq-dev
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.9"   # same as the production image (Dockerfile)
-          cache: pip
-      - run: pip install -r requirements.txt
+      - run: python --version && pip install -r requirements.txt
       - run: python manage.py makemigrations --check --dry-run
       - run: python manage.py test --noinput
