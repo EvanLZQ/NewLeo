@@ -57,6 +57,17 @@ class OrderInfo(models.Model):
     address = models.ForeignKey(
         'General.Address', null=True, on_delete=models.SET_NULL)
     issue_order = models.BooleanField(default=False)
+    # PayPal order id the browser reported for this checkout attempt (set by
+    # POST attach_paypal_order before the capture). It is what lets the
+    # server find a captured-but-unconfirmed payment later (cancel guard,
+    # webhook, `manage.py reconcile_paypal_orders`). Untrusted until the
+    # PayPal API confirms it is bound to this order (custom_id/invoice_id).
+    paypal_order_id = models.CharField(max_length=100, blank=True, default='', db_index=True)
+    # Money was captured but the order cannot be shipped as-is (it was
+    # cancelled, lost its items, or its total changed). Staff must resolve it
+    # by hand: ship, or refund in PayPal. See Order/payments.py.
+    needs_review = models.BooleanField(default=False, db_index=True)
+    review_note = models.TextField(blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

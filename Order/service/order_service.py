@@ -35,6 +35,34 @@ UPS_SHIPPING_COST = Decimal("24.95")
 FREE_SHIPPING_THRESHOLD = Decimal("69")
 FREE_SHIPPING_MAX_PAIRS = 3
 
+# ── Shipping country ─────────────────────────────────────────────────────────
+# The store ships to the United States and Canada only. The country that
+# prices an order (UPS, customs fee) always comes from the shipping address,
+# never from a separate client-supplied string. Keep
+# UserSite/src/config/helper.ts normalizeShippingCountry in step.
+COUNTRY_US = "United States"
+COUNTRY_CANADA = "Canada"
+SUPPORTED_COUNTRIES = (COUNTRY_US, COUNTRY_CANADA)
+
+_COUNTRY_ALIASES = {
+    "us": COUNTRY_US,
+    "usa": COUNTRY_US,
+    "unitedstates": COUNTRY_US,
+    "unitedstatesofamerica": COUNTRY_US,
+    "ca": COUNTRY_CANADA,
+    "can": COUNTRY_CANADA,
+    "canada": COUNTRY_CANADA,
+}
+
+
+def normalize_country(value):
+    """"US" / "U.S.A." / "united states" -> "United States"; "CA" / "canada"
+    -> "Canada". Anything else (including blank) -> None, meaning "not a
+    country we ship to"."""
+    key = "".join(ch for ch in str(value or "").lower() if ch.isalpha())
+    return _COUNTRY_ALIASES.get(key)
+
+
 # Slug used by the active Buy-1-Get-1-Free ProductPromotion row.
 BOGO_SLUG = 'buy_one_get_one_free'
 
@@ -303,9 +331,10 @@ class OrderService:
           * "UPS" (Canada only)
         Anything else a client sends, including the names this checkout used
         before ("Primary express", "Xpresspost"), becomes Priority Shipping,
-        and UPS requested for a US address is Priority Shipping too.
+        and UPS requested for a US address (or any other country) is
+        Priority Shipping too.
         """
-        if country != "United States" and shipping_method == SHIPPING_UPS:
+        if normalize_country(country) == COUNTRY_CANADA and shipping_method == SHIPPING_UPS:
             return SHIPPING_UPS
         return SHIPPING_PRIORITY
 
@@ -334,7 +363,7 @@ class OrderService:
         # separately, on top of the combined total — see update_order_totals
         # and the equivalent inline logic in Order/views.py's
         # createPendingOrder/createPendingOrderGuest).
-        if country != "United States":
+        if normalize_country(country) != COUNTRY_US:
             return Decimal('0')
         return money(max(Decimal(str(sub_total)) * Decimal('0.15'), Decimal('9')))
 
@@ -346,6 +375,31 @@ class OrderService:
             elif order.coupon_used.shipping_discount_type == 'Amount':
                 return money(min(shipping_cost, order.coupon_used.shipping_discount_amount))
         return Decimal('0')
+
+    @staticmethod
+    def compute_checkout_totals(order, country, shipping_method):
+        """
+        The money lines of a saved order, computed from its attached pairs.
+        The single source for create_pending (auth + guest) AND for the
+        server-side re-check in confirm_payment, so the two can never drift.
+        `country` is the shipping ADDRESS country (see normalize_country).
+        Returns a dict of Decimals: sub_total, shipping_cost, shipping_discount,
+        customs_fee, total_amount.
+        """
+        sub_total = OrderService.calculate_sub_total(order)
+        pairs = OrderService.complete_sets_for_order(order).count()
+        gross_shipping = OrderService.calculate_shipping_cost(
+            country, float(sub_total), shipping_method, pairs)
+        shipping_discount = OrderService.calculate_shipping_discount(order, gross_shipping)
+        shipping_cost = money(max(Decimal('0'), gross_shipping - shipping_discount))
+        customs_fee = OrderService.calculate_customs_fee(country, sub_total)
+        return {
+            'sub_total': sub_total,
+            'shipping_cost': shipping_cost,
+            'shipping_discount': shipping_discount,
+            'customs_fee': customs_fee,
+            'total_amount': money(sub_total + shipping_cost + customs_fee),
+        }
 
     @staticmethod
     def update_order_totals(order):
