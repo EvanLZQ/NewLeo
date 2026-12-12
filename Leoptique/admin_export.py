@@ -10,6 +10,7 @@ filtered rows if the user clicked "Select all X items") to an .xlsx file
 and returns it as a download.
 """
 import json
+import re
 from datetime import date, datetime, time
 from decimal import Decimal
 
@@ -25,6 +26,7 @@ from django.db.models import (
     OneToOneField,
     TimeField,
 )
+from django.core.exceptions import PermissionDenied
 from django.http import HttpResponse
 
 
@@ -90,6 +92,50 @@ def _serialize_value(field, instance):
 
 # Sensitive field names skipped in the export, regardless of model.
 _SENSITIVE_FIELDS = {"password"}
+# ...and any field whose name contains one of these.
+_SENSITIVE_PARTS = ("password", "token", "secret", "session_key", "session_data", "hash")
+
+# Models that are never exportable (credentials / sessions), even by a
+# superuser: "app_label.model_name".
+_EXPORT_DENIED_MODELS = {
+    "sessions.session",
+    "customer.passwordresetcode",
+    "admin.logentry",
+    "authtoken.token",
+}
+_EXPORT_DENIED_APPS = {"oauth2_provider", "social_django", "sessions"}
+
+# A cell that a spreadsheet would read as a formula.
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+_PLAIN_NUMBER = re.compile(r"^[+-]?\d+(\.\d+)?$")
+
+
+def _safe_cell(value):
+    """Neutralise CSV/Excel formula injection: text starting with = + - @ tab
+    or CR gets a leading apostrophe so Excel shows it as text. Plain numbers
+    (-5, +3.50) stay as they are."""
+    if isinstance(value, str) and value.startswith(_FORMULA_START) \
+            and not _PLAIN_NUMBER.match(value):
+        return "'" + value
+    return value
+
+
+def _is_sensitive_field(field):
+    name = field.name.lower()
+    return name in _SENSITIVE_FIELDS or any(part in name for part in _SENSITIVE_PARTS)
+
+
+def _export_allowed(modeladmin, request, model):
+    """Superusers, or staff who may CHANGE this model (view-only roles can
+    read a list but not take the whole table away). Credential and session
+    models are excluded for everyone."""
+    opts = model._meta
+    if opts.app_label in _EXPORT_DENIED_APPS or \
+            f"{opts.app_label}.{opts.model_name}" in _EXPORT_DENIED_MODELS:
+        return False
+    user = request.user
+    return bool(user.is_active and user.is_staff and (
+        user.is_superuser or modeladmin.has_change_permission(request)))
 
 
 @admin.action(description="导出所选项为 Excel (.xlsx)")
@@ -102,20 +148,22 @@ def export_as_xlsx(modeladmin, request, queryset):
 
     model = queryset.model
     opts = model._meta
+    if not _export_allowed(modeladmin, request, model):
+        raise PermissionDenied("You may not export this data.")
 
     # Build column list: concrete fields + M2Ms, skipping sensitive fields
     fields = [
         f for f in list(opts.fields) + list(opts.many_to_many)
-        if f.name not in _SENSITIVE_FIELDS
+        if not _is_sensitive_field(f)
     ]
 
     # Pre-fetch FKs and M2Ms to avoid N+1 queries during serialization
     fk_names = [
         f.name for f in opts.fields
         if isinstance(f, (ForeignKey, OneToOneField))
-        and f.name not in _SENSITIVE_FIELDS
+        and not _is_sensitive_field(f)
     ]
-    m2m_names = [f.name for f in opts.many_to_many]
+    m2m_names = [f.name for f in fields if isinstance(f, ManyToManyField)]
     if fk_names:
         queryset = queryset.select_related(*fk_names)
     if m2m_names:
@@ -125,15 +173,15 @@ def export_as_xlsx(modeladmin, request, queryset):
     wb = Workbook()
     ws = wb.active
     # Excel limits sheet titles to 31 chars
-    ws.title = (str(opts.verbose_name_plural) or opts.model_name)[:31]
+    ws.title = re.sub(r'[\\/*?:\[\]]', ' ', str(opts.verbose_name_plural) or opts.model_name)[:31]
 
     # Header row
     headers = [str(f.verbose_name).title() for f in fields]
-    ws.append(headers)
+    ws.append([_safe_cell(h) for h in headers])
 
     # Data rows
     for instance in queryset.iterator():
-        row = [_serialize_value(f, instance) for f in fields]
+        row = [_safe_cell(_serialize_value(f, instance)) for f in fields]
         ws.append(row)
 
     # Basic column widths for readability
