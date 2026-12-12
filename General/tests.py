@@ -284,3 +284,12 @@ class Dec8FAQTests(TestCase):
         titles = [f['title'] for f in data]
         self.assertIn("Do I need a valid prescription to order?", titles)
         self.assertIn("What is the Digital Relax lens for?", titles)
+
+
+class SitemapStaticPagesTests(TestCase):
+    def test_lowercase_faq_and_policy_pages_listed(self):
+        body = self.client.get('/api/general/sitemap.xml').content.decode()
+        for path in ('/faq', '/terms', '/privacy', '/return-policy',
+                     '/shipping-policy', '/intellectual-property', '/pd-measure'):
+            self.assertIn(f'{path}</loc>', body)
+        self.assertNotIn('/FAQ</loc>', body)

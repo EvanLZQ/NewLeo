@@ -1,5 +1,6 @@
 from rest_framework.response import Response
-from rest_framework.decorators import api_view, permission_classes
+from rest_framework.decorators import api_view, permission_classes, throttle_classes
+from Leoptique.throttles import SubscribeThrottle
 from rest_framework.permissions import AllowAny
 from django.core.validators import validate_email
 from django.core.exceptions import ValidationError
@@ -39,16 +40,22 @@ def getPageImage(request):
 
 @api_view(['POST'])
 @permission_classes([AllowAny])
+@throttle_classes([SubscribeThrottle])
 def subscribe_newsletter(request):
     """
     Subscribe an email address to the newsletter.
     Returns the same 200 response whether the address is new or already subscribed
     to prevent email enumeration.
     """
-    email = request.data.get('email', '').strip().lower()
+    raw_email = request.data.get('email', '')
+    if not isinstance(raw_email, str):
+        return Response({'error': 'Please enter a valid email address.'}, status=400)
+    email = raw_email.strip().lower()
 
     if not email:
         return Response({'error': 'Email is required.'}, status=400)
+    if len(email) > 254:
+        return Response({'error': 'Please enter a valid email address.'}, status=400)
 
     try:
         validate_email(email)
@@ -72,7 +79,7 @@ def subscribe_newsletter(request):
             send_newsletter_confirmation(email)
         except Exception:
             import logging
-            logging.getLogger(__name__).exception('Failed to send newsletter confirmation to %s', email)
+            logging.getLogger(__name__).exception('Failed to send newsletter confirmation')
 
     return Response({'message': 'Thank you for subscribing!'}, status=200)
 
@@ -106,12 +113,18 @@ SITEMAP_STATIC_PATHS = [
     ('/', 'daily', '1.0'),
     ('/products', 'daily', '0.9'),
     ('/blogs', 'weekly', '0.6'),
-    ('/FAQ', 'monthly', '0.5'),
+    ('/faq', 'monthly', '0.5'),
     ('/why_choose_us', 'monthly', '0.4'),
     ('/our_story', 'monthly', '0.4'),
     ('/contact', 'monthly', '0.4'),
     ('/ourLens', 'monthly', '0.4'),
     ('/prescription_guide', 'monthly', '0.5'),
+    ('/terms', 'yearly', '0.3'),
+    ('/privacy', 'yearly', '0.3'),
+    ('/return-policy', 'yearly', '0.3'),
+    ('/shipping-policy', 'yearly', '0.3'),
+    ('/intellectual-property', 'yearly', '0.3'),
+    ('/pd-measure', 'monthly', '0.5'),
     ('/face-shape-quiz', 'monthly', '0.7'),
     ('/face-shape/oval', 'monthly', '0.7'),
     ('/face-shape/round', 'monthly', '0.7'),
@@ -174,6 +187,12 @@ def sitemap_xml(request):
 CONTACT_MAX_PER_HOUR = 5
 
 
+def _text(value):
+    """Client-supplied string, or '' for anything that is not one (a number or
+    list in a JSON body used to blow up .strip() with an HTTP 500)."""
+    return value.strip() if isinstance(value, str) else ''
+
+
 @api_view(['POST'])
 @permission_classes([AllowAny])
 def contact_us(request):
@@ -187,10 +206,10 @@ def contact_us(request):
     from Customer.models import CustomerMessage
     from Leoptique.client_ip import get_client_ip
 
-    name = (request.data.get('name') or '').strip()[:100]
-    email = (request.data.get('email') or '').strip().lower()
-    order_number = (request.data.get('order_number') or '').strip()[:40]
-    message = (request.data.get('message') or '').strip()
+    name = _text(request.data.get('name'))[:100]
+    email = _text(request.data.get('email')).lower()
+    order_number = _text(request.data.get('order_number'))[:40]
+    message = _text(request.data.get('message'))
 
     if not email or not message:
         return Response({'error': 'Email and message are required.'}, status=400)
@@ -228,6 +247,6 @@ def contact_us(request):
             ).send()
         except Exception:
             import logging
-            logging.getLogger(__name__).exception('Failed to email contact message from %s', email)
+            logging.getLogger(__name__).exception('Failed to email contact message')
 
     return Response({'message': "Thanks! We've received your message and will reply by email."}, status=201)

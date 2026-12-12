@@ -11,6 +11,20 @@ from .models import ProductInfo
 from .serializer import *
 
 
+# Largest page a client may ask for with ?number= (the storefront asks for 30).
+MAX_PAGE_SIZE = 100
+
+
+def _page_size(raw, default):
+    try:
+        size = int(raw)
+    except (TypeError, ValueError):
+        return default
+    if size <= 0:
+        return default
+    return min(size, MAX_PAGE_SIZE)
+
+
 @api_view(['GET'])
 def getProducts(request):
     products = (
@@ -20,12 +34,7 @@ def getProducts(request):
         # 外键
         .select_related('supplier')
         # 一对多 / 多对多
-        .prefetch_related(
-            'productInstance__color_img',     # 实例的颜色图
-            'productInstance__productImage',  # 实例下的所有图片
-            'productReview',                  # 产品评论
-            'productTag'                      # 产品标签 (M2M)
-        )
+        .prefetch_related(*storefront_prefetches())
         .distinct()
     )
     serializer = ProductSerializer(products, many=True)
@@ -46,13 +55,11 @@ def getPageProducts(request):
         # select_related：用于一对一/多对一关系（例如 supplier），避免 N+1 查询
         .select_related('supplier')
         # prefetch_related：用于一对多/多对多关系，提前把相关数据取出来，避免序列化时反复查数据库
-        .prefetch_related(
-            'productInstance__color_img',     # ProductInstance → ProductColorImg
-            'productInstance__productImage',  # ProductInstance → ProductImage
-            'productReview',                  # ProductInfo → ProductReview
-            'productTag'                      # ProductInfo → ProductTag (M2M)
-        )
+        .prefetch_related(*storefront_prefetches())
         .distinct()  # 防止因多对多或连接关系导致重复数据
+        # DISTINCT without an ORDER BY returns rows in no defined order, so
+        # page 2 could repeat or skip products. id is the stable default.
+        .order_by('id')
     )
 
     # 按需排除某个型号
@@ -60,13 +67,7 @@ def getPageProducts(request):
         products = products.exclude(model_number=exclude)
 
     # 获取分页大小（默认 8 个产品）
-    number_of_page = request.GET.get('number', 8)
-    try:
-        number_of_page = int(number_of_page)
-        if number_of_page <= 0:
-            number_of_page = 8
-    except ValueError:
-        number_of_page = 8
+    number_of_page = _page_size(request.GET.get('number', 8), 8)
 
     # Home-page shelves: ?ordering=newest (most recently added first) or
     # ?ordering=random. With ?fallback=random, a tag nobody has been
@@ -163,12 +164,7 @@ def filterProduct(request):
             Q(productInstance__isnull=False) & Q(productInstance__online=True)
         )
         .select_related('supplier')
-        .prefetch_related(
-            'productInstance__color_img',
-            'productInstance__productImage',
-            'productReview',
-            'productTag'
-        )
+        .prefetch_related(*storefront_prefetches())
         .distinct()
     )
 
@@ -270,16 +266,13 @@ def filterProduct(request):
         products = products.order_by('-price', 'id')
     elif sort == 'newest':
         products = products.order_by('-created_at', '-id')
-    # Unknown or absent sort: preserve default DB order (no change)
+    else:
+        # Unknown or absent sort: DISTINCT has no inherent order, so pin one
+        # (otherwise pagination can repeat or skip rows between pages).
+        products = products.order_by('id')
 
     # Pagination
-    number_of_page = request.GET.get('number', 30)
-    try:
-        number_of_page = int(number_of_page)
-        if number_of_page <= 0:
-            number_of_page = 30
-    except ValueError:
-        number_of_page = 30
+    number_of_page = _page_size(request.GET.get('number', 30), 30)
 
     paginator = Paginator(products, number_of_page)
 
@@ -345,7 +338,8 @@ def getSearchProducts(request):
         products = ProductInfo.objects.filter(
             Q(productInstance__isnull=False) & Q(productInstance__online=True)).distinct()
         products = products.filter(
-            Q(model_number__icontains=search_term) | Q(name__icontains=search_term))[:6]
+            Q(model_number__icontains=search_term) | Q(name__icontains=search_term)
+        ).order_by('id').prefetch_related(*storefront_prefetches())[:6]
         serializer = ProductSerializer(products, many=True)
         return Response(serializer.data)
     else:

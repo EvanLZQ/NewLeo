@@ -57,4 +57,21 @@ def create_with_cap(request, serializer, **save_kwargs):
     with transaction.atomic():
         if user is not None and user.is_authenticated:
             get_user_model().objects.select_for_update().filter(pk=user.pk).first()
+        else:
+            _lock_guest(request)
         return _do()
+
+
+def _lock_guest(request):
+    """Serialise a signed-out browser's creates (there is no row to lock):
+    a transaction-scoped Postgres advisory lock on its guest token. Other
+    databases (SQLite in a dev setup) have no such lock and skip it."""
+    from django.db import connection
+    from Order.ownership import get_guest_tokens
+    if connection.vendor != 'postgresql':
+        return
+    tokens = sorted(get_guest_tokens(request))
+    if not tokens:
+        return
+    with connection.cursor() as cursor:
+        cursor.execute('SELECT pg_advisory_xact_lock(hashtext(%s))', ['rx:' + tokens[0]])

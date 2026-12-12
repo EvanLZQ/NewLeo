@@ -13,3 +13,22 @@ app/*/*/*/__pycache__/
 .env/
 .venv/
 venv/
+# Secrets and runtime data must never be baked into an image (P3-12).
+# The existing ".env/" line above only matches a DIRECTORY named .env; the
+# env FILE is protected by these. (The compose "env_file:" reads it from the
+# host at run time, it does not need to be inside the image.)
+.env
+.env.*
+*.env
+# Uploaded / private files live in docker volumes, not in the image.
+/media
+/private_media
+# Database dumps
+*.sql
+backup_*.sql
+# Misc
+**/__pycache__
+*.pyc
+.github
+.vscode
+.DS_Store

@@ -117,6 +117,28 @@ class OrderInfoAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
     inlines = [CompleteSetInline, OrderStatusEventInline]
     actions = ['send_review_invite_now']
 
+    def get_queryset(self, request):
+        """The order LIST hides UNPAID rows by default: they are checkout
+        attempts (a customer opened the payment step, then left), not orders,
+        and they used to sit among real ones looking like PROCESSING orders.
+        They are one click away (filter 支付状态 = Unpaid) and always found by
+        search. Direct links to a single order are not affected."""
+        qs = super().get_queryset(request)
+        match = getattr(request, 'resolver_match', None)
+        if match is None or not match.url_name.endswith('_changelist'):
+            return qs
+        if request.GET.get('payment_status__exact') or request.GET.get('q'):
+            return qs
+        return qs.exclude(payment_status='UNPAID')
+
+    def changelist_view(self, request, extra_context=None):
+        if not request.GET.get('payment_status__exact') and not request.GET.get('q'):
+            messages.info(
+                request,
+                '未付款（UNPAID）的结账记录已默认隐藏——它们是顾客打开付款页后离开的尝试，不是订单。'
+                '需要查看请在右侧筛选「payment status → Unpaid」，或直接搜索订单号。')
+        return super().changelist_view(request, extra_context)
+
     readonly_fields = _AMOUNT_READONLY + ('order_number', 'paypal_order_id', 'created_at', 'updated_at')
 
     fieldsets = [

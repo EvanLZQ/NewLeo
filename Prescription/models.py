@@ -61,6 +61,10 @@ class PrescriptionInfo(models.Model):
     class Meta:
         verbose_name = 'Prescription'
         verbose_name_plural = 'Prescriptions'
+        # Newest first, and a stable order for anything that lists or pages
+        # (the storefront already sorts this way client-side). Meta options
+        # only: no database change.
+        ordering = ['-created_at', '-id']
 
 
 class PrescriptionPrism(models.Model):

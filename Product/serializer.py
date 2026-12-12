@@ -1,4 +1,5 @@
 from django.conf import settings
+from django.db.models import Prefetch
 from rest_framework import serializers
 from .models import *
 from .highlights import normalize_highlights
@@ -6,7 +7,7 @@ from .highlights import normalize_highlights
 __all__ = ['ProductSerializer', 'ProductInstanceSerializer',
            'ProductImageSerializer', 'ProductReviewSerializer', 'ProductPromotionSerializer',
            'TargetInstanceSerializer', 'SKUtoModelSerializer',
-           'TryOnFrameSerializer', 'first_tryon_url']
+           'TryOnFrameSerializer', 'first_tryon_url', 'storefront_prefetches']
 
 
 def first_tryon_url(instance):
@@ -56,8 +57,32 @@ class ProductReviewSerializer(serializers.ModelSerializer):
 
 def approved_reviews(product):
     """Only moderator-approved reviews are ever public."""
+    cached = getattr(product, '_approved_reviews', None)
+    if cached is not None:  # filled by storefront_prefetches()
+        return cached
     return (product.productReview.filter(status=ProductReview.STATUS_APPROVED)
             .select_related('order_item__frame').order_by('-created_at'))
+
+
+def storefront_prefetches():
+    """Prefetch list for any queryset of ProductInfo that goes through
+    ProductSerializer (listing, filter, search).
+
+    The serializer used to call `obj.productInstance.filter(online=True)` and
+    `productReview.filter(...)`; a .filter() on a prefetched relation ignores
+    the prefetch and issues a fresh query per product (about 7 per product).
+    These Prefetch objects already carry the online / approved filters and
+    store the rows under private attributes the serializer reads."""
+    instances = (ProductInstance.objects.filter(online=True).order_by('id')
+                 .select_related('color_img')
+                 .prefetch_related('productImage', 'productPromotion'))
+    reviews = (ProductReview.objects.filter(status=ProductReview.STATUS_APPROVED)
+               .select_related('order_item__frame').order_by('-created_at'))
+    return [
+        Prefetch('productInstance', queryset=instances, to_attr='_online_instances'),
+        Prefetch('productReview', queryset=reviews, to_attr='_approved_reviews'),
+        'productTag',
+    ]
 
 
 class ProductPromotionSerializer(serializers.ModelSerializer):
@@ -198,12 +223,17 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
 
 
 class ProductTagSerializer(serializers.ModelSerializer):
+    # Never output (it was always popped), and serializing it cost one query
+    # per tag per product, so skip building it at all.
+    _NOT_OUTPUT = ('created_at', 'updated_at', 'id', 'product')
+
     def to_representation(self, obj):
-        rep = super().to_representation(obj)
-        rep.pop('created_at', None)
-        rep.pop('updated_at', None)
-        rep.pop('id', None)
-        rep.pop('product', None)
+        rep = {}
+        for field in self._readable_fields:
+            if field.field_name in self._NOT_OUTPUT:
+                continue
+            value = field.get_attribute(obj)
+            rep[field.field_name] = None if value is None else field.to_representation(value)
         return rep
 
     class Meta:
@@ -234,7 +264,12 @@ class ProductSerializer(serializers.ModelSerializer):
     productTag = ProductTagSerializer(many=True)
 
     def get_productInstance(self, obj):
-        instances = obj.productInstance.filter(online=True)
+        instances = getattr(obj, '_online_instances', None)
+        if instances is None:  # not prefetched (single-product views)
+            instances = obj.productInstance.filter(online=True)
+        else:
+            for instance in instances:  # the serializer reads instance.product
+                instance.product = obj
         serializer = ProductInstanceSerializer(instances, many=True)
         return serializer.data
 

@@ -414,4 +414,4 @@ def finalize_paid_order(order):
     except Exception as exc:
         logger.exception(
             'Failed to send order confirmation email for order %s', order.order_number)
-        return False, str(exc)
+        return False, 'The confirmation e-mail could not be sent.'

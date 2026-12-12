@@ -212,7 +212,10 @@ class IndexMenuTests(TestCase):
             "1.74": ("MR-174", "32.0"),
         }
         for power, index_value in cases:
-            options, _rx = self._menu(sph_r=power)
+            options, rx = self._menu(sph_r=power)
+            # 13 cases would pass the 9-saved-prescriptions cap, so drop the
+            # Rx each case saved (the cap itself is not what is under test).
+            rx.delete()
             winner = self._recommended(options)
             self.assertEqual(
                 winner["metadata"]["index_value"], index_value,

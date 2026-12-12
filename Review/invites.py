@@ -210,5 +210,5 @@ def send_invite_for_order(order, *, delivered_at=None, dry_run=False):
         status=ReviewInvite.STATUS_SENT, token_hash=hash_token(raw), sent_at=timezone.now(),
         attempts=invite.attempts + 1, last_error='', claimed_at=None, delivered_at=delivered_at,
         updated_at=timezone.now())
-    logger.info('Review invite sent for order %s to %s', order.order_number, invite.email)
+    logger.info('Review invite sent for order %s', order.order_number)
     return 'sent'

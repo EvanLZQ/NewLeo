@@ -36,10 +36,28 @@ DEBUG = os.environ.get('DEBUG', 'False') == 'True'
 ALLOWED_HOSTS = ['localhost', '127.0.0.1',
                  'admin.eyelovewear.com', 'www.eyelovewear.com', 'eyelovewear.com']
 
-X_FRAME_OPTIONS = 'SAMEORIGIN'
+# DENY everywhere except /admin/, which Leoptique.middleware.AdminFrameOptionsMiddleware
+# keeps SAMEORIGIN: jazzmin's related-object modals ("related_modal_active")
+# are same-origin iframes of admin pages, and DENY would break them.
+X_FRAME_OPTIONS = 'DENY'
 
-CSRF_TRUSTED_ORIGINS = [
-    'http://eyelovewear.com', 'https://eyelovewear.com', 'https://www.eyelovewear.com', 'https://admin.eyelovewear.com', 'https://localhost:5173']
+
+def _csv_env(name):
+    return [item.strip() for item in os.environ.get(name, '').split(',') if item.strip()]
+
+
+# Origins the browser may call the API from (CORS) and POST from (CSRF).
+# Production serves the storefront on www/apex and the admin on admin.*;
+# nothing else, and https only. A local dev server (https://localhost:5173)
+# is trusted only when DEBUG is on. Anything else (a staging host, ...) goes
+# in the .env as comma-separated lists: CORS_EXTRA_ORIGINS and
+# CSRF_EXTRA_ORIGINS (the CSRF list also gets every CORS origin).
+_SITE_ORIGINS = [
+    'https://www.eyelovewear.com',
+    'https://eyelovewear.com',
+    'https://admin.eyelovewear.com',
+]
+_DEV_ORIGINS = ['https://localhost:5173', 'http://localhost:5173'] if DEBUG else []
 
 USE_X_FORWARDED_HOST = True
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
@@ -63,15 +81,11 @@ CSRF_COOKIE_SAMESITE = "None"
 CSRF_COOKIE_SECURE = True
 
 CORS_ALLOW_CREDENTIALS = True
-CORS_ALLOWED_ORIGINS = [
-    "https://localhost:5173",
-    "https://www.eyelovewear.com",
-    "https://admin.eyelovewear.com",
-    "https://eyelovewear.com",
-]
-CORS_ALLOWED_ORIGIN_REGEXES = [
-    r"^https://.*\.eyelovewear\.com$",
-]
+CORS_ALLOWED_ORIGINS = _SITE_ORIGINS + _DEV_ORIGINS + _csv_env('CORS_EXTRA_ORIGINS')
+# No wildcard-subdomain regex: any subdomain that is not listed above (a
+# forgotten or taken-over host) must not be able to make credentialed calls.
+CORS_ALLOWED_ORIGIN_REGEXES = []
+CSRF_TRUSTED_ORIGINS = CORS_ALLOWED_ORIGINS + _csv_env('CSRF_EXTRA_ORIGINS')
 CORS_ALLOW_HEADERS = list(default_headers) + [
     "x-csrftoken",
     "x-csrftoken".upper(),
@@ -139,6 +153,8 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    # Must stay right after XFrameOptionsMiddleware (see its docstring).
+    "Leoptique.middleware.AdminFrameOptionsMiddleware",
 ]
 
 GOOGLE_OAUTH_CLIENT_ID = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
@@ -315,13 +331,45 @@ TINYMCE_EXTRA_MEDIA = {
 }
 
 
+def _rate(scope, default):
+    """Throttle rate for `scope`, e.g. '10/hour'. Override with the env var
+    THROTTLE_RATE_<SCOPE> (THROTTLE_RATE_COUPON_BURST=30/min); 'off' disables
+    that one limit."""
+    value = (os.environ.get('THROTTLE_RATE_' + scope.upper(), '') or default).strip()
+    return None if value.lower() in ('off', 'none', '0') else value
+
+
+# Why production showed DEFAULT_THROTTLE_RATES = None: DRF's default is
+# {'user': None, 'anon': None} and the only throttle in use (avatar upload)
+# carried its own rate, so no scoped rate was ever configured. These are
+# per client IP (signed-in users: per account) and sized for real customers;
+# confirm_payment / attach_paypal_order are intentionally not limited.
+THROTTLE_RATES = {
+    'register': _rate('register', '10/hour'),
+    'subscribe': _rate('subscribe', '10/hour'),
+    'coupon_burst': _rate('coupon_burst', '10/min'),
+    'coupon_day': _rate('coupon_day', '100/day'),
+    'guest_prescription': _rate('guest_prescription', '30/hour'),
+    'create_pending': _rate('create_pending', '60/hour'),
+    'completeset_create': _rate('completeset_create', '300/hour'),
+}
+
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
         'rest_framework.authentication.SessionAuthentication',
         'oauth2_provider.contrib.rest_framework.OAuth2Authentication',
         'drf_social_oauth2.authentication.SocialAuthentication',
-        'Leoptique.authentication.AccessTokenAuthentication'
+        # Leoptique.authentication.AccessTokenAuthentication (cookie / Bearer
+        # token) was removed from the defaults (audit P2-5): the storefront
+        # uses the Django session only, and a cookie-borne token skipped
+        # CSRF checks. See Leoptique/authentication.py.
     ],
+    'DEFAULT_THROTTLE_RATES': THROTTLE_RATES,
+    # Exactly one proxy (nginx) appends to X-Forwarded-For; keep in step with
+    # Leoptique.client_ip.get_client_ip. Only correct while port 8000 is not
+    # reachable directly (DJANGO_PUBLISH_BIND=127.0.0.1), see deploy notes.
+    'NUM_PROXIES': int(os.environ.get('NUM_PROXIES', '1')),
+    'EXCEPTION_HANDLER': 'Leoptique.exceptions.api_exception_handler',
 }
 
 AUTHENTICATION_BACKENDS = {
@@ -399,4 +447,37 @@ CACHES = {
         'BACKEND': 'django.core.cache.backends.db.DatabaseCache',
         'LOCATION': 'django_cache_table',
     }
+}
+
+
+# ── Logging ──────────────────────────────────────────────────────────────────
+# Everything to stderr (gunicorn -> docker logs). ERROR records of Django's
+# request logger (unhandled 500s) and of "elw.errors" (our API exception
+# handler) are also emailed to ADMINS (ADMIN_ALERT_EMAILS), without the request
+# (no cookies or customer data), at most 5 mails a minute per process.
+# Optional error tracking such as Sentry is not wired in (no new dependency).
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'filters': {
+        'require_debug_false': {'()': 'django.utils.log.RequireDebugFalse'},
+        'mail_flood_guard': {'()': 'Leoptique.logging_utils.MaxPerMinuteFilter', 'limit': 5},
+    },
+    'formatters': {
+        'plain': {'format': '%(asctime)s %(levelname)s %(name)s: %(message)s'},
+    },
+    'handlers': {
+        'console': {'class': 'logging.StreamHandler', 'formatter': 'plain'},
+        'mail_admins': {
+            'level': 'ERROR',
+            'class': 'Leoptique.logging_utils.NoRequestAdminEmailHandler',
+            'filters': ['require_debug_false', 'mail_flood_guard'],
+            'include_html': False,
+        },
+    },
+    'root': {'handlers': ['console'], 'level': 'INFO'},
+    'loggers': {
+        'django': {'handlers': ['console', 'mail_admins'], 'level': 'INFO', 'propagate': False},
+        'elw.errors': {'handlers': ['console', 'mail_admins'], 'level': 'INFO', 'propagate': False},
+    },
 }
