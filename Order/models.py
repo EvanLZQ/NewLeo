@@ -22,8 +22,10 @@ class OrderInfo(models.Model):
                                     choices=[('NULL', 'Null'), ('PROCESSING', 'Processing'), ('SHIPPED', 'Shipped'),
                                              ('DELIVERED', 'Delivered'), ('COMPLETE', 'Complete'), ('CANCELED', 'Canceled'), ('REFUND', 'Refund')], default='PROCESSING')
     refound_status = models.CharField(max_length=20, blank=True)
+    # max_digits 8 (was 5 = $999.99 cap): a refund or shipping charge above
+    # that used to abort the save with a DataError.
     refound_amount = models.DecimalField(
-        max_digits=5, decimal_places=2, blank=True)
+        max_digits=8, decimal_places=2, blank=True)
     payment_status = models.CharField(max_length=50, db_index=True,
                                       choices=[('UNPAID', 'Unpaid'), ('PAID', 'Paid'), ('PROCESSING', 'Processing'), ('NULL', 'Null')], default='UNPAID')
     payment_type = models.CharField(max_length=20, null=True)
@@ -38,7 +40,7 @@ class OrderInfo(models.Model):
     shipping_company = models.CharField(max_length=50, blank=True)
     tracking_number = models.CharField(max_length=50, blank=True)
     shipping_cost = models.DecimalField(
-        max_digits=5, decimal_places=2, blank=True)
+        max_digits=8, decimal_places=2, blank=True)
     # US-only import/customs surcharge — 15% of sub_total, $9 minimum (see
     # OrderService.calculate_customs_fee). max_digits=6 (not 5, like
     # shipping_cost) because 15% of a large sub_total can exceed $999.99.
@@ -88,6 +90,14 @@ class OrderInfo(models.Model):
         db_table = 'OrderInfo'
         verbose_name = 'Order'
         verbose_name_plural = 'Orders'
+        constraints = [
+            # Customers, PayPal binding (custom_id / invoice_id), the webhook
+            # and order tracking all identify an order by its number. A blank
+            # number (legacy / hand-made rows) is exempt.
+            models.UniqueConstraint(
+                fields=['order_number'], condition=~models.Q(order_number=''),
+                name='uniq_orderinfo_order_number'),
+        ]
 
 
 class OrderImage(models.Model):
