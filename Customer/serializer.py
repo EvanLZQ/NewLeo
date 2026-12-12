@@ -126,6 +126,14 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
         set_data = validated_data.pop('eyeglasses_set', [])
         request = self.context.get('request')
 
+        # A PATCH that does not mention eyeglasses_set must leave the cart
+        # alone (it used to empty it). Only an explicit list replaces it.
+        if 'eyeglasses_set' not in getattr(self, 'initial_data', {'eyeglasses_set': None}):
+            for attr, value in validated_data.items():
+                setattr(instance, attr, value)
+            instance.save()
+            return instance
+
         # Security fix 2026-11-11: only items the caller already owns (in this
         # cart, on their own order, or created by them / this session and
         # not yet on an order) may be put in the cart. The old rule accepted

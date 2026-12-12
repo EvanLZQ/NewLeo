@@ -2,12 +2,15 @@ from django.shortcuts import get_object_or_404
 from django.contrib.auth import authenticate, login, logout
 from rest_framework.response import Response
 from django.contrib.auth import get_user_model
-from rest_framework.decorators import api_view, permission_classes, authentication_classes, parser_classes
+from rest_framework.decorators import (
+    api_view, permission_classes, authentication_classes, parser_classes, throttle_classes)
+from rest_framework.throttling import UserRateThrottle
 from rest_framework.permissions import IsAuthenticated
 from General.models import Coupon, Address
 from General.serializer import CustomerCouponSerializer, ImageSerializer, AddressSerializer
 from rest_framework.parsers import MultiPartParser
 from django.conf import settings
+from django.db import transaction
 from Prescription.models import PrescriptionInfo
 from Prescription.serializer import PrescriptionSerializer
 from .serializer import *
@@ -166,6 +169,25 @@ def createShoppingCart(request):
     return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
+def _id_list(value):
+    """[1, "2"] -> [1, 2]; missing -> []; anything that is not a list of ids -> None."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        return None
+    ids = []
+    for item in value:
+        if isinstance(item, bool):
+            return None
+        if isinstance(item, int):
+            ids.append(item)
+        elif isinstance(item, str) and item.isdigit():
+            ids.append(int(item))
+        else:
+            return None
+    return ids
+
+
 @api_view(['PATCH'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
@@ -174,6 +196,31 @@ def updateShoppingCart(request, cart_id):
         return Response({'error': 'Shopping cart not found'}, status=status.HTTP_404_NOT_FOUND)
 
     shopping_cart = ShoppingCart.objects.get(id=cart_id)
+
+    # Incremental edits (current frontend): {"add_set_ids": [..]} and/or
+    # {"remove_set_ids": [..]}. They touch only the ids named, so a stale tab,
+    # a second tab or two overlapping adds can no longer wipe items the client
+    # did not know about. The legacy whole-cart `eyeglasses_set` overwrite
+    # below stays as it was for the bundle still in customers' browsers.
+    if 'add_set_ids' in request.data or 'remove_set_ids' in request.data:
+        add_ids = _id_list(request.data.get('add_set_ids'))
+        remove_ids = _id_list(request.data.get('remove_set_ids'))
+        if add_ids is None or remove_ids is None:
+            return Response({'error': 'add_set_ids / remove_set_ids must be lists of ids'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        from Order.ownership import owned_complete_sets
+        from Order.models import CompleteSet
+        with transaction.atomic():
+            ShoppingCart.objects.select_for_update().get(pk=shopping_cart.pk)
+            if add_ids:
+                # Only items this caller owns that are not on an order.
+                allowed = owned_complete_sets(request).filter(
+                    id__in=add_ids, order__isnull=True).values_list('id', flat=True)
+                shopping_cart.eyeglasses_set.add(*CompleteSet.objects.filter(id__in=list(allowed)))
+            if remove_ids:
+                shopping_cart.eyeglasses_set.remove(*remove_ids)
+        return Response(ShoppingCartSerializer(shopping_cart).data, status=status.HTTP_200_OK)
+
     serializer = ShoppingCartSerializer(
         instance=shopping_cart, data=request.data, partial=True, context={'request': request})
 
@@ -451,15 +498,76 @@ def getCustomerCoupon(request):
     return Response(serializer.data)
 
 
+AVATAR_MAX_BYTES = 2 * 1024 * 1024          # raw upload
+AVATAR_MAX_PIXELS = 24_000_000              # decompression-bomb guard (before decoding)
+AVATAR_MAX_EDGE = 512                       # stored size
+
+
+class AvatarUploadThrottle(UserRateThrottle):
+    scope = 'avatar_upload'
+    rate = '20/hour'
+
+
+def _reencode_avatar(upload):
+    """Validate an uploaded picture with Pillow and return (ContentFile, ext).
+    The stored file is a fresh, EXIF-stripped, downscaled re-encode, never the
+    client's bytes. Raises ValueError with a user-safe message."""
+    from io import BytesIO
+    from django.core.files.base import ContentFile
+    from PIL import Image, ImageOps, UnidentifiedImageError
+
+    if upload.size > AVATAR_MAX_BYTES:
+        raise ValueError('Image is too large (2 MB max).')
+    try:
+        probe = Image.open(upload)
+        if probe.format not in ('JPEG', 'PNG', 'WEBP', 'GIF'):
+            raise ValueError('Please upload a JPEG, PNG, WebP or GIF image.')
+        width, height = probe.size
+        if width * height > AVATAR_MAX_PIXELS:
+            raise ValueError('Image dimensions are too large.')
+        probe.verify()                      # structural check; the file must be reopened
+        upload.seek(0)
+        image = Image.open(upload)
+        image = ImageOps.exif_transpose(image)
+        image.thumbnail((AVATAR_MAX_EDGE, AVATAR_MAX_EDGE))
+        has_alpha = image.mode in ('RGBA', 'LA', 'P') and 'transparency' in image.info \
+            or image.mode in ('RGBA', 'LA')
+        out = BytesIO()
+        if has_alpha:
+            image.convert('RGBA').save(out, format='PNG', optimize=True)
+            ext = 'png'
+        else:
+            image.convert('RGB').save(out, format='JPEG', quality=88, optimize=True)
+            ext = 'jpg'
+    except ValueError:
+        raise
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError, SyntaxError):
+        raise ValueError('That file is not a valid image.')
+    return ContentFile(out.getvalue()), ext
+
+
 @api_view(['POST'])
+@authentication_classes([SessionAuthentication, AccessTokenAuthentication])
+@permission_classes([IsAuthenticated])
 @parser_classes([MultiPartParser])
+@throttle_classes([AvatarUploadThrottle])
 def uploadCustomerAvatar(request):
-    serializer = ImageSerializer(data=request.data)
-    if serializer.is_valid():
-        image_upload = serializer.save()
-        image_url = request.build_absolute_uri(image_upload.image.url)
-        return Response({'image_url': image_url}, status=201)
-    return Response(serializer.errors, status=400)
+    """Signed-in customers only. The client's `title` and file name are ignored;
+    the picture is validated, downscaled and re-encoded, then served from
+    MEDIA like before (response shape unchanged: {image_url})."""
+    upload = request.FILES.get('image')
+    if upload is None:
+        return Response({'image': ['No image was submitted.']}, status=400)
+    try:
+        content, ext = _reencode_avatar(upload)
+    except ValueError as exc:
+        return Response({'image': [str(exc)]}, status=400)
+    from General.models import ImageUpload
+    record = ImageUpload(title=('avatar user %s' % request.user.pk)[:150])
+    record.image.save('u%s-%s.%s' % (request.user.pk, uuid.uuid4().hex, ext), content, save=False)
+    record.save()
+    image_url = request.build_absolute_uri(record.image.url)
+    return Response({'image_url': image_url}, status=201)
 
 
 @api_view(['POST'])
@@ -484,12 +592,8 @@ def updateCustomerPrescription(request, prescription_id):
     except PrescriptionInfo.DoesNotExist:
         return Response({'error': 'Prescription not found'}, status=status.HTTP_404_NOT_FOUND)
 
-    serializer = PrescriptionSerializer(
-        instance=prescription, data=request.data, partial=True)
-    if serializer.is_valid():
-        serializer.save()
-        return Response(serializer.data, status=200)
-    return Response(serializer.errors, status=400)
+    from Prescription.edits import patch_prescription
+    return patch_prescription(prescription, request.data)
 
 
 @api_view(['GET'])
