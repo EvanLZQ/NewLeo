@@ -824,3 +824,70 @@ class ReconcileCommandTests(_Base):
         self.assertIn('nothing to check', self.run_cmd('--apply'))
         self.assertIn('CAPTURED-UNPAID', self.run_cmd('--hours', '200', paypal=lambda pid: paypal_order(
             res.data['total_amount'], custom_id=res.data['order_number'])))
+
+
+# ── The re-derived total must agree with checkout for every kind of order ───
+
+class NoFalsePositiveReviewTests(_Base):
+    """confirm re-derives the total from the items. If that ever disagreed with
+    what create_pending charged, paying customers would land in manual review.
+    These pin the two to each other for the discount shapes the shop runs."""
+
+    def paid_normally(self, res):
+        done = self.confirm(res)
+        self.assertEqual(done.status_code, 200, done.data)
+        order = OrderInfo.objects.get(pk=res.data['order_id'])
+        self.assertEqual(order.payment_status, 'PAID')
+        self.assertFalse(order.needs_review, order.review_note)
+
+    def test_percentage_frame_coupon(self):
+        from General.models import Coupon
+        Coupon.objects.create(code='TEN', online=True, frame_discount_type='Percentage',
+                              frame_discount_amount=Decimal('10'))
+        self.paid_normally(self.pending(self.item('80.15'), coupon_code='TEN'))
+
+    def test_shipping_coupon_and_order_discount(self):
+        from General.models import Coupon
+        Coupon.objects.create(code='SHIP15', online=True, shipping_discount_type='Percentage',
+                              shipping_discount_amount=Decimal('15'),
+                              order_discount_type='Amount', order_discount_amount=Decimal('5'))
+        self.paid_normally(self.pending(self.item('40.00'), coupon_code='SHIP15'))
+
+    def test_bogo_two_pairs(self):
+        from Order.test_bogo import _bogo_promo
+        promo = _bogo_promo()
+        a, b = self.item('60.00'), self.item('45.00')
+        for cs in (a, b):
+            cs.frame.productPromotion.add(promo)
+        res = self.pending(a, b)
+        self.assertEqual(res.data['applied_discount'], 'bogo')
+        self.paid_normally(res)
+
+    def test_canadian_ups_free_over_threshold_with_two_pairs(self):
+        self.address = Address.objects.create(customer=self.user, **_address_fields(country='Canada'))
+        res = self.pending(self.item('50.00'), self.item('50.00'), shipping_method='UPS')
+        self.assertEqual(res.data['shipping_cost'], '0.00')
+        self.paid_normally(res)
+
+    def test_three_pairs_pay_shipping(self):
+        res = self.pending(self.item('50.00'), self.item('50.00'), self.item('50.00'))
+        self.assertEqual(res.data['shipping_cost'], '8.95')
+        self.paid_normally(res)
+
+    def test_guest_order(self):
+        client = APIClient()
+        client.defaults['HTTP_X_FORWARDED_PROTO'] = 'https'
+        frame = _frame('AF-NOFP-G', Decimal('80.10'))
+        cs = client.post('/api/order/createcompleteset', {
+            'frame': {'sku': frame.sku}, 'sub_total': '1.00'}, format='json').data['id']
+        client.post('/api/order/guest_cart', {'action': 'add', 'complete_set_id': cs}, format='json')
+        res = client.post('/api/order/create_pending_guest', {
+            'complete_set_ids': [cs], 'email': 'g@example.com',
+            'address_data': _address_fields(country='Canada'), 'shipping_method': 'UPS',
+            'country': 'Canada'}, format='json')
+        with mock.patch(FETCH, return_value=paypal_order(
+                res.data['total_amount'], custom_id=res.data['order_number'])):
+            done = client.post('/api/order/confirm_payment_guest', {
+                'order_id': res.data['order_id'], 'paypal_order_id': 'PP-NOFP'}, format='json')
+        self.assertEqual(done.status_code, 200, done.content)
+        self.assertEqual(OrderInfo.objects.get(pk=res.data['order_id']).payment_status, 'PAID')
