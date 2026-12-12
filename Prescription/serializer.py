@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from rest_framework import serializers
 
 from .models import *
@@ -5,7 +7,42 @@ from .models import *
 __all__ = ['PrescriptionSerializer', 'PrismSerializer', 'PrescriptionUploadSerializer']
 
 
+# Plausible optical ranges, deliberately wider than what the storefront form
+# offers today (sphere +-12, cylinder +-6 now but +-12 until recently, axis
+# 0-180, ADD 0.25-8, PD 40-90 split per eye, prism 0.5-5) so no Rx the site
+# could have saved becomes unsaveable; they only stop absurd values such as
+# axis 500 or PD 99999 (audit P2-10). Checked only for fields that are sent.
+RX_RANGES = {
+    'sphere_l': (-20, 20), 'sphere_r': (-20, 20),
+    'cylinder_l': (-12, 12), 'cylinder_r': (-12, 12),
+    'axis_l': (0, 180), 'axis_r': (0, 180),
+    'add_l': (0, 10), 'add_r': (0, 10),
+    'pd_l': (0, 100), 'pd_r': (0, 100),
+    'base_l': (0, 360), 'base_r': (0, 360),
+}
+PRISM_VALUE_RANGE = (0, 20)
+
+
+def _range_errors(values, ranges):
+    errors = {}
+    for field, (low, high) in ranges.items():
+        value = values.get(field)
+        if value is None:
+            continue
+        if not (Decimal(low) <= value <= Decimal(high)):
+            errors[field] = [f'Must be between {low} and {high}.']
+    return errors
+
+
 class PrismSerializer(serializers.ModelSerializer):
+    def validate(self, attrs):
+        errors = _range_errors(
+            attrs, {name: PRISM_VALUE_RANGE for name in _PRISM_WRITABLE_FIELDS
+                    if name.split('_')[1] == 'value'})
+        if errors:
+            raise serializers.ValidationError({'prism': errors})
+        return attrs
+
     class Meta:
         model = PrescriptionPrism
         fields = [
@@ -68,6 +105,22 @@ class PrescriptionSerializer(serializers.ModelSerializer):
             'created_at',
             'updated_at',
         ]
+
+    def validate(self, attrs):
+        errors = _range_errors(attrs, RX_RANGES)
+        if errors:
+            raise serializers.ValidationError(errors)
+        # Check the prism now, not after the prescription row is written.
+        prism = getattr(self, 'initial_data', {}).get('prism') if hasattr(
+            getattr(self, 'initial_data', None), 'get') else None
+        if prism:
+            if not isinstance(prism, dict):
+                raise serializers.ValidationError({'prism': ['Expected an object.']})
+            probe = PrismSerializer(data={key: prism.get(key) for key in _PRISM_WRITABLE_FIELDS})
+            probe.fields.pop('prescription', None)
+            if not probe.is_valid():
+                raise serializers.ValidationError({'prism': probe.errors})
+        return attrs
 
     def to_internal_value(self, data):
         if hasattr(data, "copy"):
