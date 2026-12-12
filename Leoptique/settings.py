@@ -358,6 +358,12 @@ PAYPAL_WEBHOOK_ID = os.environ.get('PAYPAL_WEBHOOK_ID', '')
 PAYPAL_REQUIRE_ORDER_BINDING = os.environ.get(
     'PAYPAL_REQUIRE_ORDER_BINDING', '').strip().lower() in ('1', 'true', 'yes')
 
+# Staff alert addresses (comma separated). django.core.mail.mail_admins sends
+# "captured PayPal payment needs review" here (Order/payments.py). Empty = only
+# the ERROR log line "PAYMENT NEEDS REVIEW" (no email).
+ADMINS = [('ELW alerts', addr.strip())
+          for addr in os.environ.get('ADMIN_ALERT_EMAILS', '').split(',') if addr.strip()]
+
 # ── Domain constants (override via .env for different environments) ────────
 MEDIA_BASE_URL = os.environ.get('MEDIA_BASE_URL', 'https://admin.eyelovewear.com')
 COOKIE_DOMAIN = os.environ.get('COOKIE_DOMAIN', '.eyelovewear.com')
