@@ -7,7 +7,7 @@
 A pending order is created when a customer reaches the payment step. If they
 leave, it stays PROCESSING + UNPAID (it was only cleaned up when the same
 customer started another checkout). This command cancels the ones older than
---minutes (default 60), using the same code the checkout itself uses
+--minutes (default 30, also the minimum), using the same code the checkout itself uses
 (Order.views._cancel_orders): the items go back to the cart and the order is
 marked CANCELED; nothing is deleted.
 
@@ -41,8 +41,8 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument('--apply', action='store_true',
                             help='Actually cancel (default: report only).')
-        parser.add_argument('--minutes', type=int, default=60,
-                            help='Only orders older than this (default 60, minimum 30).')
+        parser.add_argument('--minutes', type=int, default=30,
+                            help='Only orders older than this (default 30, minimum 30).')
         parser.add_argument('--include-unverified', action='store_true',
                             help='Also cancel orders that have no PayPal order id on record '
                                  '(PayPal cannot be asked about them).')

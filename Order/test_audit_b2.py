@@ -420,6 +420,20 @@ class StalePendingOrderTests(_Throttled):
         order.refresh_from_db()
         self.assertEqual(order.order_status, 'CANCELED')
 
+    def test_default_cutoff_is_30_minutes(self):
+        _cs, old = self._stale(minutes=31)
+        _cs2, young = self._stale(paypal_id='PP-Y', minutes=29)
+        with mock.patch(FETCH, return_value={'status': 'CREATED'}):
+            out = self._run('--apply')
+        old.refresh_from_db()
+        young.refresh_from_db()
+        self.assertEqual(old.order_status, 'CANCELED')
+        self.assertEqual(young.order_status, 'PROCESSING')
+        from Order.management.commands.cancel_stale_pending_orders import Command
+        from django.core.management.base import CommandParser
+        parser = Command().create_parser('manage.py', 'cancel_stale_pending_orders')
+        self.assertEqual(parser.parse_args([]).minutes, 30)
+
     def test_minimum_age_is_enforced(self):
         _cs, order = self._stale(minutes=10)
         with mock.patch(FETCH, return_value={'status': 'CREATED'}):

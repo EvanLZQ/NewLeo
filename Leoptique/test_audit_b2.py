@@ -208,18 +208,69 @@ class AdminExportTests(TestCase):
             with self.assertRaises(PermissionDenied):
                 export_as_xlsx(ma, request, model.objects.all())
 
-    def test_view_only_staff_cannot_export_but_a_change_permission_holder_can(self):
+    def _staff(self, *codenames):
         from django.contrib.auth.models import Permission
+        staff = User.objects.create_user(username='s%d@example.com' % User.objects.count(),
+                                         password='x-pass-12345', is_staff=True)
+        for c in codenames:
+            staff.user_permissions.add(Permission.objects.get(codename=c))
+        return User.objects.get(pk=staff.pk)
+
+    def test_view_only_staff_can_export(self):
         from General.models import FAQ
         FAQ.objects.create()
-        staff = User.objects.create_user(username='s@example.com', password='x-pass-12345',
-                                         is_staff=True)
-        staff.user_permissions.add(Permission.objects.get(codename='view_faq'))
-        self.assertEqual(self._export(staff, 'General', 'FAQ').status_code, 403)
-        staff = User.objects.get(pk=staff.pk)
-        staff.user_permissions.add(Permission.objects.get(codename='change_faq'))
-        staff = User.objects.get(pk=staff.pk)
-        self.assertEqual(self._export(staff, 'General', 'FAQ').status_code, 200)
+        res = self._export(self._staff('view_faq'), 'General', 'FAQ')
+        self.assertEqual(res.status_code, 200)
+        self.assertIn('spreadsheetml', res['Content-Type'])
+        self.assertGreaterEqual(len(self._cells(res)), 2)
+
+    def test_staff_without_view_permission_cannot_export(self):
+        from General.models import FAQ
+        FAQ.objects.create()
+        self.assertNotEqual(self._export(self._staff(), 'General', 'FAQ').status_code, 200)
+
+    def test_superuser_export_unchanged(self):
+        from General.models import FAQ
+        FAQ.objects.create()
+        self.assertEqual(self._export(self.root, 'General', 'FAQ').status_code, 200)
+
+    def test_view_only_staff_cannot_export_credential_models(self):
+        from django.core.exceptions import PermissionDenied
+        from django.contrib.admin.sites import site
+        from Leoptique.admin_export import export_as_xlsx
+        from oauth2_provider.models import AccessToken
+        request = RequestFactory().post('/')
+        request.user = self._staff('view_accesstoken')
+        ma = site._registry.get(AccessToken)
+        if ma is not None:
+            with self.assertRaises(PermissionDenied):
+                export_as_xlsx(ma, request, AccessToken.objects.all())
+
+    def test_view_only_staff_cannot_import(self):
+        from django.urls import reverse
+        staff = self._staff('view_faq')
+        client = APIClient()
+        client.force_login(staff)
+        client.defaults['HTTP_X_FORWARDED_PROTO'] = 'https'
+        url = reverse('admin:General_faq_import_xlsx')
+        self.assertEqual(client.get(url).status_code, 403)
+        from General.models import FAQ
+        from openpyxl import Workbook
+        wb = Workbook()
+        wb.active.append(['Id'])
+        buf = BytesIO()
+        wb.save(buf)
+        buf.name = 'x.xlsx'
+        buf.seek(0)
+        before = FAQ.objects.count()
+        self.assertEqual(client.post(url, {'xlsx_file': buf}, format='multipart').status_code, 403)
+        self.assertEqual(FAQ.objects.count(), before)
+        # even with add+change permission, only superusers may import
+        staff = self._staff('view_faq', 'add_faq', 'change_faq')
+        client.force_login(staff)
+        self.assertEqual(client.get(url).status_code, 403)
+        page = client.get('/admin/General/faq/').content.decode()
+        self.assertNotIn('from Excel', page)
 
     def test_token_like_columns_are_dropped(self):
         from Customer.models import CustomerInfo

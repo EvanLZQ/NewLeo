@@ -126,16 +126,17 @@ def _is_sensitive_field(field):
 
 
 def _export_allowed(modeladmin, request, model):
-    """Superusers, or staff who may CHANGE this model (view-only roles can
-    read a list but not take the whole table away). Credential and session
-    models are excluded for everyone."""
+    """Superusers, or staff who may VIEW this model (view-only roles may
+    export what they can already read). Credential and session models are
+    excluded for everyone. IMPORT is a separate, stricter path
+    (admin_import._import_view: superuser only)."""
     opts = model._meta
     if opts.app_label in _EXPORT_DENIED_APPS or \
             f"{opts.app_label}.{opts.model_name}" in _EXPORT_DENIED_MODELS:
         return False
     user = request.user
     return bool(user.is_active and user.is_staff and (
-        user.is_superuser or modeladmin.has_change_permission(request)))
+        user.is_superuser or modeladmin.has_view_permission(request)))
 
 
 @admin.action(description="导出所选项为 Excel (.xlsx)")
