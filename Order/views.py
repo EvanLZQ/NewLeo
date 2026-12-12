@@ -4,7 +4,6 @@ import logging
 from Leoptique.client_ip import get_client_ip
 from decimal import Decimal, InvalidOperation
 
-import requests
 from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
@@ -22,7 +21,7 @@ from .serializer import CompleteSetSerializer, OrderSerializer, CompleteSetObjec
 from .ownership import caller_owns_complete_set, get_owned_complete_set, stamp_new_complete_set
 from .service.order_service import (
     OrderService, get_complete_set_line_items, money,
-    bogo_discount_for_sets, bogo_free_item_ids,
+    bogo_discount_for_sets, bogo_free_item_ids, normalize_country,
 )
 from lens_workflow.pricing import LensNotOffered
 
@@ -71,12 +70,88 @@ def _cancel_orders(queryset):
     because some unrelated, later checkout attempt had silently erased it.
     payment_status stays 'UNPAID' (that part remains true); order_status is
     what communicates "this attempt is over."
+
+    An order whose PayPal payment may be real (a recorded payment, or PayPal
+    says the buyer approved/captured it, or PayPal cannot be asked) is NEVER
+    cancelled here: cancelling it is how a paid order used to be lost. Those
+    are left untouched and their ids are returned, so the caller can answer
+    "payment in progress" instead of pretending the items are free.
     """
     ids = list(queryset.values_list('pk', flat=True))
     if not ids:
-        return
-    CompleteSet.objects.filter(order_id__in=ids).update(order=None)
-    OrderInfo.objects.filter(pk__in=ids).update(order_status='CANCELED')
+        return []
+    safe, held = [], []
+    for order in OrderInfo.objects.filter(pk__in=ids):
+        (held if payments.payment_in_flight(order) else safe).append(order.pk)
+    if held:
+        logging.getLogger(__name__).warning(
+            'Not cancelling orders %s: a PayPal payment may be in flight', held)
+    if safe:
+        CompleteSet.objects.filter(order_id__in=safe).update(order=None)
+        OrderInfo.objects.filter(pk__in=safe).update(order_status='CANCELED')
+    return held
+
+
+PAYMENT_IN_PROGRESS = {
+    'error': ('A payment for this order is still being processed. Please wait a '
+              'minute and check your email before trying again. Do not pay twice.'),
+    'code': 'payment_in_progress',
+}
+
+UNSUPPORTED_COUNTRY = {
+    'error': 'Sorry, we currently ship to the United States and Canada only.',
+    'code': 'unsupported_country',
+}
+
+
+def _checkout_country(address_country, posted_country=None):
+    """The country that prices an order, taken from the SHIPPING ADDRESS (never
+    from the separately posted `country` string). Returns (country, error)."""
+    country = normalize_country(address_country)
+    if country is None:
+        return None, Response(UNSUPPORTED_COUNTRY, status=status.HTTP_400_BAD_REQUEST)
+    if posted_country and normalize_country(posted_country) != country:
+        logging.getLogger(__name__).warning(
+            'Posted country %r differs from address country %r; using the address.',
+            posted_country, address_country)
+    return country, None
+
+
+def _placed_item_response(complete_set):
+    """409 when the item belongs to a placed (paid / under-review) order."""
+    order = complete_set.order
+    if order is not None and payments.order_is_placed(order):
+        return Response(
+            {'error': 'This item is part of a placed order and can no longer be changed.',
+             'code': 'item_on_placed_order'},
+            status=status.HTTP_409_CONFLICT)
+    return None
+
+
+def _release_items_for_edit(complete_set):
+    """
+    Called before a cart item is changed or deleted (PATCH/DELETE).
+
+    * Not on an order: nothing to do.
+    * On a PLACED order (paid, under review, or any recorded payment): the item
+      is part of what was bought and is frozen -> 409.
+    * On a still-UNPAID pending checkout: the checkout is over the moment the
+      customer edits what is in it, so it is cancelled first (exactly what the
+      next create_pending would do anyway). This keeps cart edits working after
+      an abandoned payment step; if a PayPal payment may be in flight -> 409.
+    Returns None to proceed, or a 409 Response.
+    """
+    order = complete_set.order
+    if order is None:
+        return None
+    placed = _placed_item_response(complete_set)
+    if placed is not None:
+        return placed
+    held = _cancel_orders(OrderInfo.objects.filter(pk=order.pk))
+    if held:
+        return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
+    complete_set.order = None
+    return None
 
 
 # Fields that identify a shipping address for "is this the same row?" checks.
@@ -284,94 +359,13 @@ def _total_coupon_saving(coupon, customer, complete_sets,
 
 
 # ── PayPal server-side verification ─────────────────────────────────────────
-# The legacy `paypalrestsdk` SDK only speaks PayPal's Payments v1
-# API. The frontend's PayPal JS SDK (PayPalButton.tsx) creates/captures
-# orders via the newer Orders v2 API, which that SDK doesn't cover — so
-# verification here talks to Orders v2 directly over REST instead of trying
-# to reuse that SDK.
-
-PAYPAL_API_BASE = (
-    'https://api-m.paypal.com' if settings.PAYPAL_MODE == 'live'
-    else 'https://api-m.sandbox.paypal.com'
+# Lives in Order/payments.py (shared with the webhook and the reconcile
+# command). Re-exported here so existing imports keep working.
+from . import payments  # noqa: E402
+from .payments import (  # noqa: E402,F401
+    PAYPAL_API_BASE, ORDER_CURRENCY, PAYPAL_ID_RE,
+    _get_paypal_access_token, _fetch_paypal_order, _verify_and_extract_capture,
 )
-
-
-# Currency every order is priced and charged in (PayPalButton.tsx sends
-# currency_code "USD"; OrderPayment.currency defaults to 'USD').
-ORDER_CURRENCY = 'USD'
-
-
-def _get_paypal_access_token():
-    resp = requests.post(
-        f'{PAYPAL_API_BASE}/v1/oauth2/token',
-        auth=(settings.PAYPAL_CLIENT_ID, settings.PAYPAL_CLIENT_SECRET),
-        data={'grant_type': 'client_credentials'},
-        timeout=10,
-    )
-    resp.raise_for_status()
-    return resp.json()['access_token']
-
-
-def _fetch_paypal_order(paypal_order_id):
-    """
-    Fetch an order directly from PayPal's own servers — the only source of
-    truth for whether a payment actually happened, since the browser (and
-    therefore anything it POSTs to us) can't be trusted. Returns the parsed
-    JSON response, or None if the lookup fails for any reason (network
-    error, bad credentials, PayPal outage, unknown order id, ...).
-    """
-    try:
-        token = _get_paypal_access_token()
-        resp = requests.get(
-            f'{PAYPAL_API_BASE}/v2/checkout/orders/{paypal_order_id}',
-            headers={'Authorization': f'Bearer {token}'},
-            timeout=10,
-        )
-        resp.raise_for_status()
-        return resp.json()
-    except Exception:
-        logging.getLogger(__name__).exception(
-            'Failed to verify PayPal order %s', paypal_order_id)
-        return None
-
-
-def _verify_and_extract_capture(paypal_order_id, expected_minimum_total):
-    """
-    Independently confirm a PayPal order actually completed and paid at
-    least `expected_minimum_total` (our server-computed order.total_amount
-    — sub_total + shipping, the full price since no tax is charged). Returns
-    (capture_id, captured_amount, payer_email) on success, or
-    (None, None, error_message) on failure.
-
-    Checks "captured >= our total" rather than an exact match, so a customer
-    who somehow overpays isn't rejected — this only closes the "pay nothing /
-    pay an arbitrary low amount" hole.
-    """
-    paypal_order = _fetch_paypal_order(paypal_order_id)
-    if paypal_order is None:
-        return None, None, 'Could not verify payment with PayPal'
-
-    if paypal_order.get('status') != 'COMPLETED':
-        return None, None, 'PayPal payment not completed'
-
-    try:
-        capture = paypal_order['purchase_units'][0]['payments']['captures'][0]
-        captured_amount = Decimal(capture['amount']['value'])
-        captured_currency = capture['amount']['currency_code']
-        capture_id = capture['id']
-    except (KeyError, IndexError, InvalidOperation, TypeError):
-        return None, None, 'Unexpected PayPal response shape'
-
-    # The PayPal order is created in the browser, so the same number in a
-    # cheaper currency must not pass. Every order is priced in USD.
-    if captured_currency != ORDER_CURRENCY:
-        return None, None, 'Captured currency does not match the order currency'
-
-    if captured_amount < expected_minimum_total:
-        return None, None, 'Captured amount is less than the order total'
-
-    payer_email = (paypal_order.get('payer') or {}).get('email_address', '')
-    return capture_id, captured_amount, payer_email
 
 
 # ── CompleteSet CRUD ─────────────────────────────────────────────────────────
@@ -399,6 +393,9 @@ def deleteCompleteSet(request, set_id):
     if complete_set is None:
         # Same answer for "doesn't exist" and "not yours" (no id probing).
         return Response({'error': 'Complete Set not found'}, status=status.HTTP_404_NOT_FOUND)
+    blocked = _release_items_for_edit(complete_set)
+    if blocked is not None:
+        return blocked
     complete_set.delete()
     return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -500,10 +497,16 @@ def updateCompleteSet(request, set_id):
     if complete_set is None:
         # Same answer for "doesn't exist" and "not yours" (no id probing).
         return Response({'error': 'Complete Set not found'}, status=status.HTTP_404_NOT_FOUND)
+    placed = _placed_item_response(complete_set)
+    if placed is not None:
+        return placed
     serializer = CompleteSetSerializer(
         instance=complete_set, data=request.data, partial=True, context={'request': request}
     )
     if serializer.is_valid():
+        blocked = _release_items_for_edit(complete_set)
+        if blocked is not None:
+            return blocked
         serializer.save()
         return Response(serializer.data, status=status.HTTP_200_OK)
     else:
@@ -583,7 +586,7 @@ def validateCoupon(request):
     complete_sets = list(CompleteSet.objects.filter(
         id__in=complete_set_ids, saved_for_later=False, order__isnull=True,
     ).select_related('frame').prefetch_related('frame__productPromotion'))
-    country = request.data.get('country') or ''
+    country = normalize_country(request.data.get('country')) or ''
     shipping_method = request.data.get('shipping_method') or ''
     pair_count = len(complete_sets) if (country and shipping_method) else None
     coupon_discount = _preview_coupon_discount(coupon, customer, complete_sets)
@@ -636,7 +639,9 @@ def createPendingOrder(request):
     data             = request.data
     complete_set_ids = data.get('complete_set_ids', [])
     shipping_method  = data.get('shipping_method', '')
-    country          = data.get('country', '')
+    # Informational only: the country that prices the order is derived from
+    # the shipping address below (_checkout_country), never from this string.
+    posted_country   = data.get('country', '')
     email            = data.get('email', '') or ''
     coupon_code      = data.get('coupon_code')
     # Always prefer the authenticated user's e-mail over whatever the client sends.
@@ -671,7 +676,7 @@ def createPendingOrder(request):
         #   • Frontend cancel failures  (network error, page refresh, tab close)
         # ALL CompleteSet rows on those orders are freed — not just the requested
         # ones — so the order is left in a consistent state.
-        _cancel_orders(
+        held = _cancel_orders(
             OrderInfo.objects.filter(
                 completeset__id__in=complete_set_ids,
                 payment_status='UNPAID',
@@ -687,7 +692,7 @@ def createPendingOrder(request):
         # about to click into) an order that a separate, later checkout
         # attempt had already erased.
         expiry_cutoff = timezone.now() - PENDING_ORDER_EXPIRY
-        _cancel_orders(
+        held += _cancel_orders(
             OrderInfo.objects.filter(
                 customer=request.user,
                 payment_status='UNPAID',
@@ -710,6 +715,10 @@ def createPendingOrder(request):
             cs for cs in locked_sets if cs.order_id is None and not cs.saved_for_later
         ]
         if len(valid_sets) != len(complete_set_ids):
+            if held:
+                # An earlier checkout for these items has a PayPal payment that
+                # may be real; it was deliberately not cancelled.
+                return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
             return Response(
                 {'error': 'One or more complete sets are invalid or already attached to an order'},
                 status=status.HTTP_400_BAD_REQUEST,
@@ -724,6 +733,14 @@ def createPendingOrder(request):
         order_address, address_error = _resolve_checkout_address(request.user, data)
         if address_error:
             return address_error
+
+        # Country (customs fee, UPS) comes from the address we will ship to,
+        # and only the United States and Canada are served. Roll the whole
+        # transaction back on refusal (step 0 cancellations, a new address).
+        country, country_error = _checkout_country(order_address.country, posted_country)
+        if country_error:
+            transaction.set_rollback(True)
+            return country_error
 
         # ── Step 1: create the OrderInfo shell ─────────────────────────────────
         try:
@@ -791,15 +808,12 @@ def createPendingOrder(request):
         # order.coupon_used is correct now (None if BOGO won above), so
         # calculate_sub_total takes the right path and calculate_shipping_discount
         # returns 0 when no coupon is active.
-        order.sub_total     = OrderService.calculate_sub_total(order)
-        order.shipping_cost = OrderService.calculate_shipping_cost(
-            country, float(order.sub_total), shipping_method,
-            CompleteSet.objects.filter(order=order).count(),
-        )
-        shipping_discount   = OrderService.calculate_shipping_discount(order, order.shipping_cost)
-        order.shipping_cost = money(max(Decimal('0'), order.shipping_cost - shipping_discount))
-        order.customs_fee   = OrderService.calculate_customs_fee(country, order.sub_total)
-        order.total_amount  = money(order.sub_total + order.shipping_cost + order.customs_fee)
+        totals = OrderService.compute_checkout_totals(order, country, shipping_method)
+        shipping_discount   = totals['shipping_discount']
+        order.sub_total     = totals['sub_total']
+        order.shipping_cost = totals['shipping_cost']
+        order.customs_fee   = totals['customs_fee']
+        order.total_amount  = totals['total_amount']
 
         OrderInfo.objects.filter(pk=order.pk).update(
             sub_total=order.sub_total,
@@ -861,76 +875,21 @@ def confirmPayment(request):
         return Response({'error': 'order_id is required'}, status=status.HTTP_400_BAD_REQUEST)
     if not paypal_order_id:
         return Response({'error': 'paypal_order_id is required'}, status=status.HTTP_400_BAD_REQUEST)
-
-    with transaction.atomic():
-        try:
-            order = OrderInfo.objects.select_for_update().get(
-                pk=order_id, customer=request.user)
-        except OrderInfo.DoesNotExist:
-            return Response({'error': 'Order not found'}, status=status.HTTP_404_NOT_FOUND)
-
-        if order.payment_status == 'PAID':
-            return Response({'error': 'Order is already paid'}, status=status.HTTP_400_BAD_REQUEST)
-
-        # A given PayPal payment can only ever settle one of our orders —
-        # otherwise the same legitimate capture could be replayed against
-        # multiple OrderInfo rows.
-        if OrderPayment.objects.filter(gateway_transaction_id=paypal_order_id).exists():
-            return Response({'error': 'This PayPal payment has already been used'},
-                             status=status.HTTP_400_BAD_REQUEST)
-
-        capture_id, captured_amount, result = _verify_and_extract_capture(
-            paypal_order_id, order.total_amount)
-        if capture_id is None:
-            return Response({'error': result}, status=status.HTTP_400_BAD_REQUEST)
-        payer_email = result
-
-        # Create the payment record — everything here comes from PayPal's own
-        # response (fetched server-side above), not from client input.
-        OrderPayment.objects.create(
-            transaction_id=capture_id,
-            order=order,
-            payment_gateway='paypal',
-            transaction_amount=str(captured_amount),
-            payer_email=payer_email,
-            gateway_transaction_id=paypal_order_id,
-            payment_response=data.get('payment_response', {}),
-            transaction_status='completed',
-        )
-
-        # Freeze the ship-to address before the saved row can be edited.
-        # customer=None keeps the copy out of the address book.
-        frozen_address = _detach_paid_order_address(order.address)
-
-        # Mark the order PAID
-        OrderInfo.objects.filter(pk=order.pk).update(
-            payment_status='PAID',
-            payment_type='paypal',
-            address=frozen_address,
-        )
-
-    # Remove paid items from all shopping carts (they've been purchased).
-    from Customer.models import ShoppingCart as ShoppingCartModel
-    paid_set_ids = list(CompleteSet.objects.filter(order=order).values_list('id', flat=True))
-    if paid_set_ids:
-        for cart in ShoppingCartModel.objects.filter(eyeglasses_set__id__in=paid_set_ids).distinct():
-            cart.eyeglasses_set.remove(*paid_set_ids)
-
-    # Send order confirmation email — wrapped so a mail failure never breaks the response
     try:
-        order.refresh_from_db()
-        from Order.email_service import send_order_confirmation
-        send_order_confirmation(order)
-    except Exception:
-        import logging
-        logging.getLogger(__name__).exception(
-            'Failed to send order confirmation email for order %s', order.order_number
-        )
+        order_id = int(order_id)
+    except (TypeError, ValueError):
+        return Response({'error': 'Invalid order_id'}, status=status.HTTP_400_BAD_REQUEST)
+    if not isinstance(paypal_order_id, str):
+        return Response({'error': 'Invalid paypal_order_id'}, status=status.HTTP_400_BAD_REQUEST)
 
-    return Response(
-        {'success': True, 'order_number': order.order_number},
-        status=status.HTTP_200_OK,
-    )
+    result = payments.settle_order_payment(
+        {'pk': order_id, 'customer': request.user}, paypal_order_id,
+        payment_response=data.get('payment_response'))
+    if result.outcome == 'paid':
+        # Remove paid items from all shopping carts and send the confirmation
+        # e-mail (a mail failure never breaks the response).
+        payments.finalize_paid_order(result.order)
+    return Response(result.body, status=result.http_status)
 
 
 @api_view(['DELETE'])
@@ -951,9 +910,57 @@ def cancelPendingOrder(request, order_id):
     except OrderInfo.DoesNotExist:
         return Response({'error': 'Pending order not found'}, status=status.HTTP_404_NOT_FOUND)
 
-    _cancel_orders(OrderInfo.objects.filter(pk=order.pk))
+    # Never cancel an order whose PayPal payment may be real (P0-1).
+    if _cancel_orders(OrderInfo.objects.filter(pk=order.pk)):
+        return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
 
     return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+def _attach_paypal_order(order_filter, paypal_order_id):
+    """Remember which PayPal order the browser is paying this order with, so a
+    captured-but-unconfirmed payment can be found again (cancel guard, webhook,
+    reconcile_paypal_orders). Also tells the browser BEFORE it takes money that
+    this checkout is dead (cancelled by another tab / already paid)."""
+    if not isinstance(paypal_order_id, str) or not payments.PAYPAL_ID_RE.match(paypal_order_id):
+        return Response({'error': 'Invalid paypal_order_id'}, status=status.HTTP_400_BAD_REQUEST)
+    with transaction.atomic():
+        try:
+            order = OrderInfo.objects.select_for_update().get(**order_filter)
+        except OrderInfo.DoesNotExist:
+            return Response({'error': 'Order not found'}, status=status.HTTP_404_NOT_FOUND)
+        if order.payment_status != 'UNPAID' or order.order_status == 'CANCELED':
+            return Response(
+                {'error': 'This checkout is no longer active. Please go back and start again.',
+                 'code': 'order_not_payable'},
+                status=status.HTTP_409_CONFLICT)
+        OrderInfo.objects.filter(pk=order.pk).update(paypal_order_id=paypal_order_id)
+    return Response({'ok': True}, status=status.HTTP_200_OK)
+
+
+@api_view(['POST'])
+@authentication_classes(AUTH_CLASSES)
+@permission_classes([IsAuthenticated])
+def attachPaypalOrder(request):
+    """POST {order_id, paypal_order_id}: record the PayPal order for our order."""
+    try:
+        order_id = int(request.data.get('order_id'))
+    except (TypeError, ValueError):
+        return Response({'error': 'order_id is required'}, status=status.HTTP_400_BAD_REQUEST)
+    return _attach_paypal_order(
+        {'pk': order_id, 'customer': request.user}, request.data.get('paypal_order_id'))
+
+
+@api_view(['POST'])
+@authentication_classes([SessionAuthentication])
+@permission_classes([AllowAny])
+def attachPaypalOrderGuest(request):
+    """Guest version of attachPaypalOrder (session-owned order)."""
+    order_id = request.data.get('order_id')
+    if not order_id or request.session.get('guest_pending_order_id') != order_id:
+        return Response({'error': 'Order not found'}, status=status.HTTP_404_NOT_FOUND)
+    return _attach_paypal_order(
+        {'pk': order_id, 'customer': None}, request.data.get('paypal_order_id'))
 
 
 # ── Guest checkout helpers ────────────────────────────────────────────────────
@@ -1027,7 +1034,7 @@ def createPendingOrderGuest(request):
     email            = (data.get('email') or '').strip()
     address_data     = data.get('address_data', {})
     shipping_method  = data.get('shipping_method', '')
-    country          = data.get('country', '')
+    posted_country   = data.get('country', '')
     coupon_code      = data.get('coupon_code')
 
     if not email:
@@ -1036,11 +1043,19 @@ def createPendingOrderGuest(request):
     if not complete_set_ids:
         return Response({'error': 'complete_set_ids is required'},
                         status=status.HTTP_400_BAD_REQUEST)
+    if not isinstance(address_data, dict):
+        return Response({'error': 'address_data is required'},
+                        status=status.HTTP_400_BAD_REQUEST)
     required_addr = ['full_name', 'phone', 'address', 'city', 'province_state', 'country', 'post_code']
     for field in required_addr:
         if not address_data.get(field, '').strip():
             return Response({'error': f'{field} is required in address_data'},
                             status=status.HTTP_400_BAD_REQUEST)
+
+    # Country from the shipping address, US/Canada only (see _checkout_country).
+    country, country_error = _checkout_country(address_data['country'], posted_country)
+    if country_error:
+        return country_error
 
     if not all(_caller_owns_complete_set(request, cs_id) for cs_id in complete_set_ids):
         return Response(
@@ -1058,7 +1073,7 @@ def createPendingOrderGuest(request):
 
     with transaction.atomic():
         # Step 0a: item-based cleanup — same as authenticated
-        _cancel_orders(
+        held = _cancel_orders(
             OrderInfo.objects.filter(
                 completeset__id__in=complete_set_ids,
                 payment_status='UNPAID',
@@ -1070,7 +1085,7 @@ def createPendingOrderGuest(request):
         # sweep, so no age check needed here like the authenticated path).
         prev_order_id = request.session.get('guest_pending_order_id')
         if prev_order_id:
-            _cancel_orders(
+            held += _cancel_orders(
                 OrderInfo.objects.filter(
                     pk=prev_order_id, payment_status='UNPAID',
                 ).exclude(order_status='CANCELED')
@@ -1084,6 +1099,8 @@ def createPendingOrderGuest(request):
             cs for cs in locked_sets if cs.order_id is None and not cs.saved_for_later
         ]
         if len(valid_sets) != len(complete_set_ids):
+            if held:
+                return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
             return Response(
                 {'error': 'One or more complete sets are invalid or already attached to an order'},
                 status=status.HTTP_400_BAD_REQUEST)
@@ -1096,7 +1113,7 @@ def createPendingOrderGuest(request):
             address=address_data['address'].strip(),
             city=address_data['city'].strip(),
             province_state=address_data['province_state'].strip(),
-            country=address_data['country'].strip(),
+            country=country,   # canonical: "United States" / "Canada"
             post_code=address_data['post_code'].strip(),
         )
 
@@ -1158,14 +1175,12 @@ def createPendingOrderGuest(request):
             applied_discount = 'bogo'
 
         # Calculate totals
-        order.sub_total = OrderService.calculate_sub_total(order)
-        order.shipping_cost = OrderService.calculate_shipping_cost(
-            country, float(order.sub_total), shipping_method,
-            CompleteSet.objects.filter(order=order).count())
-        shipping_discount = OrderService.calculate_shipping_discount(order, order.shipping_cost)
-        order.shipping_cost = money(max(Decimal('0'), order.shipping_cost - shipping_discount))
-        order.customs_fee = OrderService.calculate_customs_fee(country, order.sub_total)
-        order.total_amount = money(order.sub_total + order.shipping_cost + order.customs_fee)
+        totals = OrderService.compute_checkout_totals(order, country, shipping_method)
+        shipping_discount = totals['shipping_discount']
+        order.sub_total = totals['sub_total']
+        order.shipping_cost = totals['shipping_cost']
+        order.customs_fee = totals['customs_fee']
+        order.total_amount = totals['total_amount']
 
         OrderInfo.objects.filter(pk=order.pk).update(
             sub_total=order.sub_total,
@@ -1220,54 +1235,34 @@ def confirmPaymentGuest(request):
         return Response({'error': 'order_id is required'}, status=status.HTTP_400_BAD_REQUEST)
     if not paypal_order_id:
         return Response({'error': 'paypal_order_id is required'}, status=status.HTTP_400_BAD_REQUEST)
+    if not isinstance(paypal_order_id, str):
+        return Response({'error': 'Invalid paypal_order_id'}, status=status.HTTP_400_BAD_REQUEST)
 
     # Session-based ownership check
     session_order_id = request.session.get('guest_pending_order_id')
     if session_order_id != order_id:
+        # A retry after a successful first confirm (the session was cleared
+        # then): answer idempotently when it is the same, already-paid order.
+        done = request.session.get('guest_completed_order') or {}
+        paid = (OrderInfo.objects.filter(
+            pk=order_id, customer=None, payment_status='PAID',
+            order_number=done.get('order_number'),
+            orderpayment__gateway_transaction_id=paypal_order_id).first()
+            if done.get('order_number') else None)
+        if paid is not None:
+            return Response({'success': True, 'order_number': paid.order_number,
+                             'email_sent': True, 'email_error': None},
+                            status=status.HTTP_200_OK)
         return Response({'error': 'Order not found'}, status=status.HTTP_404_NOT_FOUND)
 
-    with transaction.atomic():
-        try:
-            order = OrderInfo.objects.select_for_update().get(
-                pk=order_id, customer=None)
-        except OrderInfo.DoesNotExist:
-            return Response({'error': 'Order not found'}, status=status.HTTP_404_NOT_FOUND)
-
-        if order.payment_status == 'PAID':
-            return Response({'error': 'Order is already paid'}, status=status.HTTP_400_BAD_REQUEST)
-
-        if OrderPayment.objects.filter(gateway_transaction_id=paypal_order_id).exists():
-            return Response({'error': 'This PayPal payment has already been used'},
-                             status=status.HTTP_400_BAD_REQUEST)
-
-        capture_id, captured_amount, result = _verify_and_extract_capture(
-            paypal_order_id, order.total_amount)
-        if capture_id is None:
-            return Response({'error': result}, status=status.HTTP_400_BAD_REQUEST)
-        payer_email = result
-
-        OrderPayment.objects.create(
-            transaction_id=capture_id,
-            order=order,
-            payment_gateway='paypal',
-            transaction_amount=str(captured_amount),
-            payer_email=payer_email,
-            gateway_transaction_id=paypal_order_id,
-            payment_response=data.get('payment_response', {}),
-            transaction_status='completed',
-        )
-
-        OrderInfo.objects.filter(pk=order.pk).update(
-            payment_status='PAID',
-            payment_type='paypal',
-        )
-
-    # Remove paid items from guest cart
-    from Customer.models import ShoppingCart as ShoppingCartModel
-    paid_set_ids = list(CompleteSet.objects.filter(order=order).values_list('id', flat=True))
-    if paid_set_ids:
-        for cart in ShoppingCartModel.objects.filter(eyeglasses_set__id__in=paid_set_ids).distinct():
-            cart.eyeglasses_set.remove(*paid_set_ids)
+    result = payments.settle_order_payment(
+        {'pk': order_id, 'customer': None}, paypal_order_id,
+        payment_response=data.get('payment_response'))
+    if result.outcome != 'paid':
+        # 'already_paid' (a double click) and 'review' answer from the order;
+        # the session stays so the customer can retry the confirm safely.
+        return Response(result.body, status=result.http_status)
+    order = result.order
 
     # Clean up session
     request.session.pop('guest_pending_order_id', None)
@@ -1277,24 +1272,8 @@ def confirmPaymentGuest(request):
         'email': order.email,
     }
 
-    # Send order confirmation email
-    import logging
-    _logger = logging.getLogger(__name__)
-    email_sent = False
-    email_error = None
-    try:
-        order.refresh_from_db()
-        _logger.info(
-            'Guest order email debug: order=%s email=%r customer=%r',
-            order.order_number, order.email, order.customer_id,
-        )
-        from Order.email_service import send_order_confirmation
-        send_order_confirmation(order)
-        email_sent = True
-    except Exception as exc:
-        email_error = str(exc)
-        _logger.exception(
-            'Failed to send order confirmation email for guest order %s', order.order_number)
+    # Remove paid items from guest cart + send the confirmation e-mail
+    email_sent, email_error = payments.finalize_paid_order(order)
 
     return Response(
         {
@@ -1322,7 +1301,8 @@ def cancelPendingOrderGuest(request, order_id):
     except OrderInfo.DoesNotExist:
         return Response({'error': 'Pending order not found'}, status=status.HTTP_404_NOT_FOUND)
 
-    _cancel_orders(OrderInfo.objects.filter(pk=order.pk))
+    if _cancel_orders(OrderInfo.objects.filter(pk=order.pk)):
+        return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
     request.session.pop('guest_pending_order_id', None)
 
     return Response(status=status.HTTP_204_NO_CONTENT)

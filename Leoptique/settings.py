@@ -347,6 +347,22 @@ AUTHENTICATION_BACKENDS = {
 PAYPAL_CLIENT_ID = os.environ.get('PAYPAL_CLIENT_ID', '')
 PAYPAL_CLIENT_SECRET = os.environ.get('PAYPAL_CLIENT_SECRET', '')
 PAYPAL_MODE = os.environ.get('PAYPAL_MODE', 'sandbox')
+# Optional hardening (all off when unset, so a missing variable never breaks checkout):
+#  * PAYPAL_MERCHANT_ID: when set, a payment must have been made to this merchant account.
+#  * PAYPAL_WEBHOOK_ID: enables POST /api/order/paypal_webhook (signature-verified).
+#  * PAYPAL_REQUIRE_ORDER_BINDING: when true, a PayPal order must carry our order number
+#    (custom_id/invoice_id). Leave false until the frontend that sets it is live
+#    everywhere; see Order/payments.py.
+PAYPAL_MERCHANT_ID = os.environ.get('PAYPAL_MERCHANT_ID', '')
+PAYPAL_WEBHOOK_ID = os.environ.get('PAYPAL_WEBHOOK_ID', '')
+PAYPAL_REQUIRE_ORDER_BINDING = os.environ.get(
+    'PAYPAL_REQUIRE_ORDER_BINDING', '').strip().lower() in ('1', 'true', 'yes')
+
+# Staff alert addresses (comma separated). django.core.mail.mail_admins sends
+# "captured PayPal payment needs review" here (Order/payments.py). Empty = only
+# the ERROR log line "PAYMENT NEEDS REVIEW" (no email).
+ADMINS = [('ELW alerts', addr.strip())
+          for addr in os.environ.get('ADMIN_ALERT_EMAILS', '').split(',') if addr.strip()]
 
 # ── Domain constants (override via .env for different environments) ────────
 MEDIA_BASE_URL = os.environ.get('MEDIA_BASE_URL', 'https://admin.eyelovewear.com')

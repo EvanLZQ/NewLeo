@@ -5,8 +5,15 @@ services:
     build: .
     env_file:
       - .env
+    # Where the host publishes Django. nginx (the "nginx" service below) is the
+    # only thing that should reach it. The host nginx config that decides HOW
+    # it reaches Django (/etc/nginx/sites-enabled/elw_website_config.conf) is
+    # not in this repo, so the default below keeps today's behaviour; set
+    # DJANGO_PUBLISH_BIND=127.0.0.1 in .env AFTER confirming that config's
+    # proxy_pass does not use the host's public/bridge address on :8000
+    # (see deploy-notes.md). Also remove 8000/tcp from firewalld.
     ports:
-      - "8000:8000"
+      - "${DJANGO_PUBLISH_BIND:-0.0.0.0}:8000:8000"
     volumes:
       - .:/eyeloveware_backend_api
       - static_volume:/eyeloveware_backend_api/staticfiles

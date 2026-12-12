@@ -110,14 +110,14 @@ class OrderInfoAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
     list_display = ('order_number', 'email', 'order_status', 'payment_status',
                     'total_amount', 'shipping_company', 'tracking_number',
                     'created_at')
-    list_filter = ('order_status', 'payment_status', 'payment_type')
-    search_fields = ('order_number', 'email', 'tracking_number')
+    list_filter = ('needs_review', 'order_status', 'payment_status', 'payment_type')
+    search_fields = ('order_number', 'email', 'tracking_number', 'paypal_order_id')
     date_hierarchy = 'created_at'
     ordering = ('-created_at',)
     inlines = [CompleteSetInline, OrderStatusEventInline]
     actions = ['send_review_invite_now']
 
-    readonly_fields = _AMOUNT_READONLY + ('order_number', 'created_at', 'updated_at')
+    readonly_fields = _AMOUNT_READONLY + ('order_number', 'paypal_order_id', 'created_at', 'updated_at')
 
     fieldsets = [
         ('基本信息', {
@@ -130,6 +130,12 @@ class OrderInfoAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
                            '如不需要发邮件，请在下方勾选"不发邮件"再保存。',
             'fields': ('order_status', 'shipping_company', 'tracking_number',
                        '_skip_status_email'),
+        }),
+        ('支付核对', {
+            'description': '已收到 PayPal 付款但订单无法正常标记为已支付（订单已取消、商品已脱离订单、'
+                           '或金额变化）时会自动勾选"需人工核对"。请手动发货或在 PayPal 退款，'
+                           '处理完后取消勾选。',
+            'fields': ('needs_review', 'review_note', 'paypal_order_id'),
         }),
         ('金额（只读）', {
             'fields': ('sub_total', 'shipping_cost', 'customs_fee', 'discount',

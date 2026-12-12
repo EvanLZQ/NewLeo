@@ -30,6 +30,7 @@ def _paypal_order(value, currency='USD', capture_id='CAP-1'):
         'payer': {'email_address': 'payer@example.com'},
         'purchase_units': [{'payments': {'captures': [{
             'id': capture_id,
+            'status': 'COMPLETED',
             'amount': {'value': value, 'currency_code': currency},
         }]}}],
     }
@@ -111,7 +112,7 @@ class RoundedPendingOrderTests(TestCase):
         res = self._create_pending(self._set('80.10', 'QA-MONEY-8010B'))
         charged = _browser_amount(res.data['total_amount'])
         self.assertEqual(charged, '92.12')
-        with mock.patch('Order.views._fetch_paypal_order',
+        with mock.patch('Order.payments._fetch_paypal_order',
                         return_value=_paypal_order(charged)):
             confirm = self.client.post('/api/order/confirm_payment', {
                 'order_id': res.data['order_id'], 'paypal_order_id': 'PP-8010',
@@ -194,7 +195,7 @@ class GuestRoundedPendingOrderTests(TestCase):
 
 class CaptureCurrencyTests(TestCase):
     def _verify(self, paypal_order, total='92.12'):
-        with mock.patch('Order.views._fetch_paypal_order', return_value=paypal_order):
+        with mock.patch('Order.payments._fetch_paypal_order', return_value=paypal_order):
             return _verify_and_extract_capture('PP-X', Decimal(total))
 
     def test_usd_capture_passes(self):
@@ -232,7 +233,7 @@ class CaptureCurrencyTests(TestCase):
             'shipping_method': 'Priority Shipping', 'country': 'United States', 'email': '',
         }, format='json')
         self.assertEqual(res.status_code, 201, res.data)
-        with mock.patch('Order.views._fetch_paypal_order',
+        with mock.patch('Order.payments._fetch_paypal_order',
                         return_value=_paypal_order(res.data['total_amount'], 'JPY')):
             confirm = client.post('/api/order/confirm_payment', {
                 'order_id': res.data['order_id'], 'paypal_order_id': 'PP-JPY',
@@ -259,7 +260,7 @@ class CaptureCurrencyTests(TestCase):
             'country': 'United States',
         }, format='json')
         self.assertEqual(res.status_code, 201, res.content)
-        with mock.patch('Order.views._fetch_paypal_order',
+        with mock.patch('Order.payments._fetch_paypal_order',
                         return_value=_paypal_order(res.data['total_amount'], 'JPY')):
             confirm = client.post('/api/order/confirm_payment_guest', {
                 'order_id': res.data['order_id'], 'paypal_order_id': 'PP-GJPY',

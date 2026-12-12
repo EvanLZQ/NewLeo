@@ -70,12 +70,10 @@ def prescription_detail(request, pk):
         return Response(serializer.data)
 
     elif request.method == 'PATCH':
-        serializer = PrescriptionSerializer(
-            prescription, data=request.data, partial=True)
-        if serializer.is_valid():
-            serializer.save()
-            return Response(serializer.data)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        # Copy-on-write when a placed order uses this prescription
+        # (Prescription/edits.py).
+        from .edits import patch_prescription
+        return patch_prescription(prescription, request.data)
 
     elif request.method == 'DELETE':
         # A prescription a cart item or order still points at is archived, not
