@@ -57,7 +57,7 @@
                   {% if item.index_option %}<span><strong>Index:</strong> {{ item.index_option.display_option_label }}</span><br />{% endif %}
                   {% if item.reader_strength %}<span><strong>Reader Strength:</strong> {{ item.reader_strength.label }}</span><br />{% endif %}
                   {% if item.coatings.all %}<span><strong>Coating:</strong> {% for coating in item.coatings.all %}{{ coating.label }}{% if not forloop.last %}, {% endif %}{% endfor %}</span><br />{% endif %}
-                  {% if item.prescription %}<span><strong>Prescription:</strong> {{ item.prescription.nickname }}</span>{% endif %}
+                  {% if item.prescription %}<span><strong>Prescription:</strong> {% if item.prescription.nickname %}{{ item.prescription.nickname }}{% else %}On file{% endif %}</span>{% endif %}
                 </td>
               </tr>
             </table>
@@ -68,7 +68,7 @@
             <!-- Totals -->
             <table width="100%" cellpadding="0" cellspacing="0" style="margin-top:20px;border-top:2px solid #eeeeee;padding-top:16px;">
               <tr>
-                <td style="padding:4px 0;font-size:14px;color:#555;">Subtotal</td>
+                <td style="padding:4px 0;font-size:14px;color:#555;">Subtotal{% if order.discount > 0 %} (after discount){% endif %}</td>
                 <td style="padding:4px 0;font-size:14px;color:#555;text-align:right;">${{ order.sub_total }}</td>
               </tr>
               <tr>
@@ -85,8 +85,8 @@
               {% endif %}
               {% if order.discount > 0 %}
               <tr>
-                <td style="padding:4px 0;font-size:14px;color:#27ae60;">{% if order.coupon_used %}Coupon discount{% else %}Buy 1 Get 1 Free discount{% endif %}</td>
-                <td style="padding:4px 0;font-size:14px;color:#27ae60;text-align:right;">-${{ order.discount }}</td>
+                <td style="padding:4px 0;font-size:13px;color:#27ae60;font-style:italic;">You saved with {% if order.coupon_used %}your coupon{% else %}Buy 1 Get 1 Free{% endif %} (already included above)</td>
+                <td style="padding:4px 0;font-size:13px;color:#27ae60;font-style:italic;text-align:right;">${{ order.discount }}</td>
               </tr>
               {% endif %}
               {% if order.store_credit_used > 0 %}
