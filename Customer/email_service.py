@@ -62,7 +62,7 @@ def send_welcome_email(customer) -> None:
         )
         msg.attach_alternative(html_content, 'text/html')
         msg.send()
-    logger.info('Welcome email sent to %s', customer.email)
+    logger.info('Welcome email sent to user %s', customer.pk)
 
 
 def send_newsletter_confirmation(email: str) -> None:
@@ -91,7 +91,7 @@ def send_newsletter_confirmation(email: str) -> None:
         )
         msg.attach_alternative(html_content, 'text/html')
         msg.send()
-    logger.info('Newsletter confirmation sent to %s', email)
+    logger.info('Newsletter confirmation sent')
 
 
 def send_password_reset_code(email: str, code: str, first_name: str = '') -> None:
@@ -127,4 +127,4 @@ def send_password_reset_code(email: str, code: str, first_name: str = '') -> Non
         )
         msg.attach_alternative(html_content, 'text/html')
         msg.send()
-    logger.info('Password reset code sent to %s', email)
+    logger.info('Password reset code sent')

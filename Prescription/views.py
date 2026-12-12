@@ -4,6 +4,8 @@ from rest_framework.response import Response
 from rest_framework import status
 from .models import PrescriptionInfo
 from .serializer import PrescriptionSerializer
+from rest_framework.decorators import throttle_classes
+from Leoptique.throttles import GuestPrescriptionThrottle
 from .limits import create_with_cap
 
 
@@ -24,6 +26,7 @@ def _rx_not_found():
 
 
 @api_view(['GET', 'POST'])
+@throttle_classes([GuestPrescriptionThrottle])
 def prescription_list_create(request):
     from Order.ownership import claim_guest_prescriptions, prescription_owner_fields
     if request.method == 'GET':
@@ -165,7 +168,6 @@ from django.http import FileResponse, Http404  # noqa: E402
 from rest_framework.decorators import authentication_classes, permission_classes  # noqa: E402
 from rest_framework.permissions import AllowAny  # noqa: E402
 from rest_framework.authentication import SessionAuthentication  # noqa: E402
-from Leoptique.authentication import AccessTokenAuthentication  # noqa: E402
 
 from .uploads import ALLOWED as _ALLOWED_TYPES  # noqa: E402
 
@@ -175,7 +177,7 @@ def _not_found():
 
 
 @api_view(['GET'])
-@authentication_classes([SessionAuthentication, AccessTokenAuthentication])
+@authentication_classes([SessionAuthentication])
 @permission_classes([AllowAny])
 def prescription_upload_file(request, upload_id):
     """GET → the file, for staff, the uploader (account or the same signed-out

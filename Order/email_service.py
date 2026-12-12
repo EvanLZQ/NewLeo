@@ -60,7 +60,7 @@ def send_order_confirmation(order) -> None:
         )
         msg.attach_alternative(html_content, 'text/html')
         msg.send()
-    logger.info('Order confirmation sent for %s to %s', order.order_number, order.email)
+    logger.info('Order confirmation sent for %s', order.order_number)
 
 
 def send_order_status_update(order) -> None:
@@ -101,4 +101,4 @@ def send_order_status_update(order) -> None:
         )
         msg.attach_alternative(html_content, 'text/html')
         msg.send()
-    logger.info('Status update email sent for %s (%s) to %s', order.order_number, order.order_status, order.email)
+    logger.info('Status update email sent for %s (%s)', order.order_number, order.order_status)

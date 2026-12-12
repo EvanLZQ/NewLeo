@@ -1,0 +1,44 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:13
+        env:
+          POSTGRES_USER: test
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # No .env file and no real secrets: everything the settings read from the
+      # environment is given here (see Leoptique/settings.py). Mail is the
+      # in-memory backend, PayPal and Google are never contacted (mocked).
+      DJANGO_SETTINGS_MODULE: Leoptique.ci_settings
+      SECRET_KEY: ci-only-not-a-secret
+      DB_HOST: 127.0.0.1
+      DB_NAME: test
+      DB_USER: test
+      DB_PASS: test
+      DB_PORT: "5432"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.9"   # same as the production image (Dockerfile)
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python manage.py makemigrations --check --dry-run
+      - run: python manage.py test --noinput

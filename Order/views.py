@@ -10,12 +10,11 @@ from django.utils import timezone
 from django.shortcuts import redirect
 from rest_framework.response import Response
 from django.http import JsonResponse
-from rest_framework.decorators import api_view, authentication_classes, permission_classes
+from rest_framework.decorators import api_view, authentication_classes, permission_classes, throttle_classes
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.authentication import SessionAuthentication
 from rest_framework import status
 
-from Leoptique.authentication import AccessTokenAuthentication
 from .models import *
 from .serializer import CompleteSetSerializer, OrderSerializer, CompleteSetObjectSerializer
 from .ownership import caller_owns_complete_set, get_owned_complete_set, stamp_new_complete_set
@@ -24,8 +23,10 @@ from .service.order_service import (
     bogo_discount_for_sets, bogo_free_item_ids, normalize_country,
 )
 from lens_workflow.pricing import LensNotOffered
+from Leoptique.throttles import (
+    CompleteSetCreateThrottle, CouponBurstThrottle, CouponDayThrottle, CreatePendingThrottle)
 
-AUTH_CLASSES = [SessionAuthentication, AccessTokenAuthentication]
+AUTH_CLASSES = [SessionAuthentication]
 
 
 def _reprice_linked_sets(complete_set_ids):
@@ -46,6 +47,26 @@ def _caller_owns_complete_set(request, set_id):
     """Signed-in owner, or this guest session; never "anything unordered".
     See Order/ownership.py. Callers answer 404 when this is False."""
     return caller_owns_complete_set(request, set_id)
+
+
+def save_new_order(order, attempts=5):
+    """Save a new OrderInfo with a fresh order number. The number is random
+    (6 hex digits per day); the database now enforces uniqueness, so on the
+    (rare) collision draw another one. Each try runs in its own savepoint so
+    the surrounding checkout transaction survives a failed INSERT."""
+    from django.db import IntegrityError
+    for attempt in range(attempts):
+        order.order_number = generate_order_number()
+        try:
+            with transaction.atomic():
+                order.save()
+            return order
+        except IntegrityError:
+            order.pk = None
+            order._state.adding = True
+            if attempt == attempts - 1:
+                raise
+    return order
 
 
 def generate_order_number():
@@ -115,6 +136,48 @@ def _checkout_country(address_country, posted_country=None):
             'Posted country %r differs from address country %r; using the address.',
             posted_country, address_country)
     return country, None
+
+
+BLOCKED_ACCOUNT = {
+    'error': 'This account is not able to sign in or place orders. Please contact support.',
+    'code': 'account_blocked',
+}
+GENERIC_ORDER_ERROR = {'error': 'We could not create your order. Please try again.'}
+
+
+def _blocked_response():
+    return Response(BLOCKED_ACCOUNT, status=status.HTTP_403_FORBIDDEN)
+
+
+def _email_is_blacklisted(email):
+    """True when `email` belongs to an account staff have blacklisted (case
+    insensitive). Used to stop NEW orders only; it must never be consulted
+    when confirming a payment that PayPal already captured."""
+    from Customer.models import CustomerInfo
+    email = (email or '').strip()
+    return bool(email) and CustomerInfo.objects.filter(
+        username__iexact=email, in_blacklist=True).exists()
+
+
+def _single_id(value):
+    """A positive int id (also from a digit string) or None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if 0 < value < 2 ** 31 else None
+    if isinstance(value, str) and value.isdigit() and len(value) < 10:
+        return int(value)
+    return None
+
+
+def _int_id_list(value):
+    """[1, 2] -> [1, 2]; anything else (not a list, bool/str/None inside,
+    absurd length) -> None. Keeps ids safe to hand to the ORM."""
+    if not isinstance(value, list) or len(value) > 200:
+        return None
+    if any(isinstance(v, bool) or not isinstance(v, int) for v in value):
+        return None
+    return value
 
 
 def _placed_item_response(complete_set):
@@ -278,6 +341,9 @@ def _detach_paid_order_address(address):
 
 # ── Coupons ──────────────────────────────────────────────────────────────────
 
+COUPON_INVALID_MESSAGE = 'This coupon code is not valid for this order.'
+
+
 def _resolve_coupon(code, customer):
     """
     Look up and validate a coupon code. `customer` is the CustomerInfo
@@ -285,21 +351,24 @@ def _resolve_coupon(code, customer):
     Returns (coupon, error_response) — exactly one of the two is non-None.
     """
     from General.models import Coupon
+    if code is not None and not isinstance(code, str):
+        code = ''
     code = (code or '').strip()
     if not code:
         return None, Response({'error': 'Coupon code is required.'}, status=status.HTTP_400_BAD_REQUEST)
-    try:
-        coupon = Coupon.objects.get(code__iexact=code, online=True)
-    except Coupon.DoesNotExist:
-        return None, Response({'error': 'Invalid or inactive coupon code.'}, status=status.HTTP_404_NOT_FOUND)
+    # One answer for every way a code can fail (unknown, switched off, expired,
+    # meant for other customers): the status and wording must not tell a
+    # guesser which codes exist (audit P2-4).
+    invalid = Response({'error': COUPON_INVALID_MESSAGE, 'code': 'invalid_coupon'},
+                       status=status.HTTP_400_BAD_REQUEST)
+    coupon = Coupon.objects.filter(code__iexact=code, online=True).order_by('id').first()
+    if coupon is None:
+        return None, invalid
     if coupon.expire_date and coupon.expire_date < timezone.now().date():
-        return None, Response({'error': 'This coupon has expired.'}, status=status.HTTP_400_BAD_REQUEST)
+        return None, invalid
     if coupon.valid_customer.exists():
         if not customer or not coupon.valid_customer.filter(id=customer.id).exists():
-            return None, Response(
-                {'error': 'This coupon is not valid for your account.'},
-                status=status.HTTP_403_FORBIDDEN,
-            )
+            return None, invalid
     return coupon, None
 
 
@@ -400,6 +469,33 @@ def deleteCompleteSet(request, set_id):
     return Response(status=status.HTTP_204_NO_CONTENT)
 
 
+def _create_payload_problem(data):
+    """400 body when the parts of a create-pair payload that the serializer
+    reads straight from the raw request are missing or malformed (they used
+    to raise KeyError / TypeError / DoesNotExist -> HTTP 500), else None."""
+    if not hasattr(data, 'get'):
+        return {'error': 'A JSON object is required.'}
+    frame = data.get('frame')
+    if not isinstance(frame, dict) or not isinstance(frame.get('sku'), str) or not frame['sku'].strip():
+        return {'frame': ['Expected an object with the frame { "sku": "<sku>" }.']}
+    from Product.models import ProductInstance
+    if not ProductInstance.objects.filter(sku=frame['sku']).exists():
+        return {'frame': ['Frame not found.']}
+    rx = data.get('prescription')
+    if rx is not None and (not isinstance(rx, dict) or isinstance(rx.get('id'), bool)
+                           or not isinstance(rx.get('id'), int)):
+        return {'prescription': ['Expected an object with { "id": <number> }.']}
+    return None
+
+
+def _number_or_zero(value):
+    try:
+        number = float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if number == number and abs(number) != float('inf') else 0.0
+
+
 def build_price_check(request_data, instance):
     """
     Compare the frontend-submitted sub_total against the backend-calculated
@@ -411,15 +507,17 @@ def build_price_check(request_data, instance):
         used when it calculated its sub_total.  Enables a per-item diff.
         Defaults to 0 for any missing key (shows full backend price as delta).
     """
-    frontend_sub_total = float(request_data.get('sub_total') or 0)
+    frontend_sub_total = _number_or_zero(request_data.get('sub_total'))
     backend_sub_total  = float(instance.sub_total)
-    snapshot           = request_data.get('frontend_price_snapshot') or {}
+    snapshot           = request_data.get('frontend_price_snapshot')
+    if not isinstance(snapshot, dict):
+        snapshot = {}
 
     breakdown = []
 
     # ── Frame ────────────────────────────────────────────────────────────────
     backend_frame  = float(instance.frame.price) if instance.frame else 0.0
-    frontend_frame = float(snapshot.get('frame') or 0)
+    frontend_frame = _number_or_zero(snapshot.get('frame'))
     breakdown.append({
         'component':      'frame',
         'label':          f'Frame ({instance.frame.sku})',
@@ -434,15 +532,17 @@ def build_price_check(request_data, instance):
     #    frontend prices come from frontend_price_snapshot['coatings'],
     #    expected as {coating_id: price}; everything else defaults to 0
     #    when missing from the snapshot (shows full backend price as delta).
-    coating_snapshot = snapshot.get('coatings') or {}
+    coating_snapshot = snapshot.get('coatings')
+    if not isinstance(coating_snapshot, dict):
+        coating_snapshot = {}
     for item in get_complete_set_line_items(instance):
         component = item['component']
         backend_p = item['price']
         if component.startswith('coating_'):
             coating_id = component.split('_', 1)[1]
-            frontend_p = float(coating_snapshot.get(coating_id) or 0)
+            frontend_p = _number_or_zero(coating_snapshot.get(coating_id))
         else:
-            frontend_p = float(snapshot.get(component) or 0)
+            frontend_p = _number_or_zero(snapshot.get(component))
         breakdown.append({
             'component':      component,
             'label':          item['label'],
@@ -464,17 +564,20 @@ def build_price_check(request_data, instance):
 @api_view(['POST'])
 @authentication_classes(AUTH_CLASSES)
 @permission_classes([AllowAny])
+@throttle_classes([CompleteSetCreateThrottle])
 def createCompleteSet(request):
-    if request.method == 'POST':
-        serializer = CompleteSetSerializer(
-            data=request.data, context={'request': request})
-        if serializer.is_valid():
-            instance = serializer.save()
-            stamp_new_complete_set(request, instance)
-            response_data = dict(serializer.data)
-            response_data['price_check'] = build_price_check(request.data, instance)
-            return Response(response_data, status=status.HTTP_201_CREATED)
-        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    problem = _create_payload_problem(request.data)
+    if problem:
+        return Response(problem, status=status.HTTP_400_BAD_REQUEST)
+    serializer = CompleteSetSerializer(
+        data=request.data, context={'request': request})
+    if serializer.is_valid():
+        instance = serializer.save()
+        stamp_new_complete_set(request, instance)
+        response_data = dict(serializer.data)
+        response_data['price_check'] = build_price_check(request.data, instance)
+        return Response(response_data, status=status.HTTP_201_CREATED)
+    return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 
 @api_view(['GET'])
@@ -553,6 +656,7 @@ def getCompleteSetLoader(request, set_id):
 @api_view(['POST'])
 @authentication_classes(AUTH_CLASSES)
 @permission_classes([AllowAny])
+@throttle_classes([CouponBurstThrottle, CouponDayThrottle])
 def validateCoupon(request):
     """
     Real-time coupon-code check for the Checkout page's "Apply Coupon" box.
@@ -565,10 +669,13 @@ def validateCoupon(request):
         complete_set_ids  — list[int]  (the customer's current free cart items)
 
     Response (200): { code, description, discount_amount }
-    Response (400/403/404): { error }
+    Response (400): { error, code } — one answer for every invalid code
     """
     code = request.data.get('code')
-    complete_set_ids = request.data.get('complete_set_ids') or []
+    complete_set_ids = _int_id_list(request.data.get('complete_set_ids') or [])
+    if complete_set_ids is None:
+        return Response({'error': 'complete_set_ids must be a list of ids.'},
+                        status=status.HTTP_400_BAD_REQUEST)
 
     is_authenticated = bool(request.user and request.user.is_authenticated)
     customer = request.user if is_authenticated else None
@@ -611,6 +718,7 @@ def validateCoupon(request):
 @api_view(['POST'])
 @authentication_classes(AUTH_CLASSES)
 @permission_classes([IsAuthenticated])
+@throttle_classes([CreatePendingThrottle])
 def createPendingOrder(request):
     """
     Create a pending (UNPAID) OrderInfo from the items in the customer's cart.
@@ -638,7 +746,7 @@ def createPendingOrder(request):
     """
     data             = request.data
     complete_set_ids = data.get('complete_set_ids', [])
-    shipping_method  = data.get('shipping_method', '')
+    shipping_method  = data.get('shipping_method') or ''
     # Informational only: the country that prices the order is derived from
     # the shipping address below (_checkout_country), never from this string.
     posted_country   = data.get('country', '')
@@ -647,11 +755,24 @@ def createPendingOrder(request):
     # Always prefer the authenticated user's e-mail over whatever the client sends.
     email = getattr(request.user, 'email', None) or getattr(request.user, 'username', None) or email
 
+    # A blacklisted account may not start a NEW checkout. (confirm_payment
+    # is deliberately not checked: a captured payment is always settled.)
+    if request.user.in_blacklist:
+        return _blocked_response()
+
     if not complete_set_ids:
         return Response(
             {'error': 'complete_set_ids is required'},
             status=status.HTTP_400_BAD_REQUEST,
         )
+    complete_set_ids = _int_id_list(complete_set_ids)
+    if complete_set_ids is None:
+        return Response({'error': 'complete_set_ids must be a list of ids'},
+                        status=status.HTTP_400_BAD_REQUEST)
+    if not isinstance(shipping_method, str) or not isinstance(coupon_code, (str, type(None))) \
+            or not isinstance(email, str):
+        return Response({'error': 'Invalid shipping_method, email or coupon_code'},
+                        status=status.HTTP_400_BAD_REQUEST)
 
     # Every requested item must actually belong to this customer — otherwise
     # Step 0a below (which cancels whatever UNPAID order currently holds a
@@ -762,9 +883,11 @@ def createPendingOrder(request):
                 shipping_cost=0,
                 total_amount=0,
             )
-            order.save()
-        except Exception as exc:
-            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            save_new_order(order)
+        except Exception:
+            logging.getLogger(__name__).exception('Could not create the pending order')
+            transaction.set_rollback(True)
+            return Response(GENERIC_ORDER_ERROR, status=status.HTTP_400_BAD_REQUEST)
 
         # ── Step 2: link the complete sets ─────────────────────────────────────
         CompleteSet.objects.filter(id__in=complete_set_ids).update(order=order)
@@ -995,7 +1118,7 @@ def guestCart(request):
     cart = _get_or_create_guest_cart(request)
 
     if action == 'add':
-        cs_id = request.data.get('complete_set_id')
+        cs_id = _single_id(request.data.get('complete_set_id'))
         # Only an item this session created (or already holds) and that is not
         # on an order. Anything else is silently ignored, exactly like a
         # missing id, so another shopper's item can't be pulled in by id.
@@ -1003,7 +1126,7 @@ def guestCart(request):
                 and _caller_owns_complete_set(request, cs_id):
             cart.eyeglasses_set.add(cs_id)
     elif action == 'remove':
-        cs_id = request.data.get('complete_set_id')
+        cs_id = _single_id(request.data.get('complete_set_id'))
         if cs_id:
             cart.eyeglasses_set.remove(cs_id)
 
@@ -1016,6 +1139,7 @@ def guestCart(request):
 @api_view(['POST'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([AllowAny])
+@throttle_classes([CreatePendingThrottle])
 def createPendingOrderGuest(request):
     """
     Create a pending (UNPAID) OrderInfo for a guest (unauthenticated) user.
@@ -1031,26 +1155,50 @@ def createPendingOrderGuest(request):
 
     data             = request.data
     complete_set_ids = data.get('complete_set_ids', [])
-    email            = (data.get('email') or '').strip()
+    raw_email        = data.get('email') or ''
     address_data     = data.get('address_data', {})
-    shipping_method  = data.get('shipping_method', '')
+    shipping_method  = data.get('shipping_method') or ''
     posted_country   = data.get('country', '')
     coupon_code      = data.get('coupon_code')
 
+    if not isinstance(raw_email, str):
+        return Response({'error': 'A valid email is required for guest checkout'},
+                        status=status.HTTP_400_BAD_REQUEST)
+    email = raw_email.strip()
     if not email:
         return Response({'error': 'Email is required for guest checkout'},
                         status=status.HTTP_400_BAD_REQUEST)
     if not complete_set_ids:
         return Response({'error': 'complete_set_ids is required'},
                         status=status.HTTP_400_BAD_REQUEST)
+    complete_set_ids = _int_id_list(complete_set_ids)
+    if complete_set_ids is None:
+        return Response({'error': 'complete_set_ids must be a list of ids'},
+                        status=status.HTTP_400_BAD_REQUEST)
+    if not isinstance(shipping_method, str) or not isinstance(coupon_code, (str, type(None))):
+        return Response({'error': 'Invalid shipping_method or coupon_code'},
+                        status=status.HTTP_400_BAD_REQUEST)
     if not isinstance(address_data, dict):
         return Response({'error': 'address_data is required'},
                         status=status.HTTP_400_BAD_REQUEST)
     required_addr = ['full_name', 'phone', 'address', 'city', 'province_state', 'country', 'post_code']
     for field in required_addr:
-        if not address_data.get(field, '').strip():
+        value = address_data.get(field, '')
+        if not isinstance(value, str) or not value.strip():
             return Response({'error': f'{field} is required in address_data'},
                             status=status.HTTP_400_BAD_REQUEST)
+
+    from General.models import Address as _Address
+    for field in required_addr:
+        limit = _Address._meta.get_field(field).max_length
+        if limit and len(address_data[field].strip()) > limit:
+            return Response({'error': f'{field} is too long'}, status=status.HTTP_400_BAD_REQUEST)
+    if len(email) > 254:
+        return Response({'error': 'Email is too long'}, status=status.HTTP_400_BAD_REQUEST)
+
+    # A guest using the address of a blacklisted account is blocked too.
+    if _email_is_blacklisted(email):
+        return _blocked_response()
 
     # Country from the shipping address, US/Canada only (see _checkout_country).
     country, country_error = _checkout_country(address_data['country'], posted_country)
@@ -1137,9 +1285,11 @@ def createPendingOrderGuest(request):
                 shipping_cost=0,
                 total_amount=0,
             )
-            order.save()
-        except Exception as exc:
-            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+            save_new_order(order)
+        except Exception:
+            logging.getLogger(__name__).exception('Could not create the pending order')
+            transaction.set_rollback(True)
+            return Response(GENERIC_ORDER_ERROR, status=status.HTTP_400_BAD_REQUEST)
 
         # Link complete sets
         CompleteSet.objects.filter(id__in=complete_set_ids).update(order=order)
