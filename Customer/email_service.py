@@ -94,6 +94,69 @@ def send_newsletter_confirmation(email: str) -> None:
     logger.info('Newsletter confirmation sent')
 
 
+def _scope_phrase(scope):
+    return {'frame': 'frames', 'lens': 'lenses'}.get(scope, 'your order')
+
+
+def send_welcome_coupon_email(email: str, coupon, cfg) -> None:
+    """Email a newsletter subscriber their one-time welcome coupon.
+
+    Sent from the same address as every other site email
+    (settings.DEFAULT_FROM_EMAIL); replies go to hello@. Raises on failure so
+    the caller can avoid recording coupon_emailed_at."""
+    if not email:
+        return
+    percent = f'{cfg.discount_percent.normalize():f}'
+    expires = coupon.expire_date
+    expires_text = f'{expires.strftime("%B")} {expires.day}, {expires.year}'
+    min_order = coupon.min_order_amount
+    max_discount = coupon.max_discount_amount
+    scope_text = _scope_phrase(cfg.scope)
+    context = {
+        'email':        email,
+        'code':         coupon.code,
+        'percent':      percent,
+        'expires_text': expires_text,
+        'min_order':    f'{min_order:.2f}' if min_order else None,
+        'max_discount': f'{max_discount:.2f}' if max_discount else None,
+        'scope_text':   scope_text,
+        'site_url':     SITE_URL,
+    }
+    lines = [
+        f'Thanks for subscribing to Eyelovewear! Here is your {percent}% off {scope_text}.',
+        '',
+        f'Your code: {coupon.code}',
+        f'Valid through: {expires_text}',
+        'One-time use, on your first order, with this email address.',
+    ]
+    if min_order:
+        lines.append(f'Minimum order: ${min_order:.2f} (before shipping).')
+    if max_discount:
+        lines.append(f'Maximum discount: ${max_discount:.2f}.')
+    lines += [
+        '',
+        'How to use it: add your glasses to the cart, then enter the code in the '
+        '"Coupon" box at checkout (use the same email address you subscribed with).',
+        '',
+        f'Shop now: {SITE_URL}/products',
+        '',
+        'Questions? Just reply to this email.',
+    ]
+    with translation.override('en'):
+        subject = f'Your {percent}% off code from Eyelovewear'
+        html_content = render_to_string('email/newsletter_coupon.html', context)
+        msg = EmailMultiAlternatives(
+            subject=subject,
+            body='\n'.join(lines),
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            to=[email],
+            reply_to=[settings.NEWSLETTER_REPLY_TO],
+        )
+        msg.attach_alternative(html_content, 'text/html')
+        msg.send()
+    logger.info('Welcome coupon email sent')
+
+
 def send_password_reset_code(email: str, code: str, first_name: str = '') -> None:
     """Send a 6-digit password reset verification code."""
     if not email:
