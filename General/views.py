@@ -38,15 +38,44 @@ def getPageImage(request):
     return Response(serializer.data)
 
 
+SUBSCRIBE_EMAIL_LIMIT = 5            # requests per normalised email ...
+SUBSCRIBE_EMAIL_WINDOW = 24 * 3600   # ... per day (on top of the per-IP limit)
+
+
+def _subscribe_email_limited(email):
+    """True once this address was submitted too often (stops the form being
+    used to hammer one inbox / probe one address). Shared DB cache, so it
+    holds across gunicorn workers."""
+    import hashlib
+    from django.core.cache import cache
+    key = 'subscribe-email:' + hashlib.sha256(email.encode()).hexdigest()
+    cache.add(key, 0, SUBSCRIBE_EMAIL_WINDOW)
+    try:
+        return cache.incr(key) > SUBSCRIBE_EMAIL_LIMIT
+    except ValueError:  # expired between add() and incr()
+        cache.set(key, 1, SUBSCRIBE_EMAIL_WINDOW)
+        return False
+
+
 @api_view(['POST'])
 @permission_classes([AllowAny])
 @throttle_classes([SubscribeThrottle])
 def subscribe_newsletter(request):
     """
-    Subscribe an email address to the newsletter.
-    Returns the same 200 response whether the address is new or already subscribed
-    to prevent email enumeration.
+    Subscribe an email address; a NEW subscriber also gets a one-time welcome
+    coupon (rules from WelcomeCouponSettings, editable in the admin).
+
+    200 {status: 'subscribed', message, coupon: {...} | null}   new subscriber
+    200 {status: 'already_subscribed', message}                 known address
+        (never carries a code and never re-sends one)
+    400 {error}  bad email         429  throttled
+    The whole subscription is one transaction: if the coupon cannot be
+    created nothing is stored and the visitor can simply try again.
     """
+    from django.db import transaction
+    from . import welcome_coupon
+    from .models import WelcomeCouponSettings
+
     raw_email = request.data.get('email', '')
     if not isinstance(raw_email, str):
         return Response({'error': 'Please enter a valid email address.'}, status=400)
@@ -62,26 +91,69 @@ def subscribe_newsletter(request):
     except ValidationError:
         return Response({'error': 'Please enter a valid email address.'}, status=400)
 
-    subscriber, created = NewsletterSubscriber.objects.get_or_create(
-        email=email,
-        defaults={'is_active': True},
-    )
+    if _subscribe_email_limited(email):
+        return Response({'detail': 'Request was throttled.'}, status=429)
 
-    if not created and not subscriber.is_active:
-        # Re-activate a previously unsubscribed address
-        subscriber.is_active = True
-        subscriber.save(update_fields=['is_active'])
-        created = True  # treat re-subscribe the same as new for email purposes
+    cfg = WelcomeCouponSettings.load()
+    coupon = None
+    with transaction.atomic():
+        subscriber, created = NewsletterSubscriber.objects.get_or_create(
+            email=email, defaults={'is_active': True})
+        if created:
+            if cfg.is_enabled:
+                coupon = welcome_coupon.issue_welcome_coupon(subscriber, cfg)
+                if cfg.send_email:
+                    transaction.on_commit(
+                        lambda sid=subscriber.pk, cid=coupon.pk:
+                        welcome_coupon.send_coupon_email_after_commit(sid, cid))
+            else:
+                transaction.on_commit(lambda: _send_plain_confirmation(email))
+        elif not subscriber.is_active:
+            # A previously unsubscribed address coming back: re-activate it,
+            # but it is not a new subscriber, so no (second) coupon.
+            subscriber.is_active = True
+            subscriber.save(update_fields=['is_active'])
 
-    if created:
-        try:
-            from Customer.email_service import send_newsletter_confirmation
-            send_newsletter_confirmation(email)
-        except Exception:
-            import logging
-            logging.getLogger(__name__).exception('Failed to send newsletter confirmation')
+    if not created:
+        return Response({
+            'status': 'already_subscribed',
+            'message': "You're already subscribed. Your welcome offer was sent "
+                       "when you first signed up.",
+        }, status=200)
+    return Response({
+        'status': 'subscribed',
+        'message': 'Thank you for subscribing!',
+        'coupon': welcome_coupon.coupon_payload(coupon, cfg) if coupon else None,
+    }, status=200)
 
-    return Response({'message': 'Thank you for subscribing!'}, status=200)
+
+def _send_plain_confirmation(email):
+    """Welcome-offer switched off: keep the old plain confirmation email."""
+    try:
+        from Customer.email_service import send_newsletter_confirmation
+        send_newsletter_confirmation(email)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception('Failed to send newsletter confirmation')
+
+
+@api_view(['GET'])
+@permission_classes([AllowAny])
+def welcome_offer(request):
+    """Public description of the subscribe-popup offer, so the frontend never
+    hard-codes "50% off". No per-subscriber data."""
+    from .models import WelcomeCouponSettings
+    cfg = WelcomeCouponSettings.load()
+    return Response({
+        'enabled': cfg.is_enabled,
+        'discount_percent': float(cfg.discount_percent),
+        'valid_days': cfg.validity_days,
+        'min_order_amount': (str(cfg.min_order_amount)
+                             if cfg.min_order_amount is not None else None),
+        'max_discount_amount': (str(cfg.max_discount_amount)
+                                if cfg.max_discount_amount is not None else None),
+        'scope': cfg.scope,
+    })
 
 
 @api_view(['GET'])

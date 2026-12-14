@@ -26,6 +26,7 @@ import requests
 from django.conf import settings
 from django.db import transaction
 
+from General import coupon_rules
 from .models import CompleteSet, OrderInfo, OrderPayment
 from .service.order_service import OrderService, normalize_country
 
@@ -356,6 +357,13 @@ def settle_order_payment(order_filter, paypal_order_id, *, payment_response=None
         )
 
         problems = settlement_problems(order)
+        if not problems:
+            # The one place a coupon use is counted: this order is about to be
+            # PAID. If the code's limit was taken by another paid order in the
+            # meantime, the payment still stands but staff must look at it.
+            coupon_problem = coupon_rules.claim_for_paid_order(order)
+            if coupon_problem:
+                problems.append(coupon_problem)
         if problems:
             OrderInfo.objects.filter(pk=order.pk).update(
                 payment_status='PROCESSING',

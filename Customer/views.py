@@ -494,10 +494,17 @@ def getCustomerCoupon(request):
     # plain `valid_customer=user` filter would only ever show coupons
     # this customer was individually added to and silently hide every
     # general/sitewide promo code, which is most of them.
-    coupon = Coupon.objects.filter(online=True).filter(
+    # Personal coupons (the newsletter welcome code, tied to one subscriber)
+    # are never listed: with an empty valid_customer they would otherwise show
+    # up in EVERY customer's list.
+    from General.coupon_rules import site_today
+    today = site_today()
+    coupon = Coupon.objects.filter(online=True, newsletter_subscriber__isnull=True).filter(
         Q(valid_customer=user) | Q(valid_customer__isnull=True)
     ).filter(
-        Q(expire_date__isnull=True) | Q(expire_date__gte=timezone.now().date())
+        Q(expire_date__isnull=True) | Q(expire_date__gte=today)
+    ).filter(
+        Q(valid_from__isnull=True) | Q(valid_from__lte=today)
     ).distinct()
     serializer = CustomerCouponSerializer(coupon, many=True)
     return Response(serializer.data)

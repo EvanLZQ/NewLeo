@@ -207,6 +207,8 @@ ANYMAIL = {
 }
 DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'Eyelovewear <noreply@eyelovewear.com>')
 SERVER_EMAIL = DEFAULT_FROM_EMAIL
+# Replies to the newsletter welcome-coupon email go here.
+NEWSLETTER_REPLY_TO = os.environ.get('NEWSLETTER_REPLY_TO', 'hello@eyelovewear.com')
 # Password validation
 # https://docs.djangoproject.com/en/4.1/ref/settings/#auth-password-validators
 
