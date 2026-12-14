@@ -342,7 +342,7 @@ class WelcomeCouponSettings(models.Model):
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):
-        return 'Welcome coupon settings'
+        return '订阅欢迎优惠券设置'
 
     def clean(self):
         from django.core.exceptions import ValidationError

@@ -123,7 +123,7 @@ def send_welcome_coupon_email(email: str, coupon, cfg) -> None:
         'site_url':     SITE_URL,
     }
     lines = [
-        f'Thanks for subscribing to Eyelovewear! Here is your {percent}% off {scope_text}.',
+        f'Thanks for subscribing to Eyelovewear! Here is your code for {percent}% off {scope_text}.',
         '',
         f'Your code: {coupon.code}',
         f'Valid through: {expires_text}',
