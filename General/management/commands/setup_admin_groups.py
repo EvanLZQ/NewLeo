@@ -8,7 +8,8 @@
     1. 先执行 manage.py migrate
     2. 再执行本命令（会建组、设权限、创建 can_edit_prices 自定义权限）
     3. 在 Admin > Users 页面把员工账号加到对应组，并打开 is_staff
-    4. 价格字段权限（can_edit_prices）默认不分配给任何组，如需授权请通过 Admin > 用户 单独赋权
+    4. 优惠券规则权限 General.can_edit_coupon_rules 默认授予老板组（客服只读）
+    5. 价格字段权限（can_edit_prices）默认不分配给任何组，如需授权请通过 Admin > 用户 单独赋权
 
 组名对照（内部代号 → 中文组名）：
     老板 (boss) = 老板
@@ -161,6 +162,11 @@ class Command(BaseCommand):
             ('General', 'change_imageupload'),
             ('General', 'delete_imageupload'),
             ('General', 'view_newslettersubscriber'),
+            # 优惠券规则：使用次数/最低金额/封顶/有效期/折扣 + 订阅欢迎券设置
+            ('General', 'can_edit_coupon_rules'),
+            ('General', 'view_couponredemption'),   # 使用台账：只读
+            ('General', 'view_welcomecouponsettings'),
+            ('General', 'change_welcomecouponsettings'),  # 单例：不给 add/delete
 
             # ── Prescription ──────────────────────────────────────────────────
             ('Prescription', 'view_prescriptioninfo'),
@@ -271,6 +277,8 @@ class Command(BaseCommand):
             ('Product', 'view_productreview'),
             ('Product', 'change_productreview'),
             ('General', 'view_coupon'),
+            ('General', 'view_couponredemption'),
+            ('General', 'view_welcomecouponsettings'),
             ('General', 'view_address'),
             ('Prescription', 'view_prescriptioninfo'),
             ('Prescription', 'view_prescriptionprism'),

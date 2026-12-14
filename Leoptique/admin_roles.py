@@ -19,6 +19,11 @@ GROUP_CS = '客服'
 # 每个 Admin/Inline 在 PRICE_FIELDS 类属性里列出本模型的价格字段
 PRICE_PERM = 'Product.can_edit_prices'
 
+# 优惠券规则权限（General.can_edit_coupon_rules）：可修改优惠券的使用规则
+# （次数上限、最低金额、封顶、有效期、折扣）和订阅欢迎优惠券设置。
+# 老板组默认拥有（见 setup_admin_groups）；客服/仓库没有 → 只读。
+COUPON_RULES_PERM = 'General.can_edit_coupon_rules'
+
 # 仓库/客服各模型的可编辑字段白名单
 # key 格式：app_label.model_name（全小写，匹配 _meta.app_label + _meta.model_name）
 EDITABLE_FIELDS = {
@@ -47,6 +52,9 @@ class RoleFieldPermissionMixin:
 
     # 子类设置本模型/inline 的价格字段名列表
     PRICE_FIELDS = ()
+    # 拥有其中【任意一个】权限即可编辑 PRICE_FIELDS（默认只有 can_edit_prices；
+    # 优惠券 Admin 额外接受 can_edit_coupon_rules）
+    PRICE_PERMS = (PRICE_PERM,)
 
     def get_readonly_fields(self, request, obj=None):
         readonly = list(super().get_readonly_fields(request, obj))
@@ -58,7 +66,7 @@ class RoleFieldPermissionMixin:
         recognized = user_groups & {GROUP_BOSS, GROUP_WAREHOUSE, GROUP_CS}
 
         # 价格字段保护（非 superuser 且无 can_edit_prices 权限）
-        if not request.user.has_perm(PRICE_PERM):
+        if not any(request.user.has_perm(p) for p in self.PRICE_PERMS):
             for f in self.PRICE_FIELDS:
                 if f not in readonly:
                     readonly.append(f)
