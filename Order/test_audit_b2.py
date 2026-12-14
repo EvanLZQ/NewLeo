@@ -34,6 +34,9 @@ class _Throttled(_Base):
 
 # ── P2-4: coupon codes cannot be told apart / enumerated ─────────────────────
 
+from General.coupon_rules import site_today  # noqa: E402  (expiry is a Toronto calendar day)
+
+
 class CouponEnumerationTests(_Throttled):
     def _validate(self, code, **extra):
         return APIClient().post('/api/order/validate_coupon', {'code': code, **extra}, format='json')
@@ -41,13 +44,19 @@ class CouponEnumerationTests(_Throttled):
     def test_every_failure_is_the_same_answer(self):
         Coupon.objects.create(code='OFF', online=False)
         Coupon.objects.create(code='OLD', online=True,
-                              expire_date=timezone.now().date() - datetime.timedelta(days=1))
+                              expire_date=site_today() - datetime.timedelta(days=1))
         private = Coupon.objects.create(code='VIP', online=True)
         private.valid_customer.add(self.user)
         answers = {c: self._validate(c) for c in ('NOPE', 'OFF', 'OLD', 'VIP')}
-        bodies = {(r.status_code, r.data['error'], r.data['code']) for r in answers.values()}
-        self.assertEqual(len(bodies), 1, answers)
+        # Unknown, switched off and meant-for-someone-else are indistinguishable.
+        # (An expired code now says so with its own `code`: it tells a caller
+        # who already holds the code why it stopped working, nothing more.)
+        generic = {c: r for c, r in answers.items() if c != 'OLD'}
+        bodies = {(r.status_code, r.data['error'], r.data['code']) for r in generic.values()}
+        self.assertEqual(len(bodies), 1, generic)
         self.assertEqual(next(iter(bodies))[0], 400)
+        self.assertEqual((answers['OLD'].status_code, answers['OLD'].data['code']),
+                         (400, 'coupon_expired'))
 
     def test_valid_code_still_works_and_empty_code_is_a_400(self):
         Coupon.objects.create(code='SAVE10', online=True)
