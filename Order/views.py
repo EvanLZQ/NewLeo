@@ -344,32 +344,57 @@ def _detach_paid_order_address(address):
 COUPON_INVALID_MESSAGE = 'This coupon code is not valid for this order.'
 
 
-def _resolve_coupon(code, customer):
+def _rule_error_response(exc):
+    """400 for a CouponRuleError. Generic failures keep the exact legacy body."""
+    body = {'error': exc.message, 'code': exc.code}
+    body.update(exc.extra)
+    return Response(body, status=status.HTTP_400_BAD_REQUEST)
+
+
+def _resolve_coupon(code, customer, email=None):
     """
     Look up and validate a coupon code. `customer` is the CustomerInfo
-    instance for an authenticated request, or None for a guest.
+    instance for an authenticated request, or None for a guest. `email` is the
+    order email (None = not known yet, e.g. a cart preview without one).
     Returns (coupon, error_response) — exactly one of the two is non-None.
+
+    Unknown / switched-off / meant-for-someone-else codes all get the same
+    generic answer (audit P2-4); expiry, not-yet-valid, usage limits and the
+    like get their own `code` (they only ever say something about a code the
+    caller already holds). The minimum order amount needs the cart and is
+    checked separately (_coupon_min_order_error).
     """
+    from General import coupon_rules
     from General.models import Coupon
     if code is not None and not isinstance(code, str):
         code = ''
     code = (code or '').strip()
     if not code:
         return None, Response({'error': 'Coupon code is required.'}, status=status.HTTP_400_BAD_REQUEST)
-    # One answer for every way a code can fail (unknown, switched off, expired,
-    # meant for other customers): the status and wording must not tell a
-    # guesser which codes exist (audit P2-4).
     invalid = Response({'error': COUPON_INVALID_MESSAGE, 'code': 'invalid_coupon'},
                        status=status.HTTP_400_BAD_REQUEST)
     coupon = Coupon.objects.filter(code__iexact=code, online=True).order_by('id').first()
     if coupon is None:
         return None, invalid
-    if coupon.expire_date and coupon.expire_date < timezone.now().date():
-        return None, invalid
     if coupon.valid_customer.exists():
         if not customer or not coupon.valid_customer.filter(id=customer.id).exists():
             return None, invalid
+    norm_email = coupon_rules.normalize_email(email) if email is not None else None
+    try:
+        coupon_rules.check_coupon(coupon, customer, norm_email)
+    except coupon_rules.CouponRuleError as exc:
+        return None, _rule_error_response(exc)
     return coupon, None
+
+
+def _coupon_min_order_error(coupon, complete_sets):
+    """None, or a 400 Response when the cart is below the coupon's minimum."""
+    from General import coupon_rules
+    try:
+        coupon_rules.check_min_order(coupon, complete_sets)
+    except coupon_rules.CouponRuleError as exc:
+        return _rule_error_response(exc)
+    return None
 
 
 def _preview_coupon_discount(coupon, customer, complete_sets):
@@ -391,7 +416,14 @@ def _preview_coupon_discount(coupon, customer, complete_sets):
     # Order-level discount comes off what is left after the item discounts,
     # exactly as calculate_sub_total applies it.
     items_total = OrderService.calculate_items_total(shell_order, complete_sets)
-    total_discount += OrderService.calculate_order_discount(shell_order, items_total)
+    order_discount = OrderService.calculate_order_discount(shell_order, items_total)
+    total_discount += order_discount
+    cap = coupon.max_discount_amount
+    if cap is not None:
+        # Same clamp calculate_sub_total applies (merchandise discount only).
+        raw_total = sum((Decimal(str(cs.sub_total)) for cs in complete_sets), Decimal('0'))
+        effective = raw_total - (items_total - order_discount)
+        total_discount = min(effective, Decimal(str(cap)))
     return total_discount
 
 
@@ -680,7 +712,15 @@ def validateCoupon(request):
     is_authenticated = bool(request.user and request.user.is_authenticated)
     customer = request.user if is_authenticated else None
 
-    coupon, error = _resolve_coupon(code, customer)
+    # Order email for the per-customer / personal-code rules: the account's
+    # own email when signed in, else the optional `email` a guest typed.
+    if is_authenticated:
+        preview_email = getattr(request.user, 'email', None) or getattr(request.user, 'username', None)
+    else:
+        raw_email = request.data.get('email')
+        preview_email = raw_email if isinstance(raw_email, str) and raw_email.strip() else None
+
+    coupon, error = _resolve_coupon(code, customer, preview_email)
     if error:
         return error
 
@@ -693,6 +733,9 @@ def validateCoupon(request):
     complete_sets = list(CompleteSet.objects.filter(
         id__in=complete_set_ids, saved_for_later=False, order__isnull=True,
     ).select_related('frame').prefetch_related('frame__productPromotion'))
+    min_error = _coupon_min_order_error(coupon, complete_sets)
+    if min_error:
+        return min_error
     country = normalize_country(request.data.get('country')) or ''
     shipping_method = request.data.get('shipping_method') or ''
     pair_count = len(complete_sets) if (country and shipping_method) else None
@@ -785,7 +828,7 @@ def createPendingOrder(request):
 
     coupon = None
     if coupon_code:
-        coupon, error = _resolve_coupon(coupon_code, request.user)
+        coupon, error = _resolve_coupon(coupon_code, request.user, email)
         if error:
             return error
 
@@ -908,6 +951,12 @@ def createPendingOrder(request):
             .prefetch_related('frame__productPromotion')
             .filter(order=order)
         )
+        if coupon:
+            min_error = _coupon_min_order_error(coupon, linked_sets_list)
+            if min_error:
+                # Undo the whole attempt (cancellations, address, order shell).
+                transaction.set_rollback(True)
+                return min_error
         bogo = bogo_discount_for_sets(linked_sets_list)
         bogo_ids = bogo_free_item_ids(linked_sets_list)
         coupon_saving = Decimal('0')
@@ -1215,7 +1264,7 @@ def createPendingOrderGuest(request):
     if coupon_code:
         # customer=None — a coupon scoped to specific customers is correctly
         # rejected for guest checkout by _resolve_coupon.
-        coupon, error = _resolve_coupon(coupon_code, None)
+        coupon, error = _resolve_coupon(coupon_code, None, email)
         if error:
             return error
 
@@ -1305,6 +1354,12 @@ def createPendingOrderGuest(request):
             .prefetch_related('frame__productPromotion')
             .filter(order=order)
         )
+        if coupon:
+            min_error = _coupon_min_order_error(coupon, linked_sets_list)
+            if min_error:
+                # Undo the whole attempt (cancellations, address, order shell).
+                transaction.set_rollback(True)
+                return min_error
         bogo = bogo_discount_for_sets(linked_sets_list)
         bogo_ids = bogo_free_item_ids(linked_sets_list)
         coupon_saving = Decimal('0')

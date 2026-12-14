@@ -312,8 +312,17 @@ class OrderService:
         complete_sets = OrderService.complete_sets_for_order(order)
         total = OrderService.calculate_items_total(order, complete_sets)
         if OrderService.is_coupon_applicable(order):
-            # Coupon path — unchanged behaviour
-            return money(total - OrderService.calculate_order_discount(order, total))
+            # Coupon path — unchanged behaviour (plus the optional cap below)
+            sub = money(total - OrderService.calculate_order_discount(order, total))
+            cap = order.coupon_used.max_discount_amount
+            if cap is not None:
+                # Cap on the coupon's merchandise discount (item + order level);
+                # the shipping discount is not part of it.
+                raw = sum((Decimal(str(cs.sub_total)) for cs in complete_sets),
+                          Decimal('0'))
+                if raw - sub > Decimal(str(cap)):
+                    sub = money(raw - Decimal(str(cap)))
+            return sub
         # BOGO path: prefetch promotions to avoid N+1 for the eligibility check.
         complete_sets_with_promos = (
             OrderService.complete_sets_for_order(order)
