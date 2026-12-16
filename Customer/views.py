@@ -241,7 +241,20 @@ def updateShoppingCart(request, cart_id):
                 # Only items this caller owns that are not on an order.
                 allowed = owned_complete_sets(request).filter(
                     id__in=add_ids, order__isnull=True).values_list('id', flat=True)
-                shopping_cart.eyeglasses_set.add(*CompleteSet.objects.filter(id__in=list(allowed)))
+                to_add = list(CompleteSet.objects.filter(id__in=list(allowed)).select_related('frame'))
+                # #5: a frame that cannot be sold cannot be NEWLY added. Pairs
+                # already in the cart are not re-checked (the cart shows a
+                # notice), so removing something else never breaks.
+                already = set(shopping_cart.eyeglasses_set.filter(
+                    id__in=[c.id for c in to_add]).values_list('id', flat=True))
+                from Product.availability import blocked_items, blocked_items_body
+                blocked = blocked_items([c for c in to_add if c.id not in already])
+                if blocked:
+                    transaction.set_rollback(True)
+                    return Response(blocked_items_body(blocked), status=status.HTTP_409_CONFLICT)
+                shopping_cart.eyeglasses_set.add(*to_add)
+                from Order.ownership import claim_for_account
+                claim_for_account(request.user, [c.id for c in to_add])
             if remove_ids:
                 shopping_cart.eyeglasses_set.remove(*remove_ids)
         return Response(ShoppingCartSerializer(shopping_cart).data, status=status.HTTP_200_OK)

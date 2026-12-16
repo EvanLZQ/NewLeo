@@ -163,6 +163,19 @@ def stamp_new_complete_set(request, complete_set):
         setattr(complete_set, key, value)
 
 
+def claim_for_account(user, complete_set_ids):
+    """Pairs a signed-out browser made, once they are in ``user``'s cart, belong
+    to that account (not to whoever later holds the browser token). Only rows
+    nobody has claimed and that are not on an order are touched."""
+    from .models import CompleteSet
+    ids = list(complete_set_ids)
+    if not ids:
+        return 0
+    return CompleteSet.objects.filter(
+        pk__in=ids, order__isnull=True, created_by__isnull=True,
+    ).update(created_by=user, guest_token='')
+
+
 # ── Prescription uploads ─────────────────────────────────────────────────────
 
 def upload_owner_fields(request):

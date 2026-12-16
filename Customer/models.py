@@ -98,21 +98,26 @@ class ShoppingCart(models.Model):
         return f"ShoppingCart #{self.pk}"
 
     def merge_with(self, other_cart):
-        # Get CompleteSet IDs from both carts
-        current_set_ids = set(self.eyeglasses_set.values_list('id', flat=True))
-        other_set_ids = set(
-            other_cart.eyeglasses_set.values_list('id', flat=True))
+        """Move other_cart's pairs into this cart. Both carts are locked (in
+        pk order, so two merges cannot deadlock) and pairs are ADDED, never
+        set(): a concurrent add to this cart can no longer be overwritten.
+        Pairs a guest made that enter an account cart are claimed by it."""
+        from django.db import transaction
+        with transaction.atomic():
+            first, second = sorted([self.pk, other_cart.pk])
+            list(ShoppingCart.objects.select_for_update().filter(pk__in=[first, second]).order_by('pk'))
+            moving = list(other_cart.eyeglasses_set.values_list('id', flat=True))
+            if moving:
+                self.eyeglasses_set.add(*moving)
+                owner = self.customer.first()
+                if owner is not None:
+                    from Order.ownership import claim_for_account
+                    claim_for_account(owner, moving)
+            self.save()
 
-        # Find unique IDs
-        unique_set_ids = current_set_ids.union(other_set_ids)
-
-        # Update this cart with the union of both sets
-        self.eyeglasses_set.set(unique_set_ids)
-        self.save()
-
-        # Clear the other cart
-        other_cart.eyeglasses_set.clear()
-        other_cart.save()
+            # Clear the other cart
+            other_cart.eyeglasses_set.clear()
+            other_cart.save()
 
     def active_sets_subtotal(self):
         return sum([cs.sub_total for cs in self.eyeglasses_set.filter(saved_for_later=False)])

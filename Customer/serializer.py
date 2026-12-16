@@ -154,6 +154,14 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
         already_in_cart = set(instance.eyeglasses_set.filter(
             id__in=wanted_ids).values_list('id', flat=True))
         keep = [i for i in wanted_ids if i in allowed or i in already_in_cart]
+        # #5: newly added pairs whose frame cannot be sold are skipped, like
+        # unowned ids; pairs already in the cart stay.
+        from Product.availability import blocked_items
+        new_ids = [i for i in keep if i not in already_in_cart]
+        if new_ids:
+            skip = {b['id'] for b in blocked_items(
+                CompleteSet.objects.filter(id__in=new_ids).select_related('frame'))}
+            keep = [i for i in keep if i not in skip]
 
         instance.eyeglasses_set.clear()
         if keep:
@@ -170,12 +178,17 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
         return obj.active_sets_subtotal()
 
     def _active_bogo_sets(self, obj):
-        return list(
-            obj.eyeglasses_set
-            .filter(saved_for_later=False, order__isnull=True)
-            .select_related('frame')
-            .prefetch_related('frame__productPromotion')
-        )
+        # #C18: a pair that cannot be bought (lens no longer offered, frame
+        # offline/sold out) takes no part in BOGO, same as the storefront.
+        from Product.availability import cart_item_blocked
+        return [
+            cs for cs in (
+                obj.eyeglasses_set
+                .filter(saved_for_later=False, order__isnull=True)
+                .select_related('frame')
+                .prefetch_related('frame__productPromotion'))
+            if not cart_item_blocked(cs)
+        ]
 
     def get_bogo_discount(self, obj):
         return str(bogo_discount_for_sets(self._active_bogo_sets(obj)))
