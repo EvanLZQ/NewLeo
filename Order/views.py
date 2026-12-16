@@ -459,6 +459,63 @@ def _total_coupon_saving(coupon, customer, complete_sets,
     return item_saving + ship_saving, item_saving
 
 
+class CouponQuote:
+    """The discount decision for one cart: BOGO amount and free frames, the
+    coupon's item saving and total saving, and which of the two applies."""
+    __slots__ = ('bogo', 'bogo_ids', 'coupon_saving', 'total_coupon', 'applied')
+
+    def __init__(self, bogo, bogo_ids, coupon_saving, total_coupon, applied):
+        self.bogo = bogo
+        self.bogo_ids = bogo_ids
+        self.coupon_saving = coupon_saving
+        self.total_coupon = total_coupon
+        self.applied = applied      # 'coupon' | 'bogo' | 'none'
+
+
+def _fresh_quote_sets(complete_set_ids):
+    """The open (unsaved, unordered) pairs among ``complete_set_ids``, each
+    priced from the price table as it is NOW, in memory only (nothing is
+    written). Order creation freezes the same numbers with
+    ``_reprice_linked_sets``; the cart GET shows them. Returns (sets, error):
+    error is a 400 Response when a pair can no longer be made."""
+    sets = list(CompleteSet.objects.filter(
+        id__in=list(complete_set_ids), saved_for_later=False, order__isnull=True,
+    ).select_related('frame').prefetch_related('frame__productPromotion'))
+    try:
+        for complete_set in sets:
+            complete_set.sub_total = OrderService.calculate_complete_set_sub_total(complete_set)
+    except LensNotOffered as exc:
+        return None, Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+    return sets, None
+
+
+def _coupon_quote(coupon, customer, complete_sets, country, shipping_method):
+    """THE quote logic, shared by validate_coupon (preview) and both
+    create_pending views: coupon minimum, BOGO, coupon saving (items and
+    shipping) and the bigger-saving-wins decision (a tie goes to the coupon).
+    ``complete_sets`` must already carry their current prices
+    (_fresh_quote_sets for a preview, the re-priced rows for an order).
+    Returns (CouponQuote, None) or (None, 400 Response)."""
+    if coupon:
+        min_error = _coupon_min_order_error(coupon, complete_sets)
+        if min_error:
+            return None, min_error
+    bogo = bogo_discount_for_sets(complete_sets)
+    bogo_ids = bogo_free_item_ids(complete_sets)
+    coupon_saving = Decimal('0')
+    total_coupon = Decimal('0')
+    applied = 'none'
+    if coupon:
+        total_coupon, coupon_saving = _total_coupon_saving(
+            coupon, customer, complete_sets,
+            country or None, shipping_method or None, len(complete_sets),
+        )
+        applied = 'bogo' if bogo > total_coupon else 'coupon'
+    elif bogo > 0:
+        applied = 'bogo'
+    return CouponQuote(bogo, bogo_ids, coupon_saving, total_coupon, applied), None
+
+
 # ── PayPal server-side verification ─────────────────────────────────────────
 # Lives in Order/payments.py (shared with the webhook and the reconcile
 # command). Re-exported here so existing imports keep working.
@@ -730,31 +787,23 @@ def validateCoupon(request):
             status=status.HTTP_403_FORBIDDEN,
         )
 
-    complete_sets = list(CompleteSet.objects.filter(
-        id__in=complete_set_ids, saved_for_later=False, order__isnull=True,
-    ).select_related('frame').prefetch_related('frame__productPromotion'))
-    min_error = _coupon_min_order_error(coupon, complete_sets)
-    if min_error:
-        return min_error
+    # Same prices and the same decision logic as order creation.
+    complete_sets, error = _fresh_quote_sets(complete_set_ids)
+    if error:
+        return error
     country = normalize_country(request.data.get('country')) or ''
     shipping_method = request.data.get('shipping_method') or ''
-    pair_count = len(complete_sets) if (country and shipping_method) else None
-    coupon_discount = _preview_coupon_discount(coupon, customer, complete_sets)
-    bogo = bogo_discount_for_sets(complete_sets)
-    bogo_ids = bogo_free_item_ids(complete_sets)
-    total_coupon, _ = _total_coupon_saving(
-        coupon, customer, complete_sets,
-        country or None, shipping_method or None, pair_count,
-    )
-    applied = 'bogo' if bogo > total_coupon else 'coupon'
+    quote, error = _coupon_quote(coupon, customer, complete_sets, country, shipping_method)
+    if error:
+        return error
 
     return Response({
         'code': coupon.code,
         'description': coupon.description or '',
-        'discount_amount': str(coupon_discount),
-        'bogo_discount': str(bogo),
-        'bogo_free_item_ids': bogo_ids,
-        'applied_discount': applied,
+        'discount_amount': str(quote.coupon_saving),
+        'bogo_discount': str(quote.bogo),
+        'bogo_free_item_ids': quote.bogo_ids,
+        'applied_discount': 'bogo' if quote.applied == 'bogo' else 'coupon',
     }, status=status.HTTP_200_OK)
 
 
@@ -951,30 +1000,18 @@ def createPendingOrder(request):
             .prefetch_related('frame__productPromotion')
             .filter(order=order)
         )
-        if coupon:
-            min_error = _coupon_min_order_error(coupon, linked_sets_list)
-            if min_error:
-                # Undo the whole attempt (cancellations, address, order shell).
-                transaction.set_rollback(True)
-                return min_error
-        bogo = bogo_discount_for_sets(linked_sets_list)
-        bogo_ids = bogo_free_item_ids(linked_sets_list)
-        coupon_saving = Decimal('0')
-        applied_discount = 'none'
-
-        if coupon:
-            total_coupon, coupon_saving = _total_coupon_saving(
-                coupon, request.user, linked_sets_list,
-                country, shipping_method, len(linked_sets_list),
-            )
-            if bogo > total_coupon:
-                order.coupon_used = None
-                OrderInfo.objects.filter(pk=order.pk).update(coupon_used=None)
-                applied_discount = 'bogo'
-            else:
-                applied_discount = 'coupon'
-        elif bogo > 0:
-            applied_discount = 'bogo'
+        quote, quote_error = _coupon_quote(
+            coupon, request.user, linked_sets_list, country, shipping_method)
+        if quote_error:
+            # Undo the whole attempt (cancellations, address, order shell).
+            transaction.set_rollback(True)
+            return quote_error
+        bogo, bogo_ids = quote.bogo, quote.bogo_ids
+        coupon_saving = quote.coupon_saving
+        applied_discount = quote.applied
+        if coupon and applied_discount == 'bogo':
+            order.coupon_used = None
+            OrderInfo.objects.filter(pk=order.pk).update(coupon_used=None)
 
         # ── Step 3: calculate totals ───────────────────────────────────────────
         # order.coupon_used is correct now (None if BOGO won above), so
@@ -1366,30 +1403,18 @@ def createPendingOrderGuest(request):
             .prefetch_related('frame__productPromotion')
             .filter(order=order)
         )
-        if coupon:
-            min_error = _coupon_min_order_error(coupon, linked_sets_list)
-            if min_error:
-                # Undo the whole attempt (cancellations, address, order shell).
-                transaction.set_rollback(True)
-                return min_error
-        bogo = bogo_discount_for_sets(linked_sets_list)
-        bogo_ids = bogo_free_item_ids(linked_sets_list)
-        coupon_saving = Decimal('0')
-        applied_discount = 'none'
-
-        if coupon:
-            total_coupon, coupon_saving = _total_coupon_saving(
-                coupon, None, linked_sets_list,
-                country, shipping_method, len(linked_sets_list),
-            )
-            if bogo > total_coupon:
-                order.coupon_used = None
-                OrderInfo.objects.filter(pk=order.pk).update(coupon_used=None)
-                applied_discount = 'bogo'
-            else:
-                applied_discount = 'coupon'
-        elif bogo > 0:
-            applied_discount = 'bogo'
+        quote, quote_error = _coupon_quote(
+            coupon, None, linked_sets_list, country, shipping_method)
+        if quote_error:
+            # Undo the whole attempt (cancellations, address, order shell).
+            transaction.set_rollback(True)
+            return quote_error
+        bogo, bogo_ids = quote.bogo, quote.bogo_ids
+        coupon_saving = quote.coupon_saving
+        applied_discount = quote.applied
+        if coupon and applied_discount == 'bogo':
+            order.coupon_used = None
+            OrderInfo.objects.filter(pk=order.pk).update(coupon_used=None)
 
         # Calculate totals
         totals = OrderService.compute_checkout_totals(order, country, shipping_method)
