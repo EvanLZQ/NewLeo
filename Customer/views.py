@@ -710,6 +710,48 @@ def updateWishList(request, list_id):
     if wish_list is None:
         return _wish_list_not_found()
 
+    # Incremental edits (current frontend): {"add_product_ids": [..]} and/or
+    # {"remove_product_ids": [..]} touch only the products named, inside one
+    # transaction on the locked list, so two tabs / two quick taps can no
+    # longer overwrite each other (audit B4 / Codex W02). Both are idempotent.
+    # The whole-list `product` PATCH below stays for the bundle still in
+    # customers' browsers; when both are sent the ids win.
+    if 'add_product_ids' in request.data or 'remove_product_ids' in request.data:
+        add_ids = _id_list(request.data.get('add_product_ids'))
+        remove_ids = _id_list(request.data.get('remove_product_ids'))
+        if add_ids is None or remove_ids is None:
+            return Response({'error': 'add_product_ids / remove_product_ids must be lists of ids'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        from Product.models import ProductInfo
+        with transaction.atomic():
+            locked = WishList.objects.select_for_update().get(pk=wish_list.pk)
+            if add_ids:
+                # Every id must exist, and the product added is the CURRENT
+                # record of its model (model_number is not unique after a
+                # re-import: the old record is offline), the same resolution
+                # the whole-list PATCH uses. An unknown id fails the whole
+                # request instead of being silently skipped (fix-review #3).
+                found = {p.id: p for p in ProductInfo.objects.filter(id__in=add_ids)}
+                missing = sorted(set(add_ids) - set(found))
+                if missing:
+                    return Response(
+                        {'error': 'Some products are no longer available.', 'missing': missing},
+                        status=status.HTTP_400_BAD_REQUEST)
+                resolved = []
+                for pid in add_ids:
+                    current = ProductInfo.objects.current(found[pid].model_number)
+                    resolved.append(current or found[pid])
+                locked.product.add(*resolved)
+            if remove_ids:
+                # Remove the whole model, whichever record of it is on the
+                # list (an older record may have been saved before a re-import).
+                models = list(ProductInfo.objects.filter(id__in=remove_ids)
+                              .values_list('model_number', flat=True))
+                locked.product.remove(*locked.product.filter(model_number__in=models))
+                locked.product.remove(*remove_ids)
+            locked.save(update_fields=['updated_at'])
+        return Response(WishListSerializer(locked).data, status=200)
+
     serializer = WishListSerializer(
         instance=wish_list, data=request.data, partial=True)
     if serializer.is_valid():
