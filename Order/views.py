@@ -1151,6 +1151,18 @@ def _get_or_create_guest_cart(request):
     return cart
 
 
+def _forget_guest_cart_if_empty(request):
+    """Drop the session's guest cart pointer only when that cart is empty (or
+    gone). A cart that still holds pairs must stay reachable."""
+    from Customer.models import ShoppingCart as ShoppingCartModel
+    cart_id = request.session.get('guest_cart_id')
+    if not cart_id:
+        return
+    cart = ShoppingCartModel.objects.filter(pk=cart_id).first()
+    if cart is None or not cart.eyeglasses_set.exists():
+        request.session.pop('guest_cart_id', None)
+
+
 @api_view(['POST'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([AllowAny])
@@ -1469,16 +1481,19 @@ def confirmPaymentGuest(request):
         return Response(result.body, status=result.http_status)
     order = result.order
 
-    # Clean up session
+    # Remove paid items from guest cart + send the confirmation e-mail
+    email_sent, email_error = payments.finalize_paid_order(order)
+
+    # Clean up session. The guest cart pointer is kept while the cart still
+    # holds pairs (saved for later, or added in another tab during checkout):
+    # finalize_paid_order took out only the paid ones, and dropping the
+    # pointer would strand the rest in a cart no session can reach.
     request.session.pop('guest_pending_order_id', None)
-    request.session.pop('guest_cart_id', None)
+    _forget_guest_cart_if_empty(request)
     request.session['guest_completed_order'] = {
         'order_number': order.order_number,
         'email': order.email,
     }
-
-    # Remove paid items from guest cart + send the confirmation e-mail
-    email_sent, email_error = payments.finalize_paid_order(order)
 
     return Response(
         {
