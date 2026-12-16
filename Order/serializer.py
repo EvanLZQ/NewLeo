@@ -207,6 +207,8 @@ class CompleteSetSerializer(serializers.ModelSerializer):
                     sub_color=validated_data.get('sub_color'),
                     saved_for_later=validated_data.get('saved_for_later', False),
                     sub_total=validated_data.get('sub_total', 0),
+                    add_key=validated_data.get('add_key'),
+                    add_fingerprint=validated_data.get('add_fingerprint'),
                 )
                 if coatings:
                     instance.coatings.set(coatings)
@@ -230,6 +232,9 @@ class CompleteSetSerializer(serializers.ModelSerializer):
     # ── update ───────────────────────────────────────────────────────────────
 
     def update(self, instance, validated_data):
+        # #8: an edited pair is a different pair; its add key no longer replays.
+        instance.add_key = None
+        instance.add_fingerprint = None
         instance.sub_color       = validated_data.get('sub_color',       instance.sub_color)
         instance.sub_total       = validated_data.get('sub_total',       instance.sub_total)
         instance.saved_for_later = validated_data.get('saved_for_later', instance.saved_for_later)

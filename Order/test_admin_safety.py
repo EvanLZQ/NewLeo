@@ -33,7 +33,7 @@ def _product(model_number='TEST-001', price='100.00'):
 
 
 def _sku(product, sku='SKU-001', price='100.00'):
-    return ProductInstance.objects.create(
+    return ProductInstance.objects.create(online=True, stock=10, 
         product=product, sku=sku, price=Decimal(price),
         color_base_name='black', color_display_name='Black',
     )

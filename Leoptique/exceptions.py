@@ -11,6 +11,7 @@
 import logging
 
 from rest_framework import status
+from rest_framework.exceptions import NotAuthenticated, PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import exception_handler as drf_exception_handler
 
@@ -24,6 +25,13 @@ def api_exception_handler(exc, context):
     if response is not None:
         if response.status_code == status.HTTP_429_TOO_MANY_REQUESTS and isinstance(response.data, dict):
             response.data.setdefault('error', 'Too many requests. Please wait a minute and try again.')
+        if response.status_code == status.HTTP_403_FORBIDDEN and isinstance(response.data, dict):
+            # Stable machine-readable codes so the storefront need not match
+            # English text (additive; the other keys stay as they were).
+            if isinstance(exc, NotAuthenticated):
+                response.data.setdefault('code', 'not_authenticated')
+            elif isinstance(exc, PermissionDenied) and str(getattr(exc, 'detail', '')).startswith('CSRF Failed'):
+                response.data.setdefault('code', 'csrf_failed')
         return response
 
     request = context.get('request')

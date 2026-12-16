@@ -43,6 +43,34 @@ def _reprice_linked_sets(complete_set_ids):
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
+def _frame_unavailable_response(complete_sets):
+    """#5: refuse a checkout that holds a pair whose frame is offline or sold
+    out. Rolls the surrounding transaction back (the earlier "cancel previous
+    pending order" step included), so a refused checkout leaves the
+    shopper's previous pending order alone. Not applied at payment
+    confirmation: money may already be captured."""
+    from Product.availability import blocked_items, blocked_items_body
+    blocked = blocked_items(complete_sets)
+    if not blocked:
+        return None
+    transaction.set_rollback(True)
+    return Response(blocked_items_body(blocked), status=status.HTTP_409_CONFLICT)
+
+
+def _log_blocked_frames_after_payment(order):
+    """Payment already captured: never refuse, but tell ops (they can refund
+    or restock)."""
+    try:
+        from Product.availability import blocked_items
+        blocked = blocked_items(order.completeset_set.select_related('frame'))
+        if blocked:
+            logging.getLogger('elw.errors').error(
+                'Order %s was paid with frames that are no longer sellable: %s',
+                order.order_number, blocked)
+    except Exception:  # never break a paid confirmation
+        logging.getLogger('elw.errors').exception('blocked-frame log failed')
+
+
 def _caller_owns_complete_set(request, set_id):
     """Signed-in owner, or this guest session; never "anything unordered".
     See Order/ownership.py. Callers answer 404 when this is False."""
@@ -598,18 +626,84 @@ def build_price_check(request_data, instance):
 @permission_classes([AllowAny])
 @throttle_classes([CompleteSetCreateThrottle])
 def createCompleteSet(request):
+    """Create one pair. Optional body fields (round 5):
+
+    * ``idempotency_key`` (UUIDv4, #8): a retry of the same add returns the
+      pair already made (200) instead of making another.
+    * ``as_account`` (#9): the storefront believes the shopper is signed in;
+      answer 403 ``not_authenticated`` BEFORE writing anything if the session
+      is gone, so no guest pair is made behind the shopper's back.
+    """
+    from django.db import IntegrityError
+    from rest_framework.serializers import ValidationError
+    from Product.availability import frame_block_reason, frame_unavailable_body
+    from Product.models import ProductInstance
+    from .add_key import REUSED_BODY, as_account_requested, pair_fingerprint, parse_add_key
+    from .ownership import owned_complete_sets, _is_authenticated
+
     problem = _create_payload_problem(request.data)
     if problem:
         return Response(problem, status=status.HTTP_400_BAD_REQUEST)
+    try:
+        key = parse_add_key(request.data.get('idempotency_key'))
+    except ValidationError as exc:
+        return Response(exc.detail, status=status.HTTP_400_BAD_REQUEST)
+    if as_account_requested(request.data) and not _is_authenticated(request):
+        return Response({
+            'code': 'not_authenticated',
+            'detail': 'Authentication credentials were not provided.',
+            'error': 'Your session has expired. Please sign in again.',
+        }, status=status.HTTP_403_FORBIDDEN)
+
     serializer = CompleteSetSerializer(
         data=request.data, context={'request': request})
-    if serializer.is_valid():
-        instance = serializer.save()
-        stamp_new_complete_set(request, instance)
-        response_data = dict(serializer.data)
-        response_data['price_check'] = build_price_check(request.data, instance)
-        return Response(response_data, status=status.HTTP_201_CREATED)
-    return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+    if not serializer.is_valid():
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    fingerprint = pair_fingerprint(serializer.validated_data, request.data) if key else None
+
+    def replay(existing):
+        mine = (existing.order_id is None
+                and existing.add_fingerprint == fingerprint
+                and owned_complete_sets(request).filter(pk=existing.pk).exists())
+        if not mine:
+            return Response(REUSED_BODY, status=422)
+        try:
+            # The price check is recomputed from today's price table, not
+            # the total stored at the first call.
+            existing.sub_total = OrderService.calculate_complete_set_sub_total(existing)
+            data = dict(CompleteSetSerializer(existing, context={'request': request}).data)
+            data['price_check'] = build_price_check(request.data, existing)
+        except LensNotOffered as exc:
+            return Response({'detail': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        data['replayed'] = True
+        return Response(data, status=status.HTTP_200_OK)
+
+    if key:
+        existing = CompleteSet.objects.filter(add_key=key).first()
+        if existing is not None:
+            return replay(existing)
+
+    # #5: a frame that is offline or sold out cannot start a new pair. A
+    # replay above is never refused here; the link step decides.
+    frame = ProductInstance.objects.get(sku=request.data['frame']['sku'])
+    reason = frame_block_reason(frame)
+    if reason:
+        return Response(frame_unavailable_body(frame, reason), status=status.HTTP_409_CONFLICT)
+
+    try:
+        with transaction.atomic():
+            instance = serializer.save(add_key=key, add_fingerprint=fingerprint)
+            stamp_new_complete_set(request, instance)
+    except IntegrityError:
+        existing = CompleteSet.objects.filter(add_key=key).first() if key else None
+        if existing is None:
+            raise
+        return replay(existing)
+    response_data = dict(serializer.data)
+    response_data['price_check'] = build_price_check(request.data, instance)
+    response_data['replayed'] = False
+    return Response(response_data, status=status.HTTP_201_CREATED)
 
 
 @api_view(['GET'])
@@ -635,6 +729,16 @@ def updateCompleteSet(request, set_id):
     placed = _placed_item_response(complete_set)
     if placed is not None:
         return placed
+    # #5: only a frame CHANGE is refused; editing the lenses of a pair whose
+    # frame is unchanged must not fail here (the cart notice covers it).
+    new_frame = request.data.get('frame') if hasattr(request.data, 'get') else None
+    if isinstance(new_frame, dict) and new_frame.get('sku') and new_frame['sku'] != complete_set.frame.sku:
+        from Product.availability import frame_block_reason, frame_unavailable_body
+        from Product.models import ProductInstance
+        target = ProductInstance.objects.filter(sku=new_frame['sku']).first()
+        reason = frame_block_reason(target) if target else None
+        if reason:
+            return Response(frame_unavailable_body(target, reason), status=status.HTTP_409_CONFLICT)
     serializer = CompleteSetSerializer(
         instance=complete_set, data=request.data, partial=True, context={'request': request}
     )
@@ -740,8 +844,10 @@ def validateCoupon(request):
     shipping_method = request.data.get('shipping_method') or ''
     pair_count = len(complete_sets) if (country and shipping_method) else None
     coupon_discount = _preview_coupon_discount(coupon, customer, complete_sets)
-    bogo = bogo_discount_for_sets(complete_sets)
-    bogo_ids = bogo_free_item_ids(complete_sets)
+    from Product.availability import cart_item_blocked
+    bogo_sets = [cs for cs in complete_sets if not cart_item_blocked(cs)]
+    bogo = bogo_discount_for_sets(bogo_sets)
+    bogo_ids = bogo_free_item_ids(bogo_sets)
     total_coupon, _ = _total_coupon_saving(
         coupon, customer, complete_sets,
         country or None, shipping_method or None, pair_count,
@@ -887,6 +993,9 @@ def createPendingOrder(request):
                 {'error': 'One or more complete sets are invalid or already attached to an order'},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        frame_problem = _frame_unavailable_response(valid_sets)
+        if frame_problem is not None:
+            return frame_problem
 
         # ── Address ──────────────────────────────────────────────────────────
         # Reuse the selected saved address. Cloning it into another
@@ -1058,6 +1167,7 @@ def confirmPayment(request):
         {'pk': order_id, 'customer': request.user}, paypal_order_id,
         payment_response=data.get('payment_response'))
     if result.outcome == 'paid':
+        _log_blocked_frames_after_payment(result.order)
         # Remove paid items from all shopping carts and send the confirmation
         # e-mail (a mail failure never breaks the response).
         payments.finalize_paid_order(result.order)
@@ -1173,6 +1283,12 @@ def guestCart(request):
         # missing id, so another shopper's item can't be pulled in by id.
         if cs_id and CompleteSet.objects.filter(id=cs_id, order__isnull=True).exists() \
                 and _caller_owns_complete_set(request, cs_id):
+            if not cart.eyeglasses_set.filter(id=cs_id).exists():
+                # #5: a frame that cannot be sold cannot be newly added.
+                from Product.availability import blocked_items, blocked_items_body
+                blocked = blocked_items(CompleteSet.objects.filter(id=cs_id).select_related('frame'))
+                if blocked:
+                    return Response(blocked_items_body(blocked), status=status.HTTP_409_CONFLICT)
             cart.eyeglasses_set.add(cs_id)
     elif action == 'remove':
         cs_id = _single_id(request.data.get('complete_set_id'))
@@ -1301,6 +1417,9 @@ def createPendingOrderGuest(request):
             return Response(
                 {'error': 'One or more complete sets are invalid or already attached to an order'},
                 status=status.HTTP_400_BAD_REQUEST)
+        frame_problem = _frame_unavailable_response(valid_sets)
+        if frame_problem is not None:
+            return frame_problem
 
         # Create guest address (customer=None)
         addr = Address.objects.create(
@@ -1478,6 +1597,7 @@ def confirmPaymentGuest(request):
     }
 
     # Remove paid items from guest cart + send the confirmation e-mail
+    _log_blocked_frames_after_payment(order)
     email_sent, email_error = payments.finalize_paid_order(order)
 
     return Response(
