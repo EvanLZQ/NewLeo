@@ -75,10 +75,11 @@ class GuestCartAfterPayTests(TestCase):
         self.assertEqual(self.confirm(res).status_code, 200)
         self.assertEqual(self.cart_ids(), [late])
 
-    def test_paid_pair_is_gone_and_empty_cart_pointer_is_dropped(self):
+    def test_paid_pair_is_gone_and_empty_cart_pointer_is_kept(self):
         paid = self.guest_item()
         self.assertEqual(self.confirm(self.pending(paid)).status_code, 200)
-        self.assertNotIn('guest_cart_id', self.client.session)
+        # kept even when empty: a pair added while the confirmation ran stays reachable
+        self.assertIn('guest_cart_id', self.client.session)
         self.assertNotIn('guest_pending_order_id', self.client.session)
         self.assertEqual(self.cart_ids(), [])
 

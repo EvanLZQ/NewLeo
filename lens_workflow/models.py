@@ -689,5 +689,6 @@ class LensPricingSettings(models.Model):
 
     @classmethod
     def load(cls):
-        obj, _ = cls.objects.get_or_create(pk=1)
-        return obj
+        # A read: never writes. With no row yet, an unsaved instance carries the
+        # same field defaults the row would get (save() pins it to pk 1).
+        return cls.objects.filter(pk=1).first() or cls(pk=1)

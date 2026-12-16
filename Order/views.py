@@ -101,15 +101,35 @@ def _cancel_orders(queryset):
     ids = list(queryset.values_list('pk', flat=True))
     if not ids:
         return []
-    safe, held = [], []
+    # Decide first (this may call PayPal, which must not happen while row
+    # locks are held), remembering the PayPal id each decision was based on.
+    held, judged = [], {}
     for order in OrderInfo.objects.filter(pk__in=ids):
-        (held if payments.payment_in_flight(order) else safe).append(order.pk)
+        if payments.payment_in_flight(order):
+            held.append(order.pk)
+        else:
+            judged[order.pk] = order.paypal_order_id
+    safe = []
+    if judged:
+        # Then lock the rows (attaching a PayPal id and settling a payment take
+        # the same lock) and re-read the state: anything that changed since the
+        # decision is treated as payment-in-flight and left alone.
+        with transaction.atomic():
+            for order in (OrderInfo.objects.select_for_update()
+                          .filter(pk__in=list(judged)).order_by('pk')):
+                changed = (
+                    order.payment_status != 'UNPAID'
+                    or order.paypal_order_id != judged[order.pk]
+                    or OrderPayment.objects.filter(order=order).exists()
+                )
+                (held if changed else safe).append(order.pk)
+            if safe:
+                CompleteSet.objects.filter(order_id__in=safe).update(order=None)
+                OrderInfo.objects.filter(
+                    pk__in=safe, payment_status='UNPAID').update(order_status='CANCELED')
     if held:
         logging.getLogger(__name__).warning(
             'Not cancelling orders %s: a PayPal payment may be in flight', held)
-    if safe:
-        CompleteSet.objects.filter(order_id__in=safe).update(order=None)
-        OrderInfo.objects.filter(pk__in=safe).update(order_status='CANCELED')
     return held
 
 
@@ -467,9 +487,13 @@ class CouponQuote:
     def __init__(self, bogo, bogo_ids, coupon_saving, total_coupon, applied):
         self.bogo = bogo
         self.bogo_ids = bogo_ids
-        self.coupon_saving = coupon_saving
-        self.total_coupon = total_coupon
+        self.coupon_saving = coupon_saving   # items (frame + lens + order)
+        self.total_coupon = total_coupon     # items + shipping
         self.applied = applied      # 'coupon' | 'bogo' | 'none'
+
+    @property
+    def shipping_saving(self):
+        return self.total_coupon - self.coupon_saving
 
 
 def _fresh_quote_sets(complete_set_ids):
@@ -801,6 +825,11 @@ def validateCoupon(request):
         'code': coupon.code,
         'description': coupon.description or '',
         'discount_amount': str(quote.coupon_saving),
+        # Same split the order uses: the order's coupon saving is
+        # item_discount + shipping_discount when the coupon wins.
+        'item_discount': str(quote.coupon_saving),
+        'shipping_discount': str(quote.shipping_saving),
+        'total_coupon_saving': str(quote.total_coupon),
         'bogo_discount': str(quote.bogo),
         'bogo_free_item_ids': quote.bogo_ids,
         'applied_discount': 'bogo' if quote.applied == 'bogo' else 'coupon',
@@ -1054,6 +1083,7 @@ def createPendingOrder(request):
             'bogo_discount':      str(bogo),
             'bogo_free_item_ids': bogo_ids,
             'applied_discount':   applied_discount,
+            'complete_set_ids':   sorted(cs.pk for cs in linked_sets_list),
         },
         status=status.HTTP_201_CREATED,
     )
@@ -1188,18 +1218,6 @@ def _get_or_create_guest_cart(request):
     return cart
 
 
-def _forget_guest_cart_if_empty(request):
-    """Drop the session's guest cart pointer only when that cart is empty (or
-    gone). A cart that still holds pairs must stay reachable."""
-    from Customer.models import ShoppingCart as ShoppingCartModel
-    cart_id = request.session.get('guest_cart_id')
-    if not cart_id:
-        return
-    cart = ShoppingCartModel.objects.filter(pk=cart_id).first()
-    if cart is None or not cart.eyeglasses_set.exists():
-        request.session.pop('guest_cart_id', None)
-
-
 @api_view(['POST'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([AllowAny])
@@ -1214,6 +1232,8 @@ def guestCart(request):
     from Customer.serializer import ShoppingCartSerializer
     action = request.data.get('action', 'get')
     cart = _get_or_create_guest_cart(request)
+    from .holds import release_stale_holds
+    release_stale_holds(None, request.session.get('guest_pending_order_id'))
 
     if action == 'add':
         cs_id = _single_id(request.data.get('complete_set_id'))
@@ -1331,11 +1351,18 @@ def createPendingOrderGuest(request):
         # sweep, so no age check needed here like the authenticated path).
         prev_order_id = request.session.get('guest_pending_order_id')
         if prev_order_id:
-            held += _cancel_orders(
+            prev_held = _cancel_orders(
                 OrderInfo.objects.filter(
                     pk=prev_order_id, payment_status='UNPAID',
                 ).exclude(order_status='CANCELED')
             )
+            if prev_held:
+                # The session's earlier order may be paid or being paid. A new
+                # order would replace it as the session's pending order and
+                # strand its confirmation / release. Refuse, undo any cleanup
+                # done above, and keep the pointer on the earlier order.
+                transaction.set_rollback(True)
+                return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
 
         # Validate — locked, same reasoning as createPendingOrder above.
         locked_sets = list(
@@ -1455,6 +1482,7 @@ def createPendingOrderGuest(request):
         'bogo_discount':      str(bogo),
         'bogo_free_item_ids': bogo_ids,
         'applied_discount':   applied_discount,
+        'complete_set_ids':   sorted(cs.pk for cs in linked_sets_list),
     }, status=status.HTTP_201_CREATED)
 
 
@@ -1509,12 +1537,11 @@ def confirmPaymentGuest(request):
     # Remove paid items from guest cart + send the confirmation e-mail
     email_sent, email_error = payments.finalize_paid_order(order)
 
-    # Clean up session. The guest cart pointer is kept while the cart still
-    # holds pairs (saved for later, or added in another tab during checkout):
-    # finalize_paid_order took out only the paid ones, and dropping the
-    # pointer would strand the rest in a cart no session can reach.
+    # Clean up session. The guest cart pointer is always kept: finalize_paid_order
+    # took out only the paid pairs, and anything saved for later or added in
+    # another tab (even while this request ran) must stay reachable. An empty
+    # cart is harmless; the pointer goes on sign-in (merge) or logout.
     request.session.pop('guest_pending_order_id', None)
-    _forget_guest_cart_if_empty(request)
     request.session['guest_completed_order'] = {
         'order_number': order.order_number,
         'email': order.email,
