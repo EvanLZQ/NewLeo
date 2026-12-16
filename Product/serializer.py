@@ -136,6 +136,11 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
     product_name = serializers.SerializerMethodField()
     model_number = serializers.SerializerMethodField()
     productPromotion = ProductPromotionSerializer(many=True)
+    unavailable_reason = serializers.SerializerMethodField()
+
+    def get_unavailable_reason(self, obj):
+        from .availability import frame_block_reason
+        return frame_block_reason(obj)
 
     def get_product_name(self, obj):
         return obj.product.name if obj.product else ''
@@ -219,7 +224,8 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
                   'description',
                   'product_name',
                   'model_number',
-                  'productPromotion']
+                  'productPromotion',
+                  'unavailable_reason']
 
 
 class ProductTagSerializer(serializers.ModelSerializer):
