@@ -208,16 +208,25 @@ class WishListSerializer(serializers.ModelSerializer):
         ]
 
     def update(self, instance, validated_data):
-        # Handle the product field separately
-        products_data = validated_data.pop('product', [])
-        instance.product.clear()
-        for product_data in products_data:
-            product_model = product_data.get('model_number')
-            product_instance = ProductInfo.objects.current(product_model)
-            if product_instance is None:
-                raise ProductInfo.DoesNotExist(product_model)
-            instance.product.add(product_instance)
+        from django.db import transaction
 
+        # Handle the product field separately. A PATCH that does not mention
+        # `product` leaves the list alone (it used to empty it), and every
+        # model is resolved BEFORE anything is cleared, all inside one
+        # transaction, so an unresolvable model can no longer leave the list
+        # half-rebuilt or empty.
+        if 'product' in validated_data:
+            products_data = validated_data.pop('product')
+            products = []
+            for product_data in products_data:
+                product_model = product_data.get('model_number')
+                product_instance = ProductInfo.objects.current(product_model)
+                if product_instance is None:
+                    raise serializers.ValidationError(
+                        {'product': [f'Product {product_model} is no longer available.']})
+                products.append(product_instance)
+            with transaction.atomic():
+                instance.product.set(products)
         # Update other fields
         for attr, value in validated_data.items():
             setattr(instance, attr, value)

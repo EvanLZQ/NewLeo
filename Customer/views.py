@@ -710,6 +710,28 @@ def updateWishList(request, list_id):
     if wish_list is None:
         return _wish_list_not_found()
 
+    # Incremental edits (current frontend): {"add_product_ids": [..]} and/or
+    # {"remove_product_ids": [..]} touch only the products named, inside one
+    # transaction on the locked list, so two tabs / two quick taps can no
+    # longer overwrite each other (audit B4 / Codex W02). Both are idempotent.
+    # The whole-list `product` PATCH below stays for the bundle still in
+    # customers' browsers; when both are sent the ids win.
+    if 'add_product_ids' in request.data or 'remove_product_ids' in request.data:
+        add_ids = _id_list(request.data.get('add_product_ids'))
+        remove_ids = _id_list(request.data.get('remove_product_ids'))
+        if add_ids is None or remove_ids is None:
+            return Response({'error': 'add_product_ids / remove_product_ids must be lists of ids'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        from Product.models import ProductInfo
+        with transaction.atomic():
+            locked = WishList.objects.select_for_update().get(pk=wish_list.pk)
+            if add_ids:
+                locked.product.add(*ProductInfo.objects.filter(id__in=add_ids))
+            if remove_ids:
+                locked.product.remove(*remove_ids)
+            locked.save(update_fields=['updated_at'])
+        return Response(WishListSerializer(locked).data, status=200)
+
     serializer = WishListSerializer(
         instance=wish_list, data=request.data, partial=True)
     if serializer.is_valid():
