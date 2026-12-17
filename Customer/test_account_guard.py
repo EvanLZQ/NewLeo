@@ -223,12 +223,12 @@ class ReviewContactTests(Base):
         res = as_user(self.b).post('/api/general/contact', body, format='json', **hdr(self.a.pk))
         self.assertChanged(res)
         self.assertEqual(CustomerMessage.objects.count(), 0)
-        self.assertEqual(as_user(self.b).post('/api/general/contact', body, format='json', **hdr(self.b.pk)).status_code, 200)
+        self.assertEqual(as_user(self.b).post('/api/general/contact', body, format='json', **hdr(self.b.pk)).status_code, 201)
         self.assertEqual(CustomerMessage.objects.get().customer_id, self.b.pk)
 
     def test_contact_guest_without_header_unchanged(self):
         body = {'name': 'G', 'email': 'g@example.com', 'message': 'hello'}
-        self.assertEqual(client().post('/api/general/contact', body, format='json').status_code, 200)
+        self.assertEqual(client().post('/api/general/contact', body, format='json').status_code, 201)
 
 
 class PrescriptionWishlistLogoutTests(Base):
