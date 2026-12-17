@@ -33,7 +33,8 @@ class MergeClaimTests(TestCase):
         guest_cart.eyeglasses_set.add(guest_pair)
         self.acct.merge_with(guest_cart)
         self.assertEqual(set(self.acct.eyeglasses_set.values_list('id', flat=True)), {mine.id, guest_pair.id})
-        self.assertEqual(guest_cart.eyeglasses_set.count(), 0)
+        # the drained guest cart is closed (deleted), see Order.test_fix4
+        self.assertFalse(ShoppingCart.objects.filter(pk=guest_cart.pk).exists())
         guest_pair.refresh_from_db()
         self.assertEqual(guest_pair.created_by, self.user)
         self.assertEqual(guest_pair.guest_token, '')
