@@ -177,6 +177,9 @@ class ProductImage(models.Model):
     # Display order within the colour (carousel_img[0] is the front photo the
     # lens-tint overlay is traced from). Ties fall back to upload order.
     sort_order = models.PositiveSmallIntegerField(default=0)
+    # Pure-white studio photo that should blend into the site's light surface
+    # via CSS mix-blend-mode: multiply. False for legacy ~245-grey photos.
+    white_background = models.BooleanField(default=False, verbose_name='白底图')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

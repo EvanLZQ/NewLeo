@@ -176,7 +176,7 @@ class CarouselDetailImageInline(RoleFieldPermissionMixin, admin.TabularInline):
     verbose_name = '轮播/详情图'
     verbose_name_plural = '轮播/详情图'
     readonly_fields = ['_preview']
-    fields = ['image', 'alt', 'image_type', 'sort_order', '_preview']
+    fields = ['image', 'alt', 'image_type', 'sort_order', 'white_background', '_preview']
 
     def get_queryset(self, request):
         return super().get_queryset(request).filter(

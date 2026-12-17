@@ -124,12 +124,14 @@ class ProductImageSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ProductImage
-        fields = ['image', 'alt', 'image_type']
+        fields = ['image', 'alt', 'image_type', 'white_background']
 
 
 class ProductInstanceSerializer(serializers.ModelSerializer):
     carousel_img = serializers.SerializerMethodField()
+    carousel_img_white_bg = serializers.SerializerMethodField()
     detail_img = serializers.SerializerMethodField()
+    detail_img_white_bg = serializers.SerializerMethodField()
     mask_img = serializers.SerializerMethodField()
     tryon_img = serializers.SerializerMethodField()
     color_img_url = serializers.SerializerMethodField()
@@ -149,19 +151,36 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
         # Needed to build the /products/:model/:sku link (e.g. from the cart).
         return obj.product.model_number if obj.product else ''
 
+    def _images_of_type(self, obj, image_type):
+        # Uses prefetched productImage relation — no extra DB queries, and
+        # guarantees URL and white_bg lists stay aligned in the exact same order.
+        return [
+            img for img in obj.productImage.all()
+            if img.image_type == image_type and img.image
+        ]
+
     def get_carousel_img(self, obj):
-        # Uses prefetched productImage relation — no extra DB queries
         return [
             f'{settings.MEDIA_BASE_URL}{img.image.url}'
-            for img in obj.productImage.all()
-            if img.image_type == 'carousel' and img.image
+            for img in self._images_of_type(obj, 'carousel')
+        ]
+
+    def get_carousel_img_white_bg(self, obj):
+        return [
+            bool(img.white_background)
+            for img in self._images_of_type(obj, 'carousel')
         ]
 
     def get_detail_img(self, obj):
         return [
             f'{settings.MEDIA_BASE_URL}{img.image.url}'
-            for img in obj.productImage.all()
-            if img.image_type == 'detail' and img.image
+            for img in self._images_of_type(obj, 'detail')
+        ]
+
+    def get_detail_img_white_bg(self, obj):
+        return [
+            bool(img.white_background)
+            for img in self._images_of_type(obj, 'detail')
         ]
 
     def get_mask_img(self, obj):
@@ -215,7 +234,9 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
                   'reduced_price',
                   'price',
                   'carousel_img',
+                  'carousel_img_white_bg',
                   'detail_img',
+                  'detail_img_white_bg',
                   'mask_img',
                   'tryon_img',
                   'color_img_url',
