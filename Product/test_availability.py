@@ -38,3 +38,29 @@ class FrameBlockReasonTests(TestCase):
         self.assertIsNone(ProductInstanceSerializer(make_frame('AV-S1')).data['unavailable_reason'])
         self.assertEqual(ProductInstanceSerializer(make_frame('AV-S2', stock=0)).data['unavailable_reason'], 'out_of_stock')
         self.assertEqual(ProductInstanceSerializer(make_frame('AV-S3', online=False)).data['unavailable_reason'], 'offline')
+
+
+class StockEnforcedByDefaultTests(TestCase):
+    """Owner decision: a zero-stock frame is blocked unless someone switches
+    the rule off on purpose. Nothing may need to be configured to get that."""
+
+    def test_settings_default_is_enforced_when_the_env_var_is_unset(self):
+        import os
+        import subprocess
+        import sys
+        env = {k: v for k, v in os.environ.items() if k != 'FRAME_STOCK_ENFORCED'}
+        env['DJANGO_SETTINGS_MODULE'] = 'Leoptique.settings'
+        out = subprocess.run(
+            [sys.executable, '-c',
+             'from django.conf import settings; print(settings.FRAME_STOCK_ENFORCED)'],
+            env=env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.strip(), 'True')
+
+    def test_zero_stock_frame_is_blocked_when_the_setting_is_absent(self):
+        from django.conf import settings
+        with override_settings():
+            if hasattr(settings, 'FRAME_STOCK_ENFORCED'):
+                del settings.FRAME_STOCK_ENFORCED
+            self.assertEqual(
+                frame_block_reason(make_frame('AV-DEF0', stock=0)), 'out_of_stock')
