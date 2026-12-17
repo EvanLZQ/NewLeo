@@ -119,7 +119,7 @@ class LensColorOptionAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
 
 @admin.register(LensCoating)
 class LensCoatingAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
-    PRICE_FIELDS = ('price',)
+    PRICE_FIELDS = ('price', 'addon_price')
     list_display = ("label", "code", "kind", "price", "is_included", "exclusive_group",
                      "is_recommended", "sort_order", "is_active", "updated_at")
     list_filter = ("kind", "is_included", "is_recommended", "is_active", "exclusive_group")

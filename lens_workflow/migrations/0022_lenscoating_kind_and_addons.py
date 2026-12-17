@@ -1,8 +1,15 @@
-"""Coatings & Add-ons step: LensCoating.kind, SHIELDCOAT / ANTIFOG_CLOTH rows,
-corrected Water-/Oil-Resistant prices (Leon + Edward 2026-12-17).
+"""Coatings & Add-ons step (Leon + Edward 2026-12-17).
 
-Seeds with update_or_create. The reverse is a no-op so later admin edits are
-never undone. Blue Light, price sheets, orders and snapshots are untouched."""
+Adds LensCoating.kind and the v2-only addon_label / addon_description /
+addon_price. Legacy rows (label, description, price) are NEVER modified, so
+legacy v1 carts and old order breakdowns keep their prices. The v2 step reads
+the addon_* values (falling back to the legacy ones when blank).
+
+Data: sets addon_* on HYDROPHOBIC / OLEOPHOBIC (new columns, so nothing is
+overwritten); creates the SHIELDCOAT and ANTIFOG_CLOTH rows and any missing
+included-coating row only when absent. Existing rows are otherwise untouched.
+Reverse: removes the SHIELDCOAT / ANTIFOG_CLOTH rows this migration creates
+(deactivates one if a cart still references it); addon_* go with the columns."""
 from decimal import Decimal
 
 from django.db import migrations, models
@@ -12,17 +19,29 @@ SHIELD = ("Our all-in-one lens coating bundle: premium anti-reflective treatment
           "distracting glare, built-in UV protection, and a durable scratch-resistant top "
           "coat for everyday wear.")
 
-ADDONS = [
-    ("SHIELDCOAT", "ShieldCoat Protection Package", SHIELD, "9.95", "coating", "", 130),
-    ("HYDROPHOBIC", "Water-Resistant Coating",
-     "Sheds rain and moisture for clearer vision and easier everyday lens wiping.",
-     "4.95", "coating", "OLEO_HYDRO", 140),
-    ("OLEOPHOBIC", "Oil-Resistant Coating",
-     "Fights fingerprints, skin oils and dust, and also sheds water and rain. "
-     "Includes water resistance.", "9.95", "coating", "OLEO_HYDRO", 150),
+ADDON_OVERLAY = {
+    "HYDROPHOBIC": dict(
+        addon_label="Water-Resistant Coating", addon_price=Decimal("4.95"),
+        addon_description="Sheds rain and moisture for clearer vision and easier everyday lens wiping."),
+    "OLEOPHOBIC": dict(
+        addon_label="Oil-Resistant Coating", addon_price=Decimal("9.95"),
+        addon_description="Fights fingerprints, skin oils and dust, and also sheds water and rain. "
+                          "Includes water resistance."),
+}
+# Legacy values, only used if a legacy row is missing entirely.
+LEGACY_IF_MISSING = {
+    "OLEOPHOBIC": dict(label="Oleophobic", price=Decimal("4.95"), exclusive_group="OLEO_HYDRO",
+                       description="Repels oil and fingerprints \u2014 smudges wipe off more easily.",
+                       sort_order=110),
+    "HYDROPHOBIC": dict(label="Hydrophobic", price=Decimal("9.95"), exclusive_group="OLEO_HYDRO",
+                        description="Repels water, fingerprints, and oil \u2014 includes Oleophobic's benefit.",
+                        sort_order=120),
+}
+NEW_ROWS = [
+    ("SHIELDCOAT", "ShieldCoat Protection Package", SHIELD, "9.95", "coating", 130),
     ("ANTIFOG_CLOTH", "Anti-Fog Lens Cloth",
      "A reusable dry-wipe cloth that helps keep lenses clear during temperature "
-     "changes. An accessory, not a lens coating.", "7.95", "accessory", "", 160),
+     "changes. An accessory, not a lens coating.", "7.95", "accessory", 160),
 ]
 INCLUDED = [
     ("ANTI_SCRATCH", "Anti-scratch", 100), ("ANTI_GLARE", "Anti-glare", 110),
@@ -32,25 +51,45 @@ INCLUDED = [
 
 def seed(apps, schema_editor):
     C = apps.get_model("lens_workflow", "LensCoating")
-    now = timezone.now()
     for code, label, order in INCLUDED:
-        row = C.objects.filter(code=code).first()
-        if row is None:
+        if not C.objects.filter(code=code).exists():
             C.objects.create(code=code, label=label, price=Decimal("0"), is_included=True,
                              sort_order=order, is_active=True)
+    for code, overlay in ADDON_OVERLAY.items():
+        row = C.objects.filter(code=code).first()
+        if row is None:
+            row = C.objects.create(code=code, is_active=True, **LEGACY_IF_MISSING[code])
+        for k, v in overlay.items():
+            setattr(row, k, v)
+        row.save(update_fields=list(overlay) + ["updated_at"])
+    for code, label, desc, price, kind, order in NEW_ROWS:
+        if not C.objects.filter(code=code).exists():
+            C.objects.create(code=code, label=label, description=desc, price=Decimal(price),
+                             kind=kind, sort_order=order, is_active=True)
+
+
+def unseed(apps, schema_editor):
+    C = apps.get_model("lens_workflow", "LensCoating")
+    for code in ("SHIELDCOAT", "ANTIFOG_CLOTH"):
+        row = C.objects.filter(code=code).first()
+        if row is None:
+            continue
+        if row.complete_sets.exists():
+            C.objects.filter(pk=row.pk).update(is_active=False)
         else:
-            C.objects.filter(pk=row.pk).update(price=Decimal("0"), is_included=True,
-                                               is_active=True, updated_at=now)
-    for code, label, desc, price, kind, group, order in ADDONS:
-        C.objects.update_or_create(code=code, defaults=dict(
-            label=label, description=desc, price=Decimal(price), kind=kind,
-            exclusive_group=group, is_included=False, is_active=True,
-            is_recommended=False, sort_order=order))
+            row.delete()
 
 
 class Migration(migrations.Migration):
     dependencies = [("lens_workflow", "0021_premium_line_description_empty")]
     operations = [
+        migrations.AddField("lenscoating", "addon_label",
+                            models.CharField(blank=True, default="", max_length=100)),
+        migrations.AddField("lenscoating", "addon_description",
+                            models.TextField(blank=True, default="")),
+        migrations.AddField("lenscoating", "addon_price", models.DecimalField(
+            blank=True, decimal_places=2, max_digits=8, null=True,
+            help_text="Price in the v2 Coatings & Add-ons step. Empty = use Price.")),
         migrations.AddField("lenscoating", "kind", models.CharField(
             choices=[("coating", "Coating"), ("accessory", "Accessory (not a coating)")],
             default="coating", max_length=16)),
@@ -62,5 +101,5 @@ class Migration(migrations.Migration):
                      ("SHIELDCOAT", "ShieldCoat Protection Package"),
                      ("ANTIFOG_CLOTH", "Anti-Fog Lens Cloth")],
             max_length=50, unique=True)),
-        migrations.RunPython(seed, migrations.RunPython.noop),
+        migrations.RunPython(seed, unseed),
     ]

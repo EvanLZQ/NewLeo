@@ -247,6 +247,15 @@ SHIELDCOAT_DESC = (
     "Our all-in-one lens coating bundle: premium anti-reflective treatment to cut "
     "distracting glare, built-in UV protection, and a durable scratch-resistant top "
     "coat for everyday wear.")
+ADDON_OVERLAY = {
+    "HYDROPHOBIC": dict(
+        addon_label="Water-Resistant Coating", addon_price=D("4.95"),
+        addon_description="Sheds rain and moisture for clearer vision and easier everyday lens wiping."),
+    "OLEOPHOBIC": dict(
+        addon_label="Oil-Resistant Coating", addon_price=D("9.95"),
+        addon_description="Fights fingerprints, skin oils and dust, and also sheds water and rain. "
+                          "Includes water resistance."),
+}
 COATINGS = [
     # code, label, price, is_included, exclusive_group, is_recommended
     ("ANTI_SCRATCH", "Anti-scratch",
@@ -269,12 +278,12 @@ COATINGS = [
      D("9.95"), False, "", False),
     ("SHIELDCOAT", "ShieldCoat Protection Package", SHIELDCOAT_DESC,
      D("9.95"), False, "", False),
-    ("HYDROPHOBIC", "Water-Resistant Coating",
-     "Sheds rain and moisture for clearer vision and easier everyday lens wiping.",
+    # Legacy v1 values (unchanged); the v2 add-on name / text / price is in ADDON_OVERLAY.
+    ("OLEOPHOBIC", "Oleophobic",
+     "Repels oil and fingerprints \u2014 smudges wipe off more easily.",
      D("4.95"), False, "OLEO_HYDRO", False),
-    ("OLEOPHOBIC", "Oil-Resistant Coating",
-     "Fights fingerprints, skin oils and dust, and also sheds water and rain. "
-     "Includes water resistance.",
+    ("HYDROPHOBIC", "Hydrophobic",
+     "Repels water, fingerprints, and oil \u2014 includes Oleophobic's benefit.",
      D("9.95"), False, "OLEO_HYDRO", False),
     ("ANTIFOG_CLOTH", "Anti-Fog Lens Cloth",
      "A reusable dry-wipe cloth that helps keep lenses clear during temperature "
@@ -507,6 +516,7 @@ class Command(BaseCommand):
                 defaults=dict(label=label, description=desc, price=price,
                               is_included=is_included, exclusive_group=group,
                               kind="accessory" if code == "ANTIFOG_CLOTH" else "coating",
+                              **ADDON_OVERLAY.get(code, {}),
                               is_recommended=is_recommended, sort_order=sort_idx * 10, is_active=True),
             )
 

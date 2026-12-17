@@ -358,6 +358,13 @@ class LensCoating(TimeStampedModel):
                   "at most one from the group can be selected together.",
     )
     kind = models.CharField(max_length=16, choices=Kind.choices, default=Kind.COATING)
+    # Coatings & Add-ons step (pricing_v2) own name / text / price. Blank / null
+    # = use label / description / price. The legacy fields above stay exactly
+    # as legacy carts and old order breakdowns saw them.
+    addon_label = models.CharField(max_length=100, blank=True, default="")
+    addon_description = models.TextField(blank=True, default="")
+    addon_price = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True,
+                                      help_text="Price in the v2 Coatings & Add-ons step. Empty = use Price.")
     is_recommended = models.BooleanField(default=False)
 
     sort_order = models.PositiveIntegerField(default=0)
@@ -370,6 +377,18 @@ class LensCoating(TimeStampedModel):
         verbose_name = "Lens Coating"
         verbose_name_plural = "Lens Coatings"
         ordering = ["sort_order", "id"]
+
+    @property
+    def v2_label(self):
+        return self.addon_label or self.label
+
+    @property
+    def v2_description(self):
+        return self.addon_description or self.description
+
+    @property
+    def v2_price(self):
+        return self.price if self.addon_price is None else self.addon_price
 
     def __str__(self):
         return self.label

@@ -33,8 +33,8 @@ def _rows(cfg):
 
 
 def addon_dict(row):
-    return {"code": row.code, "label": row.label, "description": row.description,
-            "price": f"{row.price.quantize(Q)}", "exclusive_group": row.exclusive_group,
+    return {"code": row.code, "label": row.v2_label, "description": row.v2_description,
+            "price": f"{row.v2_price.quantize(Q)}", "exclusive_group": row.exclusive_group,
             "is_included": False, "kind": row.kind}
 
 
@@ -72,19 +72,19 @@ def resolve_addons(raw, cfg, category):
     for r in chosen:
         if r.exclusive_group:
             if r.exclusive_group in groups:
-                raise E.SelectionError(f"'{r.label}' and '{groups[r.exclusive_group]}' can't both be selected")
-            groups[r.exclusive_group] = r.label
+                raise E.SelectionError(f"'{r.v2_label}' and '{groups[r.exclusive_group]}' can't both be selected")
+            groups[r.exclusive_group] = r.v2_label
     return [r.code for r in chosen], chosen
 
 
 def addon_total(rows):
-    return sum((r.price.quantize(Q) for r in rows), Decimal("0.00"))
+    return sum((r.v2_price.quantize(Q) for r in rows), Decimal("0.00"))
 
 
 def addon_snapshot(rows):
-    return [{"code": r.code, "label": r.label, "kind": r.kind, "price": f"{r.price.quantize(Q)}"} for r in rows]
+    return [{"code": r.code, "label": r.v2_label, "kind": r.kind, "price": f"{r.v2_price.quantize(Q)}"} for r in rows]
 
 
 def addon_items(rows):
     return [{"component": f"{'accessory' if r.kind == 'accessory' else 'coating'}_{r.code}",
-             "label": r.label, "price": float(r.price.quantize(Q)), "kind": r.kind} for r in rows]
+             "label": r.v2_label, "price": float(r.v2_price.quantize(Q)), "kind": r.kind} for r in rows]

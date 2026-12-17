@@ -1,6 +1,8 @@
 """Coatings & Add-ons step (SHIELDCOAT / HYDROPHOBIC / OLEOPHOBIC / ANTIFOG_CLOTH)."""
 from decimal import Decimal
 
+from django.test import TestCase
+
 from rest_framework.test import APIClient
 
 from lens_workflow.models import LensCoating, LensPricingSettings
@@ -48,7 +50,7 @@ class AddonConfigTests(_Api):
     def test_seeded_rows(self):
         for code, price in PRICES.items():
             row = LensCoating.objects.get(code=code)
-            self.assertEqual((row.price, row.is_active, row.is_included), (Decimal(price), True, False), code)
+            self.assertEqual((row.v2_price, row.is_active, row.is_included), (Decimal(price), True, False), code)
         self.assertEqual(LensCoating.objects.get(code="SHIELDCOAT").description, SHIELD)
         self.assertEqual(LensCoating.objects.get(code="HYDROPHOBIC").exclusive_group, "OLEO_HYDRO")
         self.assertEqual(LensCoating.objects.get(code="OLEOPHOBIC").exclusive_group, "OLEO_HYDRO")
@@ -88,7 +90,7 @@ class AddonConfigTests(_Api):
         self.assertEqual([a["code"] for a in r.data["addon_coatings"]], ["ANTIFOG_CLOTH"])
 
     def test_admin_price_change_is_used(self):
-        LensCoating.objects.filter(code="HYDROPHOBIC").update(price=Decimal("5.50"))
+        LensCoating.objects.filter(code="HYDROPHOBIC").update(addon_price=Decimal("5.50"))
         r = self.quote("quote", {"category": "NON_RX", "selection": {"lens_type": "CLEAR"},
                                  "addon_coatings": ["HYDROPHOBIC"]})
         self.assertEqual(r.data["addon_total"], "5.50")
@@ -289,7 +291,7 @@ class AddonCartTests(_Api):
         cs.order = order
         cs.save()
         self.assertEqual(str(cs.sub_total), "52.85")
-        LensCoating.objects.filter(code="SHIELDCOAT").update(price=Decimal("19.95"), label="Renamed")
+        LensCoating.objects.filter(code="SHIELDCOAT").update(price=Decimal("19.95"), label="Renamed", addon_label="Renamed")
         LensCoating.objects.filter(code="ANTIFOG_CLOTH").update(is_active=False)
         self.cfg(addon_coatings_enabled=False)
         before = dict(CompleteSet.objects.get(pk=cid).price_snapshot)
@@ -307,7 +309,7 @@ class AddonCartTests(_Api):
 
     def test_open_cart_reprices_with_new_addon_price(self):
         cid = self.create(self.sel(addon_coatings=["HYDROPHOBIC"]), self.rx()).data["id"]
-        LensCoating.objects.filter(code="HYDROPHOBIC").update(price=Decimal("6.00"))
+        LensCoating.objects.filter(code="HYDROPHOBIC").update(addon_price=Decimal("6.00"))
         from Order.models import CompleteSet
         cs = CompleteSet.objects.get(pk=cid)
         cs.save()
@@ -363,3 +365,131 @@ class AddonOrderTotalsTests(_Api):
         self.assertEqual(OrderService.calculate_complete_set_sub_total(cs), Decimal("62.80"))
         self.assertEqual(OrderService.calculate_lens_discount(order, cs), Decimal("4.28"))     # 10% of 14.95 + 27.85
         self.assertEqual(OrderService.calculate_frame_discount(order, cs), Decimal("0.00"))
+
+
+LEGACY = {"HYDROPHOBIC": ("Hydrophobic", "9.95", "Repels water, fingerprints, and oil \u2014 includes Oleophobic's benefit."),
+          "OLEOPHOBIC": ("Oleophobic", "4.95", "Repels oil and fingerprints \u2014 smudges wipe off more easily.")}
+
+
+class LegacyRowsUnchangedTests(_Api):
+    """The v2 add-on prices live in addon_*; legacy rows / carts / order breakdowns keep v1 values."""
+
+    def test_legacy_rows_keep_v1_label_price_description(self):
+        for code, (label, price, desc) in LEGACY.items():
+            row = LensCoating.objects.get(code=code)
+            self.assertEqual((row.label, str(row.price), row.description), (label, price, desc), code)
+        self.assertEqual(LensCoating.objects.get(code="OLEOPHOBIC").v2_label, "Oil-Resistant Coating")
+
+    def test_paid_v1_order_breakdown_is_unchanged(self):
+        from Order.models import CompleteSet, OrderInfo
+        from Order.service.order_service import get_complete_set_line_items
+        cs = CompleteSet.objects.create(frame=self.frame)
+        cs.coatings.add(LensCoating.objects.get(code="OLEOPHOBIC"))
+        cs.order = OrderInfo.objects.create(email="a@example.com", payment_status="PAID", refound_amount=0)
+        cs.save()
+        rows = [r for r in get_complete_set_line_items(cs) if str(r.get("component", "")).startswith("coating_")]
+        self.assertEqual([(r["label"], r["price"]) for r in rows], [("Oleophobic", 4.95)])
+
+
+class LegacyV1CartPriceTests(TestCase):
+    """No price table active: the old v1 stack, which sums the legacy coating prices."""
+
+    def test_each_coating_keeps_its_price(self):
+        from Order.models import CompleteSet
+        from Order.tests import _frame
+        from lens_workflow.models import LensReaderStrength
+        frame = _frame("LEG-1", "20.00")
+        strength = LensReaderStrength.objects.create(strength_value=Decimal("1.00"), label="+1.00", price=0)
+        for code, (_l, price, _d) in LEGACY.items():
+            cs = CompleteSet.objects.create(frame=frame, reader_strength=strength)
+            cs.coatings.add(LensCoating.objects.get(code=code))
+            cs.refresh_from_db()
+            self.assertEqual(cs.sub_total, Decimal("20.00") + Decimal(price), code)
+
+
+class LegacyCartWriteTests(_Api):
+    def post(self, coatings, **extra):
+        return self.c.post("/api/order/createcompleteset",
+                           dict({"frame": {"sku": self.frame.sku}, "coatings": coatings}, **extra), format="json")
+
+    def setUp(self):
+        super().setUp()
+        LensCoating.objects.get_or_create(code="BLUE_LIGHT_FILTERING", defaults=dict(
+            label="Blue Light Filtering", price=Decimal("9.95")))
+
+    def ids(self, *codes):
+        return [LensCoating.objects.get(code=c).pk for c in codes]
+
+    def test_v2_only_inactive_and_unknown_rows_rejected(self):
+        for codes in (("SHIELDCOAT",), ("ANTIFOG_CLOTH",), ("BLUE_LIGHT_FILTERING", "ANTIFOG_CLOTH")):
+            self.assertEqual(self.post(self.ids(*codes)).status_code, 400, codes)
+        LensCoating.objects.filter(code="BLUE_LIGHT_FILTERING").update(is_active=False)
+        self.assertEqual(self.post(self.ids("BLUE_LIGHT_FILTERING")).status_code, 400)
+        self.assertEqual(self.post([999999]).status_code, 400)
+
+    def test_exclusive_group_rejected_on_create_and_update(self):
+        self.assertEqual(self.post(self.ids("HYDROPHOBIC", "OLEOPHOBIC")).status_code, 400)
+        r = self.post(self.ids("HYDROPHOBIC"))
+        self.assertEqual(r.status_code, 201, r.content)
+        cid = r.data["id"]
+        r = self.c.patch(f"/api/order/updatecompleteset/{cid}", {"coatings": self.ids("HYDROPHOBIC", "OLEOPHOBIC")}, format="json")
+        self.assertEqual(r.status_code, 400, r.content)
+        r = self.c.patch(f"/api/order/updatecompleteset/{cid}", {"coatings": self.ids("OLEOPHOBIC")}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+
+    def test_legacy_coatings_with_v2_selection_rejected(self):
+        sel = dict(BASE)
+        self.assertEqual(self.post(self.ids("OLEOPHOBIC"), lens_selection=sel).status_code, 400)
+        r = self.create(sel, self.rx())
+        self.assertEqual(r.status_code, 201, r.content)
+        r = self.c.patch(f"/api/order/updatecompleteset/{r.data['id']}", {"coatings": self.ids("OLEOPHOBIC")}, format="json")
+        self.assertEqual(r.status_code, 400, r.content)
+        # a legacy cart that already has coatings cannot be given a v2 selection either
+        legacy = self.post(self.ids("OLEOPHOBIC"))
+        self.assertEqual(legacy.status_code, 201, legacy.content)
+        r = self.c.patch(f"/api/order/updatecompleteset/{legacy.data['id']}", {"lens_selection": sel}, format="json")
+        self.assertEqual(r.status_code, 400, r.content)
+
+    def test_valid_legacy_coatings_still_work(self):
+        r = self.post(self.ids("BLUE_LIGHT_FILTERING", "OLEOPHOBIC"))
+        self.assertEqual(r.status_code, 201, r.content)
+        self.assertEqual(sorted(r.data["coatings"]), ["Blue Light Filtering", "Oleophobic"])
+
+
+class Migration0022Tests(_Api):
+    def mod(self):
+        import importlib
+        return importlib.import_module("lens_workflow.migrations.0022_lenscoating_kind_and_addons")
+
+    def run_fn(self, fn):
+        from django.apps import apps
+        fn(apps, None)
+
+    def test_forward_touches_only_what_it_creates_and_keeps_admin_edits(self):
+        m = self.mod()
+        LensCoating.objects.filter(code="SHIELDCOAT").update(price=Decimal("12.00"), is_active=False)
+        LensCoating.objects.filter(code="ANTI_GLARE").update(price=Decimal("1.00"), is_active=False, label="AG")
+        LensCoating.objects.filter(code="HYDROPHOBIC").update(price=Decimal("8.00"), label="My water")
+        self.run_fn(m.seed)                                    # re-apply
+        s = LensCoating.objects.get(code="SHIELDCOAT")
+        self.assertEqual((s.price, s.is_active), (Decimal("12.00"), False))
+        g = LensCoating.objects.get(code="ANTI_GLARE")
+        self.assertEqual((g.price, g.is_active, g.label), (Decimal("1.00"), False, "AG"))
+        h = LensCoating.objects.get(code="HYDROPHOBIC")
+        self.assertEqual((h.price, h.label, h.v2_price), (Decimal("8.00"), "My water", Decimal("4.95")))
+
+    def test_reverse_removes_only_created_rows_and_reapply_restores(self):
+        from Order.models import CompleteSet
+        m = self.mod()
+        LensCoating.objects.filter(code="OLEOPHOBIC").update(price=Decimal("5.55"))
+        cs = CompleteSet.objects.create(frame=self.frame)
+        cs.coatings.add(LensCoating.objects.get(code="ANTIFOG_CLOTH"))      # in use -> kept, deactivated
+        self.run_fn(m.unseed)
+        self.assertFalse(LensCoating.objects.filter(code="SHIELDCOAT").exists())
+        cloth = LensCoating.objects.get(code="ANTIFOG_CLOTH")
+        self.assertFalse(cloth.is_active)
+        self.assertEqual(LensCoating.objects.get(code="OLEOPHOBIC").price, Decimal("5.55"))   # untouched
+        for code in ("HYDROPHOBIC", "ANTI_GLARE"):
+            self.assertTrue(LensCoating.objects.filter(code=code).exists())
+        self.run_fn(m.seed)
+        self.assertTrue(LensCoating.objects.filter(code="SHIELDCOAT", is_active=True).exists())

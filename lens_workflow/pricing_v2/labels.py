@@ -16,7 +16,7 @@ def _addon_rows(sel, snapshot, cfg):
         return []
     from lens_workflow.models import LensCoating
     rows = {r.code: r for r in LensCoating.objects.filter(code__in=codes)}
-    return [(rows[c].label, rows[c].kind) if c in rows else (c, "coating") for c in dict.fromkeys(codes)]
+    return [(rows[c].v2_label, rows[c].kind) if c in rows else (c, "coating") for c in dict.fromkeys(codes)]
 
 
 def selection_labels(sel, cfg=None, snapshot=None):

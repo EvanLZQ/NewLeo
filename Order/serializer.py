@@ -58,7 +58,8 @@ class CompleteSetSerializer(serializers.ModelSerializer):
     tint_type     = serializers.PrimaryKeyRelatedField(queryset=LensFunctionPath.objects.all(), required=False, allow_null=True)
     index_option  = serializers.PrimaryKeyRelatedField(queryset=LensIndexOption.objects.all(), required=False, allow_null=True)
     color_option  = serializers.PrimaryKeyRelatedField(queryset=LensColorOption.objects.all(), required=False, allow_null=True)
-    coatings      = serializers.PrimaryKeyRelatedField(queryset=LensCoating.objects.all(), required=False, many=True)
+    coatings      = serializers.PrimaryKeyRelatedField(queryset=LensCoating.objects.filter(is_active=True).exclude(code__in=LensCoating.V2_ONLY_CODES),
+                                                    required=False, many=True)
     reader_strength = serializers.PrimaryKeyRelatedField(queryset=LensReaderStrength.objects.all(), required=False, allow_null=True)
     frame    = serializers.SerializerMethodField()
     # density is now a plain CharField on the model — no source traversal needed
@@ -99,6 +100,28 @@ class CompleteSetSerializer(serializers.ModelSerializer):
 
     def get_frame(self, obj):
         return obj.frame.sku
+
+    def validate(self, attrs):
+        # Legacy v1 coatings: exclusive groups, and never next to a v2 selection.
+        if 'coatings' in attrs:
+            coatings = attrs['coatings']
+        else:
+            coatings = list(self.instance.coatings.all()) if self.instance is not None else []
+        groups = {}
+        for c in coatings:
+            if c.exclusive_group:
+                if c.exclusive_group in groups and groups[c.exclusive_group] != c.pk:
+                    raise serializers.ValidationError(
+                        {'coatings': f"'{c.label}' can't be combined with another coating from the same group."})
+                groups[c.exclusive_group] = c.pk
+        if 'lens_selection' in attrs:
+            selection = attrs['lens_selection']
+        else:
+            selection = self.instance.lens_selection if self.instance is not None else None
+        if coatings and selection:
+            raise serializers.ValidationError(
+                {'coatings': 'Legacy coatings cannot be combined with a lens selection.'})
+        return attrs
 
     def validate_lens_selection(self, value):
         if value in (None, {}):
