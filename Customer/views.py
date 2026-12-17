@@ -152,18 +152,9 @@ def getUserShoppingCart(request, cart_id):
     # ever merged in is the one tied to *this request's own session* below.
 
     _merge_session_guest_cart(request, shopping_cart)
-    _release_stale_holds(request)
 
     serializer = ShoppingCartSerializer(shopping_cart)
     return Response(serializer.data)
-
-
-def _release_stale_holds(request):
-    """Give back this visitor's own abandoned unpaid checkout before the cart is
-    shown (see Order.holds)."""
-    from Order.holds import release_stale_holds
-    user = request.user if getattr(request.user, 'is_authenticated', False) else None
-    release_stale_holds(user, request.session.get('guest_pending_order_id'))
 
 
 def _merge_session_guest_cart(request, shopping_cart):
@@ -191,7 +182,6 @@ def createShoppingCart(request):
         # orphaned cart the user's shopping_cart FK will never point to.
         cart = request.user.shopping_cart
         _merge_session_guest_cart(request, cart)
-        _release_stale_holds(request)
         serializer = ShoppingCartSerializer(cart)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
