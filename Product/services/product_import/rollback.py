@@ -1,11 +1,22 @@
 """Undo the most recent applied import batch."""
 from django.core.files.storage import default_storage
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 
 from Product.models import (ProductColorImg, ProductImage, ProductImportBatch,
                             ProductImportBatchItem as Item, ProductInfo, ProductInstance,
                             ProductTag)
+
+# Shared Postgres transaction advisory lock key so concurrent imports and
+# rollbacks serialize cleanly without TOCTOU races.
+IMPORT_ADVISORY_LOCK_KEY = 728391041
+
+
+def acquire_import_lock():
+    """Serialize competing import/rollback transactions on PostgreSQL."""
+    if connection.vendor == 'postgresql':
+        with connection.cursor() as cursor:
+            cursor.execute('SELECT pg_advisory_xact_lock(%s)', [IMPORT_ADVISORY_LOCK_KEY])
 
 
 class RollbackRefused(Exception):
@@ -45,12 +56,19 @@ def blockers(batch):
 
 
 def rollback_batch(batch, user=None):
-    problems = blockers(batch)
-    if problems:
-        raise RollbackRefused('；'.join(problems))
     files = []
     with transaction.atomic():
+        acquire_import_lock()
+        # Lock applied batches in deterministic PK order before checking eligibility
+        list(
+            ProductImportBatch.objects.select_for_update()
+            .filter(status=ProductImportBatch.STATUS_APPLIED)
+            .order_by('pk')
+        )
         batch = ProductImportBatch.objects.select_for_update().get(pk=batch.pk)
+        problems = blockers(batch)
+        if problems:
+            raise RollbackRefused('；'.join(problems))
         items = list(batch.items.all())
         created = {}
         for it in items:
@@ -64,7 +82,7 @@ def rollback_batch(batch, user=None):
 
         for it in reversed(items):
             if it.action == Item.ACTION_UPDATE and it.kind == 'productinfo':
-                obj = ProductInfo.objects.get(pk=it.object_id)
+                obj = ProductInfo.objects.select_for_update().get(pk=it.object_id)
                 before = dict(it.before or {})
                 tags = before.pop('_tags', {})
                 for f, v in before.items():
@@ -80,7 +98,7 @@ def rollback_batch(batch, user=None):
                     for tag in ProductTag.objects.filter(pk__in=ids):
                         tag.product.add(obj)
             elif it.action == Item.ACTION_UPDATE and it.kind == 'productinstance':
-                obj = ProductInstance.objects.get(pk=it.object_id)
+                obj = ProductInstance.objects.select_for_update().get(pk=it.object_id)
                 for f, v in (it.before or {}).items():
                     setattr(obj, f, v)
                 obj.save()
@@ -95,7 +113,10 @@ def rollback_batch(batch, user=None):
                     inst_id = before.pop('productInstance_id', None)
                     image_name = before.pop('image', '')
                     if inst_id and ProductInstance.objects.filter(pk=inst_id).exists():
+                        if ProductImage.objects.filter(pk=it.object_id).exists():
+                            raise RollbackRefused(f'图片记录 #{it.object_id} 已存在冲突，无法回滚')
                         restored = ProductImage(
+                            id=it.object_id,
                             productInstance_id=inst_id,
                             alt=before.get('alt', ''),
                             image_type=before.get('image_type', 'carousel'),
@@ -103,7 +124,7 @@ def rollback_batch(batch, user=None):
                             white_background=bool(before.get('white_background', False)),
                         )
                         restored.image.name = image_name
-                        restored.save()
+                        restored.save(force_insert=True)
 
         ProductColorImg.objects.filter(pk__in=created.get('colorimg', [])).delete()
         batch.status = ProductImportBatch.STATUS_ROLLED_BACK
@@ -111,8 +132,15 @@ def rollback_batch(batch, user=None):
         batch.rolled_back_by = user if user and user.is_authenticated else None
         batch.save()
 
+        # Defense in depth: only unlink files no longer referenced by any row.
+        safe_to_delete = [
+            path for path in files
+            if not ProductImage.objects.filter(image=path).exists()
+            and not ProductColorImg.objects.filter(color_img=path).exists()
+        ]
+
         def delete_files():
-            for path in files:
+            for path in safe_to_delete:
                 try:
                     default_storage.delete(path)
                 except Exception:  # noqa: BLE001 - best effort

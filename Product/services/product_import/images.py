@@ -80,8 +80,10 @@ def detect_white_background(data: bytes) -> bool:
 
 
 def inspect(data: bytes):
-    """Open image bytes. Returns (info dict, error message or None)."""
+    """Verify and decode image bytes. Returns (info dict, error message or None)."""
     try:
+        with Image.open(io.BytesIO(data)) as im_verify:
+            im_verify.verify()
         with Image.open(io.BytesIO(data)) as im:
             im.load()
             w, h = im.size

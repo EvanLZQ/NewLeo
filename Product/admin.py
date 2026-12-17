@@ -642,13 +642,16 @@ class ProductInfoAdmin(
         found = legacy.load_legacy_staging(token, request.user.pk)
         if found is None:
             raise Http404("Staged preview not found")
-        folder, _ = found
+        folder, meta = found
+        ctype = legacy.staged_preview_content_type(meta, filename)
+        if not ctype:
+            raise Http404("Preview image not found")
         path = (folder / "files" / filename).resolve()
         files_root = (folder / "files").resolve()
         if files_root not in path.parents or not path.is_file():
             raise Http404("Preview image not found")
-        ctype, _ = mimetypes.guess_type(str(path))
-        resp = HttpResponse(path.read_bytes(), content_type=ctype or "application/octet-stream")
+        resp = HttpResponse(path.read_bytes(), content_type=ctype)
+        resp["X-Content-Type-Options"] = "nosniff"
         resp["Cache-Control"] = "private, max-age=300"
         return resp
 
