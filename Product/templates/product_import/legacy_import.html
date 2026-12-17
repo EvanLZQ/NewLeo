@@ -355,7 +355,8 @@
           </div>
           <div class="lg-field">
             <label>折后价 reduced_price（0=不打折）</label>
-            <input type="text" name="r_{{ r.row_key }}_reduced_price" value="{{ r.reduced_price }}">
+            <input type="text" name="r_{{ r.row_key }}_reduced_price" class="lg-reduced-price" data-row-key="{{ r.row_key }}" value="{{ r.reduced_price }}">
+            <input type="hidden" name="r_{{ r.row_key }}_reduced_price_edited" class="lg-reduced-price-edited" data-row-key="{{ r.row_key }}" value="{% if r.reduced_price_edited %}1{% else %}0{% endif %}">
             <div class="lg-old">
               旧 sku_discount={{ r.sku_discount_raw|default:"0" }}
               {% if r.discount_suggestion %}（参考折后价 {{ r.discount_suggestion }}，默认未导入，请确认）{% else %}（未导入）{% endif %}
@@ -428,19 +429,50 @@
     var form = document.getElementById('legacy-apply-form');
     if (!form) return;
 
-    // Dynamically toggle red online warning when admin changes target SKU dropdown
+    // Sync red online warning (and optionally refresh displayed discount) from selected target SKU
+    function syncTargetRow(sel, refreshDiscount) {
+      var rk = sel.getAttribute('data-row-key');
+      var opt = sel.options[sel.selectedIndex];
+      var isOnline = opt && opt.getAttribute('data-online') === '1';
+      var banner = form.querySelector('.lg-online-warn[data-row-key="' + rk + '"]');
+      if (banner) {
+        banner.style.display = isOnline ? '' : 'none';
+      }
+      if (refreshDiscount) {
+        var rpInput = form.querySelector('input.lg-reduced-price[data-row-key="' + rk + '"]');
+        var rpEdited = form.querySelector('input.lg-reduced-price-edited[data-row-key="' + rk + '"]');
+        if (rpInput) {
+          var targetDiscount = (opt && opt.getAttribute('data-reduced-price')) || '0';
+          rpInput.value = targetDiscount;
+        }
+        if (rpEdited) {
+          rpEdited.value = '0';
+        }
+      }
+    }
+
     var selects = form.querySelectorAll('select.lg-target-select');
     for (var i = 0; i < selects.length; i++) {
+      syncTargetRow(selects[i], false);
       selects[i].addEventListener('change', function (ev) {
-        var sel = ev.target;
-        var rk = sel.getAttribute('data-row-key');
-        var opt = sel.options[sel.selectedIndex];
-        var isOnline = opt && opt.getAttribute('data-online') === '1';
-        var banner = form.querySelector('.lg-online-warn[data-row-key="' + rk + '"]');
-        if (banner) {
-          banner.style.display = isOnline ? '' : 'none';
-        }
+        syncTargetRow(ev.target, true);
       });
+    }
+
+    // Track explicit admin edits to reduced_price so untouched discounts preserve locked DB values
+    var rpInputs = form.querySelectorAll('input.lg-reduced-price');
+    for (var k = 0; k < rpInputs.length; k++) {
+      (function (inp) {
+        var markEdited = function () {
+          var rk = inp.getAttribute('data-row-key');
+          var rpEdited = form.querySelector('input.lg-reduced-price-edited[data-row-key="' + rk + '"]');
+          if (rpEdited) {
+            rpEdited.value = '1';
+          }
+        };
+        inp.addEventListener('input', markEdited);
+        inp.addEventListener('change', markEdited);
+      })(rpInputs[k]);
     }
 
     // Pack all m_* and r_* fields into a single JSON payload so 50-model

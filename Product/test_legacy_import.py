@@ -876,3 +876,311 @@ class LegacyImportFlowAndRollbackTests(TestCase):
         self.assertIsNone(legacy._parse_int('Infinity'))
         taken = {f'EXH-BLK-{i:03d}' for i in range(1, 1000)}
         self.assertEqual(legacy.suggest_sku('EXH', 'black', taken), '')
+
+    def test_conflicting_existing_model_updates_rejected_and_identical_merged(self):
+        tag_acetate = ProductTag.objects.get(category='Material', name='Acetate')
+        tag_metal = ProductTag.objects.get(category='Material', name='Metal(Alloy)')
+        tag_square = ProductTag.objects.get(category='Shape', name='Square')
+        # Two raw model groups ("JQ1015" and "JQ1015 Optical") both resolve to self.jq_model
+        base_qs = (
+            'c_id=1&p_id=1&original_price=10&sku_sale_price=25&sku_discount=0&nosepad_type=1'
+            '&gender=1&size=M&bridge=18&lens_width=52&frame_width=138&temple_length=140'
+            '&lens_height=40&frame_weight=20&pd_range=58-72&featrue=No&matche_standard=136'
+            '&matched_max=140&matched_min=130&rim=1&cur_stock_num=5&material[]=Acetate&shape[]=Square'
+        )
+        link_a = f'sku_name=JQ1015+Matte+Gray&sku_code=JQ1015&{base_qs}'
+        link_b = f'sku_name=JQ1015+Optical+Black&sku_code=JQ1015+Optical&{base_qs}'
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        token, meta = legacy.stage_legacy_batch(
+            f'{link_a}\n{link_b}', user_id=self.superuser.pk, fetcher=fetcher,
+        )
+        self.assertEqual(len(meta['models']), 2)
+        self.assertEqual(meta['models'][0]['existing_product_id'], self.jq_model.pk)
+        self.assertEqual(meta['models'][1]['existing_product_id'], self.jq_model.pk)
+
+        def _make_post(price_m1='29.95', mat_m1=None):
+            post = QueryDict(mutable=True)
+            for idx, (inst, cname, cbase) in enumerate([
+                (self.jq_gry, 'Matte Gray', 'gray'),
+                (self.jq_blk, 'Black', 'black'),
+            ]):
+                post[f'm_{idx}_supplier_id'] = str(self.supplier.pk)
+                post[f'm_{idx}_price'] = '29.95' if idx == 0 else price_m1
+                post[f'm_{idx}_tags_present'] = '1'
+                post.setlist(
+                    f'm_{idx}_material_tags',
+                    [str(tag_acetate.pk)] if (idx == 0 or mat_m1 is None) else [str(mat_m1)],
+                )
+                post.setlist(f'm_{idx}_shape_tags', [str(tag_square.pk)])
+                post[f'r_{idx}_0_action'] = 'update'
+                post[f'r_{idx}_0_target_instance_id'] = str(inst.pk)
+                post[f'r_{idx}_0_color_display_name'] = cname
+                post[f'r_{idx}_0_color_base_name'] = cbase
+                post[f'r_{idx}_0_color_img_id'] = str(self.swatch_grey.pk)
+                post[f'r_{idx}_0_price'] = '29.95'
+                post[f'r_{idx}_0_stock'] = '8'
+            return post
+
+        # 1. Conflicting model-level price -> rejected with clear Chinese error
+        with self.assertRaises(legacy.LegacyImportError) as ctx_price:
+            legacy.apply_legacy_batch(token, _make_post(price_m1='39.95'), user=self.superuser)
+        err_text = ' '.join(ctx_price.exception.errors)
+        self.assertIn('冲突', err_text)
+        self.assertIn('销售价', err_text)
+
+        # 2. Conflicting model-level tags -> rejected with clear Chinese error
+        with self.assertRaises(legacy.LegacyImportError) as ctx_tag:
+            legacy.apply_legacy_batch(token, _make_post(mat_m1=tag_metal.pk), user=self.superuser)
+        self.assertIn('材质标签', ' '.join(ctx_tag.exception.errors))
+
+        # 3. Identical model-level updates -> merged into ONE productinfo update + both SKUs updated
+        old_price = self.jq_model.price
+        batch, res = legacy.apply_legacy_batch(token, _make_post(price_m1='29.95'), user=self.superuser)
+        self.assertEqual(res['summary']['models_update'], 1)
+        self.assertEqual(res['summary']['skus_update'], 2)
+        self.assertEqual(
+            batch.items.filter(kind='productinfo', action='update').count(), 1,
+        )
+        self.jq_model.refresh_from_db()
+        self.assertEqual(self.jq_model.price, Decimal('29.95'))
+
+        rollback_batch(batch, user=self.superuser)
+        self.jq_model.refresh_from_db()
+        self.assertEqual(self.jq_model.price, old_price)
+
+    def test_final_color_uniqueness_across_existing_updated_and_added_rows(self):
+        base_qs = (
+            'c_id=1&p_id=1&original_price=10&sku_sale_price=25&sku_discount=0&nosepad_type=1'
+            '&gender=1&size=M&bridge=18&lens_width=52&frame_width=138&temple_length=140'
+            '&lens_height=40&frame_weight=20&pd_range=58-72&featrue=No&matche_standard=136'
+            '&matched_max=140&matched_min=130&rim=1&cur_stock_num=5'
+        )
+        link1 = f'sku_name=JQ1015+Blue&sku_code=JQ1015&{base_qs}'
+        link2 = f'sku_name=JQ1015+Matte+Gray&sku_code=JQ1015&{base_qs}'
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        token, _ = legacy.stage_legacy_batch(f'{link1}\n{link2}', user_id=self.superuser.pk, fetcher=fetcher)
+
+        # Case A: add_color with existing untouched colour "Black" -> rejected
+        post_a = QueryDict(mutable=True)
+        post_a['r_0_0_action'] = 'add_color'
+        post_a['r_0_0_sku'] = 'JQ1015-BLK-099'
+        post_a['r_0_0_color_display_name'] = 'Black'
+        post_a['r_0_0_color_base_name'] = 'black'
+        post_a['r_0_0_color_img_id'] = str(self.swatch_grey.pk)
+        post_a['r_0_1_action'] = 'skip'
+        with self.assertRaises(legacy.LegacyImportError) as ctx_a:
+            legacy.apply_legacy_batch(token, post_a, user=self.superuser)
+        self.assertIn('重复', ' '.join(ctx_a.exception.errors))
+
+        # Case B: update jq_gry colour to collide with untouched jq_blk "Black" -> rejected
+        post_b = QueryDict(mutable=True)
+        post_b['m_0_supplier_id'] = str(self.supplier.pk)
+        post_b['r_0_0_action'] = 'skip'
+        post_b['r_0_1_action'] = 'update'
+        post_b['r_0_1_target_instance_id'] = str(self.jq_gry.pk)
+        post_b['r_0_1_color_display_name'] = 'Black'
+        post_b['r_0_1_color_base_name'] = 'black'
+        post_b['r_0_1_color_img_id'] = str(self.swatch_grey.pk)
+        with self.assertRaises(legacy.LegacyImportError) as ctx_b:
+            legacy.apply_legacy_batch(token, post_b, user=self.superuser)
+        self.assertIn('重复', ' '.join(ctx_b.exception.errors))
+
+        # Case C: update jq_gry to "Silver" AND add_color "Silver" -> rejected
+        post_c = QueryDict(mutable=True)
+        post_c['m_0_supplier_id'] = str(self.supplier.pk)
+        post_c['r_0_0_action'] = 'add_color'
+        post_c['r_0_0_sku'] = 'JQ1015-SLV-099'
+        post_c['r_0_0_color_display_name'] = 'Silver'
+        post_c['r_0_0_color_base_name'] = 'silver'
+        post_c['r_0_0_color_img_id'] = str(self.swatch_grey.pk)
+        post_c['r_0_1_action'] = 'update'
+        post_c['r_0_1_target_instance_id'] = str(self.jq_gry.pk)
+        post_c['r_0_1_color_display_name'] = 'Silver'
+        post_c['r_0_1_color_base_name'] = 'silver'
+        post_c['r_0_1_color_img_id'] = str(self.swatch_grey.pk)
+        with self.assertRaises(legacy.LegacyImportError) as ctx_c:
+            legacy.apply_legacy_batch(token, post_c, user=self.superuser)
+        self.assertIn('重复', ' '.join(ctx_c.exception.errors))
+
+        # Case D: rename jq_gry -> "Silver" and add_color "Matte Gray" (old name freed) -> succeeds
+        post_d = post_c.copy()
+        post_d['r_0_0_color_display_name'] = 'Matte Gray'
+        post_d['r_0_0_color_base_name'] = 'gray'
+        batch, _ = legacy.apply_legacy_batch(token, post_d, user=self.superuser)
+        self.jq_gry.refresh_from_db()
+        self.assertEqual(self.jq_gry.color_display_name, 'Silver')
+        self.assertTrue(
+            ProductInstance.objects.filter(product=self.jq_model, sku='JQ1015-SLV-099', color_display_name='Matte Gray').exists()
+        )
+        rollback_batch(batch, user=self.superuser)
+
+    def test_update_discount_preserves_post_staging_db_change_and_redisplays_selected_target_metadata(self):
+        self.jq_blk.online = False
+        self.jq_blk.reduced_price = Decimal('10.00')
+        self.jq_blk.save()
+        self.jq_gry.online = True
+        self.jq_gry.reduced_price = Decimal('19.95')
+        self.jq_gry.save()
+
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        token, meta = legacy.stage_legacy_batch(JQ1015_LINK, user_id=self.superuser.pk, fetcher=fetcher)
+        self.assertEqual(meta['models'][0]['rows'][0]['reduced_price'], '19.95')
+
+        # Another admin changes jq_gry.reduced_price AFTER staging
+        ProductInstance.objects.filter(pk=self.jq_gry.pk).update(reduced_price=Decimal('14.00'))
+
+        # Untouched submit (reduced_price_edited='0') with stale '19.95' MUST preserve DB 14.00
+        post_untouched = QueryDict(mutable=True)
+        post_untouched['m_0_supplier_id'] = str(self.supplier.pk)
+        post_untouched['m_0_nose_pad'] = 'Standard'
+        post_untouched['r_0_0_action'] = 'update'
+        post_untouched['r_0_0_target_instance_id'] = str(self.jq_gry.pk)
+        post_untouched['r_0_0_color_img_id'] = str(self.swatch_grey.pk)
+        post_untouched['r_0_0_price'] = '25.00'
+        post_untouched['r_0_0_reduced_price'] = '19.95'
+        post_untouched['r_0_0_reduced_price_edited'] = '0'
+        post_untouched['r_0_0_stock'] = '9'
+        batch1, _ = legacy.apply_legacy_batch(token, post_untouched, user=self.superuser)
+        self.jq_gry.refresh_from_db()
+        self.assertEqual(self.jq_gry.reduced_price, Decimal('14.00'))
+        self.assertEqual(self.jq_gry.stock, 9)
+        rollback_batch(batch1, user=self.superuser)
+
+        # Explicit edit (reduced_price_edited='1') updates DB to the new discount
+        token2, _ = legacy.stage_legacy_batch(JQ1015_LINK, user_id=self.superuser.pk, fetcher=fetcher)
+        ProductInstance.objects.filter(pk=self.jq_gry.pk).update(reduced_price=Decimal('14.00'))
+        post_edited = post_untouched.copy()
+        post_edited['r_0_0_reduced_price'] = '12.50'
+        post_edited['r_0_0_reduced_price_edited'] = '1'
+        batch2, _ = legacy.apply_legacy_batch(token2, post_edited, user=self.superuser)
+        self.jq_gry.refresh_from_db()
+        self.assertEqual(self.jq_gry.reduced_price, Decimal('12.50'))
+        rollback_batch(batch2, user=self.superuser)
+        self.jq_gry.refresh_from_db()
+        self.assertEqual(self.jq_gry.reduced_price, Decimal('14.00'))
+
+        # Failed submission after switching target from offline jq_blk -> online jq_gry
+        # must recompute matched_online=True and refresh displayed discount from jq_gry.
+        blk_link = JQ1015_LINK.replace('JQ1015+Matte+Gray', 'JQ1015+Black')
+        token3, meta3 = legacy.stage_legacy_batch(blk_link, user_id=self.superuser.pk, fetcher=fetcher)
+        self.assertEqual(meta3['models'][0]['rows'][0]['matched_instance_id'], self.jq_blk.pk)
+        self.assertFalse(meta3['models'][0]['rows'][0]['matched_online'])
+
+        url = reverse('admin:Product_productinfo_import_legacy')
+        self.client.force_login(self.superuser)
+        res = self.client.post(url, {
+            'step': 'apply',
+            'token': token3,
+            'm_0_supplier_id': str(self.supplier.pk),
+            'm_0_nose_pad': 'Standard',
+            'r_0_0_action': 'update',
+            'r_0_0_target_instance_id': str(self.jq_gry.pk),
+            'r_0_0_color_img_id': '',  # trigger validation failure
+            'r_0_0_price': '25.00',
+            'r_0_0_reduced_price': '10.00',
+            'r_0_0_reduced_price_edited': '0',
+            'r_0_0_stock': '5',
+        })
+        self.assertEqual(res.status_code, 200)
+        row_preview = res.context['preview']['models'][0]['rows'][0]
+        self.assertTrue(row_preview['matched_online'])
+        self.assertEqual(row_preview['matched_sku'], self.jq_gry.sku)
+        self.assertEqual(row_preview['reduced_price'], str(self.jq_gry.reduced_price))
+        html = res.content.decode('utf-8')
+        # Warning banner must NOT be hidden with display:none on redisplay for online target
+        self.assertIn('lg-online-warn" data-row-key="0_0" style="margin:6px 0; padding:6px 10px; font-weight:600; color:#b71c1c;"', html)
+        self.assertIn('syncTargetRow(selects[i], false)', html)
+
+    def test_replace_images_retires_existing_mask_and_rollback_restores_it(self):
+        old_mask = ProductImage.objects.create(
+            productInstance=self.jq_gry,
+            image=SimpleUploadedFile('old_mask.png', _png_bytes(with_alpha=True), content_type='image/png'),
+            image_type='mask',
+            sort_order=0,
+            alt='old mask',
+        )
+        old_mask_pk = old_mask.pk
+        old_mask_name = old_mask.image.name
+
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        token, _ = legacy.stage_legacy_batch(JQ1015_LINK, user_id=self.superuser.pk, fetcher=fetcher)
+        post = QueryDict(mutable=True)
+        post['r_0_0_action'] = 'replace_images'
+        post['r_0_0_target_instance_id'] = str(self.jq_gry.pk)
+
+        batch, _ = legacy.apply_legacy_batch(token, post, user=self.superuser)
+        # Front carousel photo changed -> existing mask must be retired so tint won't use stale geometry
+        self.assertEqual(self.jq_gry.productImage.filter(image_type='mask').count(), 0)
+        self.assertTrue(
+            batch.items.filter(kind='productimage', action='retire', object_id=old_mask_pk).exists()
+        )
+        self.assertTrue(default_storage.exists(old_mask_name))
+
+        # Rollback restores original mask with original PK and file
+        rollback_batch(batch, user=self.superuser)
+        restored_masks = list(self.jq_gry.productImage.filter(image_type='mask'))
+        self.assertEqual(len(restored_masks), 1)
+        self.assertEqual(restored_masks[0].pk, old_mask_pk)
+        self.assertEqual(restored_masks[0].image.name, old_mask_name)
+        self.assertTrue(default_storage.exists(old_mask_name))
+
+        # Replacing ONLY tryon (no carousel images) must keep the existing mask intact
+        tryon_only_link = (
+            'sku_name=JQ1015+Matte+Gray&sku_code=JQ1015&c_id=1&p_id=1&original_price=10'
+            '&sku_sale_price=25&sku_discount=0&nosepad_type=1&gender=1&size=M&bridge=18'
+            '&lens_width=52&frame_width=138&temple_length=140&lens_height=40&frame_weight=20'
+            '&pd_range=58-72&featrue=No&matche_standard=136&matched_max=140&matched_min=130'
+            '&rim=1&cur_stock_num=5&try_img=try/only.png'
+        )
+        token_t, _ = legacy.stage_legacy_batch(tryon_only_link, user_id=self.superuser.pk, fetcher=fetcher)
+        batch_t, _ = legacy.apply_legacy_batch(token_t, post, user=self.superuser)
+        self.assertEqual(self.jq_gry.productImage.filter(image_type='mask').count(), 1)
+        rollback_batch(batch_t, user=self.superuser)
+
+    def test_download_deadline_clamps_socket_timeout_and_huge_sale_price_bounded(self):
+        import socket as _socket
+
+        recorded_timeouts = []
+
+        class _SlowResp:
+            status = 200
+
+            def geturl(self):
+                return legacy.CDN_UPLOADS_PREFIX + 'carousel/slow.jpg'
+
+            def settimeout(self, t):
+                recorded_timeouts.append(t)
+
+            def read(self, n=-1):
+                raise _socket.timeout('timed out')
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _SlowOpener:
+            def open(self, req, timeout=None):
+                return _SlowResp()
+
+        with self.assertRaises(ValueError) as dl_ctx:
+            legacy.download_legacy_image(
+                'carousel/slow.jpg', deadline_seconds=1.5, opener=_SlowOpener(),
+            )
+        self.assertIn('总耗时超时', str(dl_ctx.exception))
+        self.assertTrue(recorded_timeouts)
+        self.assertLessEqual(recorded_timeouts[0], 1.5)
+
+        # Huge finite sale price must not crash discount quantization with InvalidOperation
+        huge_link = (
+            'sku_name=HUGE1+Black&sku_code=HUGE1&c_id=1&p_id=1&original_price=10'
+            '&sku_sale_price=1e1000&sku_discount=5.00&nosepad_type=1&gender=1&size=M'
+            '&bridge=18&lens_width=52&frame_width=138&temple_length=140&lens_height=40'
+            '&frame_weight=20&pd_range=58-72&featrue=No&matche_standard=136&matched_max=140'
+            '&matched_min=130&rim=1&cur_stock_num=5'
+        )
+        _, meta_huge = legacy.stage_legacy_batch(huge_link, user_id=self.superuser.pk)
+        warnings = meta_huge['models'][0]['rows'][0]['warnings']
+        self.assertTrue(any('超出合理范围' in w for w in warnings))
+        self.assertEqual(meta_huge['models'][0]['rows'][0]['discount_suggestion'], '')
