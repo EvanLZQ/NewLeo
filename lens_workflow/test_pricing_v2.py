@@ -911,3 +911,295 @@ class CartTests(_Imported):
             format="json",
         )
         self.assertEqual(res_oos.status_code, 400)
+
+    def test_sunglasses_legacy_lens_ids_enforce_sun_only_on_create_edit_and_preserve_paid_and_optical(self):
+        from decimal import Decimal
+        from Order.models import CompleteSet, OrderInfo
+        from Order.tests import _frame
+        from lens_workflow.models import (
+            LensCoating,
+            LensColorOption,
+            LensFunctionPath,
+            LensIndexOption,
+            LensReaderStrength,
+            LensType,
+        )
+        from lens_workflow.pricing import (
+            lens_total_for_complete_set,
+            line_items_for_complete_set,
+        )
+
+        sun_frame = _frame("CART-SUN-LEG", "24.95")
+        sun_frame.product.category = "sunglasses"
+        sun_frame.product.save(update_fields=["category"])
+        sun_frame.online = True
+        sun_frame.stock = 5
+        sun_frame.save(update_fields=["online", "stock"])
+
+        svd = LensType.objects.create(code="LEG_SVD", label="Single Vision", is_prescription_required=True)
+        reader_lt = LensType.objects.create(
+            code="LEG_READER", label="Readers", is_prescription_required=False, is_reader=True,
+        )
+        clear_fp = LensFunctionPath.objects.create(
+            lens_type=svd, function_code="CLEAR", function_label="Clear",
+        )
+        photo_fp = LensFunctionPath.objects.create(
+            lens_type=svd, function_code="PHOTOCHROMIC", function_label="Photochromic",
+        )
+        blue_fp = LensFunctionPath.objects.create(
+            lens_type=svd, function_code="BLUE_LIGHT_FILTERING", function_label="Blue Light",
+        )
+        sun_fp = LensFunctionPath.objects.create(
+            lens_type=svd, function_code="SUN", function_label="Sun",
+        )
+        sun_solid = LensFunctionPath.objects.create(
+            lens_type=svd, function_code="SUN", sun_type="SOLID", function_label="Solid Tint", extra_price=Decimal("10.00"),
+        )
+        photo_color = LensColorOption.objects.create(function_path=photo_fp, color_name="Photo Gray")
+        sun_color = LensColorOption.objects.create(function_path=sun_solid, color_name="80% Gray")
+        idx_156 = LensIndexOption.objects.create(
+            lens_type=svd, tier="standard", option_label="1.56", index_value=Decimal("1.56"), price=Decimal("15.00"),
+        )
+        reader_str = LensReaderStrength.objects.create(
+            strength_value=Decimal("1.50"), label="+1.50", price=Decimal("9.95"),
+        )
+        blue_coat, _ = LensCoating.objects.get_or_create(
+            code=LensCoating.Code.BLUE_LIGHT_FILTERING,
+            defaults={"label": "Blue Light", "price": Decimal("5.00")},
+        )
+        rx = self._rx(sphere_r=-1.5, sphere_l=-1.5)
+
+        # Create: legacy non-SUN configurations on sunglasses are rejected (400, same SUN-only message)
+        for bad_payload in (
+            {"frame": {"sku": sun_frame.sku}, "lens_type": svd.id, "function_path": clear_fp.id,
+             "index_option": idx_156.id, "prescription": {"id": rx.id}},
+            {"frame": {"sku": sun_frame.sku}, "lens_type": svd.id, "function_path": photo_fp.id,
+             "color_option": photo_color.id, "index_option": idx_156.id, "prescription": {"id": rx.id}},
+            {"frame": {"sku": sun_frame.sku}, "lens_type": svd.id, "function_path": blue_fp.id,
+             "index_option": idx_156.id, "prescription": {"id": rx.id}},
+            {"frame": {"sku": sun_frame.sku}, "lens_type": reader_lt.id, "reader_strength": reader_str.id},
+            {"frame": {"sku": sun_frame.sku}, "reader_strength": reader_str.id},
+            {"frame": {"sku": sun_frame.sku}, "lens_type": svd.id, "index_option": idx_156.id,
+             "prescription": {"id": rx.id}},
+            {"frame": {"sku": sun_frame.sku}, "lens_type": svd.id, "function_path": sun_fp.id,
+             "color_option": photo_color.id, "index_option": idx_156.id, "prescription": {"id": rx.id}},
+            {"frame": {"sku": sun_frame.sku}, "coatings": [blue_coat.id]},
+        ):
+            res = self.c.post("/api/order/createcompleteset", bad_payload, format="json")
+            self.assertEqual(res.status_code, 400, (bad_payload, res.content))
+            self.assertIn("sun lenses", str(res.content).lower())
+
+        # Create: valid legacy SUN configuration on sunglasses succeeds
+        ok_legacy = {
+            "frame": {"sku": sun_frame.sku},
+            "lens_type": svd.id,
+            "function_path": sun_fp.id,
+            "tint_type": sun_solid.id,
+            "color_option": sun_color.id,
+            "index_option": idx_156.id,
+            "prescription": {"id": rx.id},
+        }
+        res_ok = self.c.post("/api/order/createcompleteset", ok_legacy, format="json")
+        self.assertEqual(res_ok.status_code, 201, res_ok.content)
+        sun_set_id = res_ok.data["id"]
+
+        # Edit (PATCH): switching a sunglasses set to legacy CLEAR or READER is rejected and DB stays intact
+        for bad_patch in (
+            {"function_path": clear_fp.id, "tint_type": None, "color_option": None},
+            {"function_path": photo_fp.id, "tint_type": None, "color_option": photo_color.id},
+            {"lens_type": reader_lt.id, "function_path": None, "tint_type": None,
+             "color_option": None, "index_option": None, "reader_strength": reader_str.id},
+        ):
+            res_patch = self.c.patch(
+                f"/api/order/updatecompleteset/{sun_set_id}", bad_patch, format="json",
+            )
+            self.assertEqual(res_patch.status_code, 400, (bad_patch, res_patch.content))
+            self.assertIn("sun lenses", str(res_patch.content).lower())
+        still_sun = CompleteSet.objects.get(pk=sun_set_id)
+        self.assertEqual(still_sun.function_path_id, sun_fp.id)
+        self.assertEqual(still_sun.tint_type_id, sun_solid.id)
+
+        # Edit (PATCH): clearing v2 lens_selection and switching to legacy CLEAR is also rejected
+        v2_sun = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": sun_frame.sku},
+                "lens_selection": {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True},
+            },
+            format="json",
+        )
+        self.assertEqual(v2_sun.status_code, 201, v2_sun.content)
+        res_v2_to_clear = self.c.patch(
+            f"/api/order/updatecompleteset/{v2_sun.data['id']}",
+            {"lens_selection": None, "lens_type": svd.id, "function_path": clear_fp.id, "index_option": idx_156.id},
+            format="json",
+        )
+        self.assertEqual(res_v2_to_clear.status_code, 400, res_v2_to_clear.content)
+        self.assertIn("sun lenses", str(res_v2_to_clear.content).lower())
+
+        # Optical frame with legacy CLEAR and READER still succeeds unchanged
+        res_opt_clear = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": self.frame.sku}, "lens_type": svd.id, "function_path": clear_fp.id,
+             "index_option": idx_156.id, "prescription": {"id": rx.id}},
+            format="json",
+        )
+        self.assertEqual(res_opt_clear.status_code, 201, res_opt_clear.content)
+        res_opt_reader = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": self.frame.sku}, "lens_type": reader_lt.id, "reader_strength": reader_str.id},
+            format="json",
+        )
+        self.assertEqual(res_opt_reader.status_code, 201, res_opt_reader.content)
+
+        # Paid/frozen order containing a pre-existing legacy sunglasses set does not break
+        paid_order = OrderInfo.objects.create(email="paid@example.com", payment_status="PAID", refound_amount=0)
+        frozen_set = CompleteSet(
+            order=paid_order, frame=sun_frame, lens_type=svd, function_path=clear_fp,
+            index_option=idx_156, prescription=rx,
+        )
+        self.assertEqual(lens_total_for_complete_set(frozen_set), Decimal("15.00"))
+        self.assertIsNone(line_items_for_complete_set(frozen_set))
+
+        # Open-cart pre-existing legacy non-SUN set on a frame recategorized to sunglasses
+        # surfaces an unavailable line item instead of crashing cart GET
+        open_bad = CompleteSet(
+            frame=sun_frame, lens_type=svd, function_path=clear_fp, index_option=idx_156,
+        )
+        items = line_items_for_complete_set(open_bad)
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0]["unavailable"])
+        self.assertIn("sun lenses", items[0]["label"].lower())
+
+    def test_sunglasses_non_rx_shortcut_rejects_conflicting_inputs(self):
+        from decimal import Decimal
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from Order.tests import _frame
+        from Prescription.models import PrescriptionPrism, PrescriptionUpload
+        from lens_workflow.models import LensCoating, LensFunctionPath, LensType
+
+        sun_frame = _frame("CART-SUN-CONFLICT", "24.95")
+        sun_frame.product.category = "sunglasses"
+        sun_frame.product.save(update_fields=["category"])
+        sun_frame.online = True
+        sun_frame.stock = 5
+        sun_frame.save(update_fields=["online", "stock"])
+
+        base_sel = {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True}
+        rx = self._rx(sphere_r=-1.5, sphere_l=-1.5)
+        rx_prism = self._rx(sphere_r=-1.0, sphere_l=-1.0)
+        PrescriptionPrism.objects.create(
+            prescription=rx_prism,
+            horizontal_value_r=Decimal("1.00"),
+            horizontal_direction_r="IN",
+        )
+
+        # Create a session-owned prescription upload using this session's cart_owner_token
+        seed = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": sun_frame.sku}, "lens_selection": base_sel},
+            format="json",
+        )
+        self.assertEqual(seed.status_code, 201, seed.content)
+        session_token = self.c.session["cart_owner_token"]
+        upload = PrescriptionUpload.objects.create(
+            guest_token=session_token,
+            file=SimpleUploadedFile("rx.pdf", b"%PDF-1.4\n", content_type="application/pdf"),
+            original_name="rx.pdf",
+            content_type="application/pdf",
+            size=9,
+        )
+
+        svd = LensType.objects.create(code="CONF_SVD", label="Single Vision", is_prescription_required=True)
+        sun_fp = LensFunctionPath.objects.create(lens_type=svd, function_code="SUN", function_label="Sun")
+        blue_coat, _ = LensCoating.objects.get_or_create(
+            code=LensCoating.Code.BLUE_LIGHT_FILTERING,
+            defaults={"label": "Blue Light", "price": Decimal("5.00")},
+        )
+
+        # 1. Attached prescription (with and without prism) rejected
+        for bad_rx in (rx, rx_prism):
+            res = self.c.post(
+                "/api/order/createcompleteset",
+                {"frame": {"sku": sun_frame.sku}, "lens_selection": base_sel, "prescription": {"id": bad_rx.id}},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 400, res.content)
+            self.assertIn("cannot include", str(res.content).lower())
+
+        # 2. Attached prescription upload rejected
+        res_up = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": sun_frame.sku},
+                "lens_selection": base_sel,
+                "prescription_upload": str(upload.id),
+            },
+            format="json",
+        )
+        self.assertEqual(res_up.status_code, 400, res_up.content)
+        self.assertIn("cannot include", str(res_up.content).lower())
+
+        # 3. Additional incompatible lens_selection configuration rejected
+        for bad_sel in (
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "tint": "POLARIZED"},
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "color": "gray"},
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "depth": 80},
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "coating": "BLUE"},
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "line": "economic"},
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "index": "1.60"},
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "power": "1.50"},
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "prism": True},
+            {"category": "SINGLE_VISION", "lens_type": "SUN", "non_rx_sunglasses": True},
+        ):
+            res = self.c.post(
+                "/api/order/createcompleteset",
+                {"frame": {"sku": sun_frame.sku}, "lens_selection": bad_sel},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 400, (bad_sel, res.content))
+
+        # 4. Additional legacy lens configuration alongside non_rx_sunglasses rejected
+        for extra_fields in (
+            {"lens_type": svd.id},
+            {"function_path": sun_fp.id},
+            {"density": "80%"},
+            {"coatings": [blue_coat.id]},
+        ):
+            payload = {"frame": {"sku": sun_frame.sku}, "lens_selection": base_sel}
+            payload.update(extra_fields)
+            res = self.c.post("/api/order/createcompleteset", payload, format="json")
+            self.assertEqual(res.status_code, 400, (extra_fields, res.content))
+
+        # 5. PATCH from an Rx sunglasses set to non_rx_sunglasses without clearing Rx/upload fails,
+        #    and succeeds once Rx & upload are explicitly cleared.
+        rx_sun = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": sun_frame.sku},
+                "lens_selection": {
+                    "category": "SINGLE_VISION", "lens_type": "SUN", "tint": "SOLID",
+                    "color": "gray", "depth": 80, "coating": "N", "line": "economic", "index": "1.56",
+                },
+                "prescription": {"id": rx.id},
+                "prescription_upload": str(upload.id),
+            },
+            format="json",
+        )
+        self.assertEqual(rx_sun.status_code, 201, rx_sun.content)
+        rx_set_id = rx_sun.data["id"]
+
+        res_patch_conflict = self.c.patch(
+            f"/api/order/updatecompleteset/{rx_set_id}",
+            {"lens_selection": base_sel},
+            format="json",
+        )
+        self.assertEqual(res_patch_conflict.status_code, 400, res_patch_conflict.content)
+
+        res_patch_clean = self.c.patch(
+            f"/api/order/updatecompleteset/{rx_set_id}",
+            {"lens_selection": base_sel, "prescription": None, "prescription_upload": None},
+            format="json",
+        )
+        self.assertEqual(res_patch_clean.status_code, 200, res_patch_clean.content)
+        self.assertEqual(res_patch_clean.data["sub_total"], "24.95")

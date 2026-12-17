@@ -34,7 +34,19 @@ REASON_SUNGLASSES_SUN_ONLY = (
 REASON_NON_RX_SUNGLASSES_ONLY = (
     "Non-prescription ready-made sun lenses are only available for sunglasses frames."
 )
+REASON_NON_RX_SUNGLASSES_CONFLICT = (
+    "Non-prescription ready-made sunglasses cannot include a prescription, "
+    "prescription upload, prism, or additional lens options."
+)
 REASON_FRAME_UNAVAILABLE = "This frame is currently unavailable or out of stock."
+
+_NON_RX_SUNGLASSES_ALLOWED_KEYS = frozenset({
+    "category", "lens_type", "non_rx_sunglasses",
+    "tint", "color", "depth", "coating", "line", "index", "power",
+})
+_NON_RX_SUNGLASSES_FORBIDDEN_CONFIG_KEYS = (
+    "tint", "color", "depth", "line", "index", "power",
+)
 
 
 def _product_category_of(complete_set):
@@ -60,6 +72,22 @@ def selection_from_json(data):
     cat = data.get("category")
     if cat not in E.CATEGORIES:
         raise E.SelectionError(f"category must be one of {', '.join(E.CATEGORIES)}")
+    non_rx_flag = data.get("non_rx_sunglasses")
+    if non_rx_flag not in (None, False):
+        if non_rx_flag is not True:
+            raise E.SelectionError("non_rx_sunglasses must be a boolean")
+        if cat != E.NON_RX:
+            raise E.SelectionError(REASON_NON_RX_SUNGLASSES_CONFLICT)
+        lens_type = data.get("lens_type")
+        if lens_type not in (None, "", "SUN"):
+            raise E.SelectionError(REASON_SUNGLASSES_SUN_ONLY)
+        if set(data.keys()) - _NON_RX_SUNGLASSES_ALLOWED_KEYS:
+            raise E.SelectionError(REASON_NON_RX_SUNGLASSES_CONFLICT)
+        if any(data.get(k) not in (None, "") for k in _NON_RX_SUNGLASSES_FORBIDDEN_CONFIG_KEYS):
+            raise E.SelectionError(REASON_NON_RX_SUNGLASSES_CONFLICT)
+        if data.get("coating") not in (None, "", "N"):
+            raise E.SelectionError(REASON_NON_RX_SUNGLASSES_CONFLICT)
+        return cat, None, {"non_rx_sunglasses": True}
     if cat == E.READERS:
         if data.get("power") in (None, ""):
             raise E.SelectionError("power is required for READERS")
@@ -68,11 +96,6 @@ def selection_from_json(data):
         # Items saved before every line quoted Readers carry no line.
         return cat, None, {"power": E.Q(data["power"]), "coating": data["coating"],
                            "line": data.get("line") or ""}
-    if cat == E.NON_RX and data.get("non_rx_sunglasses") is True:
-        lens_type = data.get("lens_type") or "SUN"
-        if lens_type != "SUN":
-            raise E.SelectionError(REASON_SUNGLASSES_SUN_ONLY)
-        return cat, None, {"non_rx_sunglasses": True}
     depth = data.get("depth")
     sel = E.Selection(
         lens_type=data.get("lens_type") or "", tint=data.get("tint") or "",
@@ -113,6 +136,40 @@ def _frozen(complete_set):
                 and complete_set.price_snapshot)
 
 
+def _has_non_rx_sunglasses_conflict(complete_set):
+    """True when a CompleteSet carries Rx, upload, prism, or legacy lens config
+    incompatible with $0 ready-made non-Rx sunglasses."""
+    from lens_workflow.pricing import _has_prism_row
+
+    if (
+        getattr(complete_set, "prescription_id", None) is not None
+        or getattr(complete_set, "prescription", None) is not None
+    ):
+        return True
+    if (
+        getattr(complete_set, "prescription_upload_id", None) is not None
+        or getattr(complete_set, "prescription_upload", None) is not None
+    ):
+        return True
+    if _has_prism_row(complete_set):
+        return True
+    if any(
+        getattr(complete_set, field, None) is not None
+        for field in (
+            "lens_type_id", "function_path_id", "tint_type_id",
+            "index_option_id", "color_option_id", "reader_strength_id",
+            "lens_type", "function_path", "tint_type",
+            "index_option", "color_option", "reader_strength",
+        )
+    ):
+        return True
+    if (getattr(complete_set, "density", None) or "").strip():
+        return True
+    if getattr(complete_set, "pk", None) and complete_set.coatings.exists():
+        return True
+    return False
+
+
 def price(complete_set):
     """→ dict(lens_price, prism_price, items, snapshot fields). Raises LensUnavailable."""
     if _frozen(complete_set):
@@ -128,6 +185,8 @@ def price(complete_set):
     if extra.get("non_rx_sunglasses"):
         if product_category != "sunglasses":
             raise LensUnavailable(REASON_NON_RX_SUNGLASSES_ONLY)
+        if _has_non_rx_sunglasses_conflict(complete_set):
+            raise LensUnavailable(REASON_NON_RX_SUNGLASSES_CONFLICT)
         frame = getattr(complete_set, "frame", None)
         if frame is None or not getattr(frame, "online", False) or (getattr(frame, "stock", 0) or 0) <= 0:
             raise LensUnavailable(REASON_FRAME_UNAVAILABLE)
