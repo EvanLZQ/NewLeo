@@ -318,6 +318,7 @@ def login_view(request):
 
 
 @api_view(['POST'])
+@guard_expected_account(allow_anonymous=True)
 def logout_view(request):
     user = request.user if request.user.is_authenticated else None
     logout(request)
@@ -688,6 +689,7 @@ def deleteCustomerAddress(request, address_id):
 @api_view(['GET'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def getUserWishList(request):
     user = request.user
     wish_list = user.wish_list

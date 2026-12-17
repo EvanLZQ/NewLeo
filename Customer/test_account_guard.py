@@ -77,8 +77,14 @@ class CreatePairTests(Base):
             self.assertChanged(as_user(self.a).post(CREATE, payload(), format='json', **hdr(bad)))
         self.assertEqual(CompleteSet.objects.count(), 0)
 
-    def test_blank_header_is_treated_as_absent(self):
-        self.assertEqual(as_user(self.a).post(CREATE, payload(), format='json', **hdr('')).status_code, 201)
+    def test_blank_header_is_malformed_not_absent(self):
+        self.assertChanged(as_user(self.a).post(CREATE, payload(), format='json', **hdr('')))
+        self.assertChanged(as_user(self.a).post(CREATE, payload(), format='json', **hdr('   ')))
+        self.assertEqual(CompleteSet.objects.count(), 0)
+
+    def test_overlong_digit_string_is_refused_not_a_500(self):
+        self.assertChanged(as_user(self.a).post(CREATE, payload(), format='json', **hdr('9' * 5000)))
+        self.assertChanged(as_user(self.a).post(CREATE, payload(), format='json', **hdr('1' * 19)))
 
     def test_guest_without_header_unchanged(self):
         self.assertEqual(client().post(CREATE, payload(idempotency_key=key()), format='json').status_code, 201)
@@ -182,3 +188,88 @@ class IdentityReadTests(Base):
                                   HTTP_ACCESS_CONTROL_REQUEST_METHOD='POST',
                                   HTTP_ACCESS_CONTROL_REQUEST_HEADERS='x-expected-account,x-csrftoken')
         self.assertIn('x-expected-account', res['Access-Control-Allow-Headers'])
+
+
+class ReviewContactTests(Base):
+    """P1-5 review finding 1: a review / contact message written from a stale tab must not land as B."""
+
+    def setUp(self):
+        super().setUp()
+        from Order.tests import _frame
+        from Review.tests import make_order
+        self.frame = _frame('RV-GUARD-1', '30.00')
+        make_order(self.frame, customer=self.b, status='DELIVERED')
+        self.url = f'/api/reviews/product/{self.frame.product.model_number}'
+        self.body = {'rating': 5, 'title': 'Love these frames',
+                     'content': 'Light, comfortable and the color is exactly as pictured.'}
+
+    def test_review_from_a_stale_tab_is_refused_and_nothing_saved(self):
+        from Product.models import ProductReview
+        res = as_user(self.b).post(self.url, self.body, format='json', **hdr(self.a.pk))
+        self.assertChanged(res)
+        self.assertEqual(ProductReview.objects.count(), 0)
+
+    def test_review_same_account_and_no_header_work(self):
+        from Product.models import ProductReview
+        self.assertEqual(as_user(self.b).post(self.url, self.body, format='json', **hdr(self.b.pk)).status_code, 201)
+        self.assertEqual(ProductReview.objects.count(), 1)
+
+    def test_review_signed_out_keeps_the_sign_in_answer(self):
+        self.assertEqual(client().post(self.url, self.body, format='json', **hdr(self.a.pk)).status_code, 401)
+
+    def test_contact_from_a_stale_tab_is_refused_before_counter_and_write(self):
+        from Customer.models import CustomerMessage
+        body = {'name': 'A', 'email': 'a@example.com', 'message': 'hello'}
+        res = as_user(self.b).post('/api/general/contact', body, format='json', **hdr(self.a.pk))
+        self.assertChanged(res)
+        self.assertEqual(CustomerMessage.objects.count(), 0)
+        self.assertEqual(as_user(self.b).post('/api/general/contact', body, format='json', **hdr(self.b.pk)).status_code, 200)
+        self.assertEqual(CustomerMessage.objects.get().customer_id, self.b.pk)
+
+    def test_contact_guest_without_header_unchanged(self):
+        body = {'name': 'G', 'email': 'g@example.com', 'message': 'hello'}
+        self.assertEqual(client().post('/api/general/contact', body, format='json').status_code, 200)
+
+
+class PrescriptionWishlistLogoutTests(Base):
+    def test_prescription_list_get_does_not_hand_guest_rows_to_the_wrong_account(self):
+        from Order.ownership import BROWSER_TOKEN_COOKIE
+        token = 'g' * 43
+        guest = client(token)
+        rid = guest.post('/api/prescriptions/', dict(sphere_r='-2.00', sphere_l='-2.25', cylinder_r='0', cylinder_l='0',
+                                                    axis_r='0', pd_r='31.5', pd_l='31.5', nickname='g'),
+                         format='json').data['id']
+        c = as_user(self.b, token)
+        self.assertChanged(c.get('/api/prescriptions/', **hdr(self.a.pk)))
+        rx = PrescriptionInfo.objects.get(id=rid)
+        self.assertIsNone(rx.customer_id)
+        self.assertTrue(rx.guest_token)
+        res = c.get('/api/prescriptions/', **hdr(self.b.pk))
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(PrescriptionInfo.objects.get(id=rid).customer_id, self.b.pk)
+
+    def test_wishlist_get_does_not_create_one_for_the_wrong_account(self):
+        from django.db.models import Q
+        from Customer.models import WishList
+        User.objects.filter(pk=self.b.pk).update(wish_list=None)
+        before = WishList.objects.count()
+        self.assertChanged(as_user(self.b).get('/api/user/get_user_wish_list', **hdr(self.a.pk)))
+        self.assertEqual(WishList.objects.count(), before)
+        self.b.refresh_from_db()
+        self.assertIsNone(self.b.wish_list_id)
+        self.assertEqual(as_user(self.b).get('/api/user/get_user_wish_list', **hdr(self.b.pk)).status_code, 200)
+
+    def test_logout_from_a_stale_tab_does_not_log_b_out_or_revoke_tokens(self):
+        from unittest import mock
+        c = as_user(self.b)
+        with mock.patch('Customer.views.revoke_oauth_tokens') as revoke:
+            self.assertChanged(c.post('/api/user/logout', {}, format='json', **hdr(self.a.pk)))
+            revoke.assert_not_called()
+        self.assertEqual(c.get('/api/user/check_credential').status_code, 200)
+        with mock.patch('Customer.views.revoke_oauth_tokens') as revoke:
+            self.assertEqual(c.post('/api/user/logout', {}, format='json', **hdr(self.b.pk)).status_code, 200)
+            revoke.assert_called_once()
+        self.assertEqual(c.get('/api/user/check_credential').status_code, 403)
+
+    def test_logout_when_already_signed_out_is_idempotent_not_a_prompt(self):
+        self.assertEqual(client().post('/api/user/logout', {}, format='json', **hdr(self.a.pk)).status_code, 200)

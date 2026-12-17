@@ -20,28 +20,38 @@ def account_changed_response(reason='switched'):
     return Response({'code': CODE, 'reason': reason, 'error': MESSAGE}, status=status.HTTP_409_CONFLICT)
 
 
-def check_expected_account(request):
-    """None when the request may proceed, else the 409 response."""
+MAX_DIGITS = 18
+
+
+def check_expected_account(request, allow_anonymous=False):
+    """None when the request may proceed, else the 409 response.
+
+    Header absent = old behaviour. Present but blank / not a plain bounded integer = refused (malformed).
+    ``allow_anonymous``: a session that is already signed out is not an account switch (used by logout, which
+    is idempotent); only a *different live account* is refused.
+    """
     raw = request.META.get(HEADER)
-    if raw is None or not str(raw).strip():
+    if raw is None:
         return None
     raw = str(raw).strip()
     user = getattr(request, 'user', None)
-    if not (raw.isascii() and raw.isdigit()):
+    if not (raw.isascii() and raw.isdigit() and len(raw) <= MAX_DIGITS):
         return account_changed_response('malformed')
     if user is None or not user.is_authenticated:
-        return account_changed_response('signed_out')
+        return None if allow_anonymous else account_changed_response('signed_out')
     if int(raw) != user.pk:
         return account_changed_response('switched')
     return None
 
 
-def guard_expected_account(view):
-    """Decorator for a DRF function view (apply BELOW ``@api_view``)."""
-    @functools.wraps(view)
-    def wrapper(request, *args, **kwargs):
-        refused = check_expected_account(request)
-        if refused is not None:
-            return refused
-        return view(request, *args, **kwargs)
-    return wrapper
+def guard_expected_account(view=None, *, allow_anonymous=False):
+    """Decorator for a DRF function view (apply BELOW ``@api_view``). Usable bare or with options."""
+    def decorate(fn):
+        @functools.wraps(fn)
+        def wrapper(request, *args, **kwargs):
+            refused = check_expected_account(request, allow_anonymous=allow_anonymous)
+            if refused is not None:
+                return refused
+            return fn(request, *args, **kwargs)
+        return wrapper
+    return decorate(view) if view is not None else decorate
