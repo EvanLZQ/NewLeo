@@ -47,10 +47,19 @@ class ProductInfoAdminForm(forms.ModelForm):
         label='数值尺码',
         help_text='留空时自动按"镜片宽-鼻梁宽-腿长"推导（如 48-20-142）。',
     )
+    category = forms.ChoiceField(
+        choices=ProductInfo.CATEGORY_CHOICES,
+        required=False,
+        initial=ProductInfo.CATEGORY_OPTICAL,
+        label='商品分类',
+    )
 
     class Meta:
         model = ProductInfo
         fields = '__all__'
+
+    def clean_category(self):
+        return self.cleaned_data.get('category') or ProductInfo.CATEGORY_OPTICAL
 
     def clean(self):
         cleaned = super().clean()
