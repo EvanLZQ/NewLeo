@@ -957,7 +957,7 @@ def createPendingOrder(request):
         # actually claimed the items, leaving one of them with an OrderInfo
         # row that has a total but no real items attached.
         locked_sets = list(
-            CompleteSet.objects.select_for_update().filter(id__in=complete_set_ids)
+            CompleteSet.objects.select_for_update().filter(id__in=complete_set_ids).order_by("pk")
         )
         valid_sets = [
             cs for cs in locked_sets if cs.order_id is None and not cs.saved_for_later
@@ -1375,7 +1375,7 @@ def createPendingOrderGuest(request):
 
         # Validate — locked, same reasoning as createPendingOrder above.
         locked_sets = list(
-            CompleteSet.objects.select_for_update().filter(id__in=complete_set_ids)
+            CompleteSet.objects.select_for_update().filter(id__in=complete_set_ids).order_by("pk")
         )
         valid_sets = [
             cs for cs in locked_sets if cs.order_id is None and not cs.saved_for_later
