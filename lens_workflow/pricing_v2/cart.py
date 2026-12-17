@@ -93,6 +93,22 @@ def _frozen(complete_set):
                 and complete_set.price_snapshot)
 
 
+def _frame_ctx(complete_set, cfg, rx, category):
+    """Same FrameCtx the quote API builds (total PD from the prescription,
+    lens_width + bridge of the frame); None when the PD bump is off."""
+    if category == E.NON_RX or not E.pd_bump_cfg(cfg).get("enabled"):
+        return None
+    pd = frame_mm = None
+    if rx is not None:
+        r, l = _d(getattr(rx, "pd_r", None)), _d(getattr(rx, "pd_l", None))
+        if r > 0 and l > 0:
+            pd = r + l
+    product = getattr(getattr(complete_set, "frame", None), "product", None)
+    if product is not None:
+        frame_mm = Decimal(product.lens_width + product.bridge)
+    return E.FrameCtx(pd=pd, frame_mm=frame_mm)
+
+
 def price(complete_set):
     """→ dict(lens_price, prism_price, items, snapshot fields). Raises LensUnavailable."""
     if _frozen(complete_set):
@@ -136,7 +152,8 @@ def price(complete_set):
             od, os_ = eyes_from_prescription(rx)
         else:
             od, os_ = E.EyeRx(), E.EyeRx()
-        q = E.quote(catalog, cfg, category, od, os_, sel, coating_deltas=False)
+        q = E.quote(catalog, cfg, category, od, os_, sel, coating_deltas=False,
+                    ctx=_frame_ctx(complete_set, cfg, rx, category))
         if q.blocked_reason:
             raise LensUnavailable(q.blocked_reason)
         card = q.card(extra["line"])

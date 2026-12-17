@@ -77,7 +77,7 @@ def _pd_value(v):
 
 def _total_pd(data):
     """Total PD from the optional `pd` (single PD as given, or the total) or
-    od.pd + os.pd (dual PD: both must be given; a lone value is used as given).
+    od.pd + os.pd (dual PD: only when both sides are valid; a lone side is no PD).
     None when the request carries no PD. Never an error: a bad PD only
     disables the optional PD bump."""
     pd = _pd_value(data.get("pd"))
@@ -87,22 +87,33 @@ def _total_pd(data):
     left = _pd_value((data.get("os") or {}).get("pd")) if isinstance(data.get("os"), dict) else None
     if right is not None and left is not None:
         return right + left
-    return right if right is not None else left
+    return None
+
+
+def _product_id(v):
+    """A positive integer id, or None (booleans, fractions, <= 0, junk)."""
+    if isinstance(v, bool) or v in (None, ""):
+        return None
+    try:
+        d = Decimal(str(v).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not d.is_finite() or d != d.to_integral_value() or d <= 0 or d > 2**31 - 1:
+        return None
+    return int(d)
 
 
 def _frame_mm(data):
     """lens_width + bridge of the optional frame (`product_id` = ProductInfo id,
-    or `model_number`), or None when absent / unknown."""
+    or `model_number`, resolved like the storefront), or None when absent /
+    unknown / malformed."""
     from Product.models import ProductInfo
-    qs = ProductInfo.objects.all()
-    try:
-        if data.get("product_id") not in (None, ""):
-            p = qs.filter(pk=int(data["product_id"])).first()
-        elif data.get("model_number"):
-            p = qs.filter(model_number=str(data["model_number"])).first()
-        else:
-            return None
-    except (TypeError, ValueError):
+    pid = _product_id(data.get("product_id"))
+    if pid is not None:
+        p = ProductInfo.objects.filter(pk=pid).first()
+    elif data.get("model_number") not in (None, "") and isinstance(data.get("model_number"), (str, int)):
+        p = ProductInfo.objects.current(str(data["model_number"]))
+    else:
         return None
     return Decimal(p.lens_width + p.bridge) if p else None
 
