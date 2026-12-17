@@ -29,7 +29,8 @@ def _rows(cfg):
     from lens_workflow.models import LensCoating
     codes = [c for c in (cfg.get("addon_coatings") or []) if c in SUPPORTED]
     rows = {r.code: r for r in LensCoating.objects.filter(code__in=codes, is_active=True, is_included=False)}
-    return [rows[c] for c in dict.fromkeys(codes) if c in rows]
+    # A negative effective price is a catalog mistake: treat as unavailable.
+    return [rows[c] for c in dict.fromkeys(codes) if c in rows and rows[c].v2_price >= 0]
 
 
 def addon_dict(row):

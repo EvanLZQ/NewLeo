@@ -7,6 +7,7 @@ from rest_framework.test import APIClient
 
 from lens_workflow.models import LensCoating, LensPricingSettings
 from lens_workflow.pricing_v2 import addons as A
+from lens_workflow.pricing_v2 import config as C
 from lens_workflow.pricing_v2 import engine as E
 from lens_workflow.pricing_v2.cart import selection_from_json
 from lens_workflow.test_pricing_v2 import _Imported
@@ -112,6 +113,27 @@ class AddonSelectionTests(_Api):
                     ["HYDROPHOBIC", "OLEOPHOBIC"], ["OLEOPHOBIC", "SHIELDCOAT", "HYDROPHOBIC"]):
             with self.assertRaises(E.SelectionError, msg=bad):
                 selection_from_json(self.sel(addon_coatings=bad))
+
+    def test_negative_effective_price_unavailable_zero_valid(self):
+        from django.core.exceptions import ValidationError
+        # override negative
+        LensCoating.objects.filter(code="SHIELDCOAT").update(addon_price=Decimal("-9.95"))
+        with self.assertRaises(E.SelectionError):
+            selection_from_json(self.sel(addon_coatings=["SHIELDCOAT"]))
+        self.assertNotIn("SHIELDCOAT", [a["code"] for a in A.addon_catalog(C.get_config())[0]])
+        # fallback negative (no override)
+        LensCoating.objects.filter(code="SHIELDCOAT").update(addon_price=None, price=Decimal("-1.00"))
+        with self.assertRaises(E.SelectionError):
+            selection_from_json(self.sel(addon_coatings=["SHIELDCOAT"]))
+        # $0.00 stays valid
+        LensCoating.objects.filter(code="SHIELDCOAT").update(addon_price=Decimal("0.00"))
+        self.assertEqual(selection_from_json(self.sel(addon_coatings=["SHIELDCOAT"]))[2]["addon_coatings"],
+                         ["SHIELDCOAT"])
+        # model validation rejects a negative override
+        row = LensCoating.objects.get(code="SHIELDCOAT")
+        row.addon_price = Decimal("-0.01")
+        with self.assertRaises(ValidationError):
+            row.full_clean()
 
     def test_inactive_and_disabled(self):
         LensCoating.objects.filter(code="ANTIFOG_CLOTH").update(is_active=False)

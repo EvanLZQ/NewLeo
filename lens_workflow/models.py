@@ -1,3 +1,4 @@
+from django.core.validators import MinValueValidator
 from django.conf import settings
 from django.db import models
 
@@ -392,6 +393,7 @@ class LensCoating(TimeStampedModel):
     addon_label = models.CharField(max_length=100, blank=True, default="")
     addon_description = models.TextField(blank=True, default="")
     addon_price = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True,
+                                      validators=[MinValueValidator(0)],
                                       help_text="Price in the v2 Coatings & Add-ons step. Empty = use Price.")
     is_recommended = models.BooleanField(default=False)
 
