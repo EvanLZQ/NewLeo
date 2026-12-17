@@ -207,18 +207,23 @@ def attach_for_account(user, complete_set_ids, request=None, require_owned=False
     the pending order the checkout tied to that cart (``guest_cart_ref``,
     written in the order's own transaction) is the session's own order even
     when the session has not learned its id yet. Those order rows are locked
-    before the pair rows (the cleanup's order).
+    before the pair rows (the cleanup's order) and read again after them.
     """
     from .models import CompleteSet
     ids = sorted({int(i) for i in complete_set_ids})
     if not ids:
         return []
-    # Lock order: order rows FIRST, then pair rows (each in pk order). The
-    # checkout cleanup (_cancel_orders) takes them the same way; taking the
-    # pairs first here deadlocked against it. Which orders are recoverable
-    # does not depend on the pairs, so reading them first loses nothing; pair
-    # ownership is still judged below, after the pair locks.
+    # Lock order: order rows FIRST, then pair rows (each in pk order), the
+    # order the checkout cleanup (_cancel_orders) takes them in; taking the
+    # pairs first deadlocked against it. Which orders are recoverable does not
+    # depend on the pairs, so the known ones are read (and locked) first.
+    # A pending order whose transaction was still open when we started holds
+    # the pair locks and only becomes visible once we have waited for them, so
+    # the orders are read once more after the pair locks (plain read: no lock
+    # is taken after the pairs; the pair locks already serialise us with
+    # anything that would free or re-attach those pairs).
     recoverable = set()
+    own = None
     if recover_order_id is not None or recover_cart_id is not None:
         from .models import OrderInfo
         own = Q()
@@ -226,10 +231,17 @@ def attach_for_account(user, complete_set_ids, request=None, require_owned=False
             own |= Q(pk=recover_order_id)
         if recover_cart_id is not None:
             own |= Q(guest_cart_ref=recover_cart_id)
-        recoverable = set(OrderInfo.objects.select_for_update().filter(
-            own, customer__isnull=True, payment_status='UNPAID')
-            .exclude(order_status='CANCELED').order_by('pk').values_list('pk', flat=True))
+
+        def _recoverable(locked):
+            qs = OrderInfo.objects.filter(
+                own, customer__isnull=True, payment_status='UNPAID').exclude(order_status='CANCELED')
+            if locked:
+                qs = qs.select_for_update().order_by('pk')
+            return set(qs.values_list('pk', flat=True))
+        recoverable = _recoverable(locked=True)
     list(CompleteSet.objects.select_for_update().filter(pk__in=ids).order_by('pk').values_list('pk', flat=True))
+    if own is not None:
+        recoverable |= _recoverable(locked=False)
     rows = list(CompleteSet.objects.filter(pk__in=ids).values(
         'pk', 'created_by_id', 'order_id', 'order__customer_id'))
     allowed_by_request = None
