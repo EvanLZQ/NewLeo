@@ -527,6 +527,17 @@ def deleteCompleteSet(request, set_id):
         if complete_set is None:
             # Same answer for "doesn't exist" and "not yours" (no id probing).
             return Response({'error': 'Complete Set not found'}, status=status.HTTP_404_NOT_FOUND)
+        # Opt-in guard for the add flow's "Go Back" cleanup, which may only
+        # discard a pair nothing points at. (The cart's Remove button calls
+        # this endpoint without the flag and must keep working on linked pairs.)
+        from Customer.models import ShoppingCart as ShoppingCartModel
+        if request.query_params.get('only_if_unlinked') == '1' and (
+                complete_set.order_id is not None
+                or ShoppingCartModel.objects.filter(eyeglasses_set=complete_set).exists()):
+            return Response({
+                'code': 'pair_in_use',
+                'error': 'This pair is already in a cart or order, so it was kept.',
+            }, status=status.HTTP_409_CONFLICT)
         blocked = _release_items_for_edit(complete_set)
         if blocked is not None:
             return blocked
