@@ -277,3 +277,22 @@ class BogoBlockedTests(TestCase):
         res = c.post('/api/order/validate_coupon', {'code': 'FLAT10', 'complete_set_ids': ids}, format='json')
         self.assertEqual(res.data['bogo_discount'], '0.00')
         self.assertEqual(res.data['bogo_free_item_ids'], [])
+
+    def test_c18_mixed_category_promoted_sunglasses_cannot_replace_unavailable_optical(self):
+        from Order.test_bogo import _bogo_promo
+        from Product.models import ProductInfo
+        sun = make_frame('C18-SUN', price='100.00')
+        ProductInfo.objects.filter(pk=sun.product_id).update(category=ProductInfo.CATEGORY_SUNGLASSES)
+        sun.refresh_from_db()
+        _bogo_promo().productInstance.add(sun)
+        sun_cs = CompleteSet.objects.create(frame=sun)
+        self.cart.eyeglasses_set.add(sun_cs)
+
+        # Optical A (100) + unavailable optical B (60) + promoted sunglasses (100) → 0.00 / []
+        d = self._data({self.cs['C18-B'].id})
+        self.assertEqual(d['bogo_discount'], '0.00')
+        self.assertEqual(d['bogo_free_item_ids'], [])
+        # Serialized frame exposes category and strips BOGO promo on sunglasses
+        sun_row = next(r for r in d['eyeglasses_set'] if r['id'] == sun_cs.id)
+        self.assertEqual(sun_row['frame']['category'], 'sunglasses')
+        self.assertEqual(sun_row['frame']['productPromotion'], [])

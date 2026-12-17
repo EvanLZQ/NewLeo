@@ -173,3 +173,34 @@ class BogoFieldsPricedOnceTests(TestCase):
         with mock.patch.object(av, 'cart_item_blocked', wraps=av.cart_item_blocked) as spy:
             ShoppingCartSerializer(u.shopping_cart).data
         self.assertEqual(spy.call_count, 2)  # one per open pair, not 2 x fields
+
+    def test_cart_serializer_exposes_frame_category_and_strips_bogo_on_excluded_skus(self):
+        from Customer.serializer import ShoppingCartSerializer
+        from Product.models import ProductInfo, ProductPromotion
+        opt = make_frame('RF-OPT')
+        sun = make_frame('RF-SUN')
+        ProductInfo.objects.filter(pk=sun.product_id).update(category=ProductInfo.CATEGORY_SUNGLASSES)
+        bogo, _ = ProductPromotion.objects.get_or_create(
+            slug='buy_one_get_one_free',
+            defaults={'name': 'BOGO', 'code': 'BOGO', 'promo_type': '1+1', 'is_active': True},
+        )
+        other, _ = ProductPromotion.objects.get_or_create(
+            slug='summer-10',
+            defaults={'name': 'Summer 10%', 'code': 'SUM10', 'promo_type': 'Percentage-Off', 'promo_value': 10, 'is_active': True},
+        )
+        bogo.productInstance.add(opt, sun)
+        other.productInstance.add(sun)
+
+        u = make_user('rfcat')
+        cs_opt = CompleteSet.objects.create(frame=opt, created_by=u)
+        cs_sun = CompleteSet.objects.create(frame=sun, created_by=u)
+        u.shopping_cart.eyeglasses_set.add(cs_opt, cs_sun)
+
+        data = ShoppingCartSerializer(u.shopping_cart).data
+        self.assertEqual(data['bogo_discount'], '0.00')
+        self.assertEqual(data['bogo_free_item_ids'], [])
+        by_id = {row['id']: row for row in data['eyeglasses_set']}
+        self.assertEqual(by_id[cs_opt.id]['frame']['category'], 'optical')
+        self.assertEqual([p['slug'] for p in by_id[cs_opt.id]['frame']['productPromotion']], ['buy_one_get_one_free'])
+        self.assertEqual(by_id[cs_sun.id]['frame']['category'], 'sunglasses')
+        self.assertEqual([p['slug'] for p in by_id[cs_sun.id]['frame']['productPromotion']], ['summer-10'])

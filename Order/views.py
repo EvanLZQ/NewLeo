@@ -558,7 +558,7 @@ def _fresh_quote_sets(complete_set_ids):
     from Product.availability import frame_block_reason
     sets = list(CompleteSet.objects.filter(
         id__in=list(complete_set_ids), saved_for_later=False, order__isnull=True,
-    ).select_related('frame').prefetch_related('frame__productPromotion'))
+    ).select_related('frame__product').prefetch_related('frame__productPromotion'))
     # A pair whose frame cannot be sold (offline / sold out) is not part of
     # the basket: the cart shows it as unavailable and order creation refuses
     # it with 409, so it must not move the minimum, coupon, shipping or BOGO.
@@ -1215,7 +1215,7 @@ def createPendingOrder(request):
         # Must run before calculate_sub_total, which reads order.coupon_used.
         linked_sets_list = list(
             CompleteSet.objects
-            .select_related('frame')
+            .select_related('frame__product')
             .prefetch_related('frame__productPromotion')
             .filter(order=order)
         )
@@ -1687,7 +1687,7 @@ def createPendingOrderGuest(request):
         # ── BOGO vs coupon ─────────────────────────────────────────────────────
         linked_sets_list = list(
             CompleteSet.objects
-            .select_related('frame')
+            .select_related('frame__product')
             .prefetch_related('frame__productPromotion')
             .filter(order=order)
         )

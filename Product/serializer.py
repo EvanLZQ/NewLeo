@@ -2,6 +2,7 @@ from django.conf import settings
 from django.db.models import Prefetch
 from rest_framework import serializers
 from .models import *
+from .bogo import bogo_category_allowed, is_bogo_promotion_record
 from .highlights import normalize_highlights
 
 __all__ = ['ProductSerializer', 'ProductInstanceSerializer',
@@ -138,7 +139,8 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
     color_img_url = serializers.SerializerMethodField()
     product_name = serializers.SerializerMethodField()
     model_number = serializers.SerializerMethodField()
-    productPromotion = ProductPromotionSerializer(many=True)
+    category = serializers.SerializerMethodField()
+    productPromotion = serializers.SerializerMethodField()
     unavailable_reason = serializers.SerializerMethodField()
 
     def get_unavailable_reason(self, obj):
@@ -151,6 +153,18 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
     def get_model_number(self, obj):
         # Needed to build the /products/:model/:sku link (e.g. from the cart).
         return obj.product.model_number if obj.product else ''
+
+    def get_category(self, obj):
+        return obj.product.category if obj.product else None
+
+    def get_productPromotion(self, obj):
+        # Iterate .all() so prefetched productPromotion rows pay zero extra queries.
+        # Strip BOGO promotions from excluded categories (sunglasses / clip-on / orphan)
+        # while preserving unrelated promotions.
+        promos = list(obj.productPromotion.all())
+        if not bogo_category_allowed(getattr(obj, 'product', None)):
+            promos = [p for p in promos if not is_bogo_promotion_record(p)]
+        return ProductPromotionSerializer(promos, many=True).data
 
     def _all_images(self, obj):
         # Cache ordered image rows per serialized instance so URL lists,
@@ -268,6 +282,7 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
                   'description',
                   'product_name',
                   'model_number',
+                  'category',
                   'productPromotion',
                   'unavailable_reason']
 
@@ -392,6 +407,8 @@ class TargetInstanceSerializer(serializers.ModelSerializer):
     def get_productInstance(self, obj):
         sku = self.context['sku']
         instances = obj.productInstance.filter(online=True, sku=sku).first()
+        if instances is not None:
+            instances.product = obj
         serializer = ProductInstanceSerializer(instances, many=False)
         return [serializer.data]
 

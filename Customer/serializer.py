@@ -215,7 +215,7 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
                 cs for cs in (
                     self._visible_sets(obj)
                     .filter(saved_for_later=False, order__isnull=True)
-                    .select_related('frame', 'prescription')
+                    .select_related('frame__product', 'prescription')
                     .prefetch_related('frame__productPromotion', 'coatings'))
                 if not cart_item_blocked(cs)
             ]

@@ -245,12 +245,25 @@ def filterProduct(request):
         # Matches by ProductPromotion.slug — e.g. "buy_one_get_one_free".
         # Separate from tags: promotions are their own model, attached to
         # ProductInstance (not ProductInfo) via a M2M.
+        # BOGO requires an optical parent product + active canonical 1+1 promo
+        # on the same online SKU; other promotions keep existing active-slug rules.
         promotions = filter_dict.get('Promotion', [])
         if promotions:
-            products = products.filter(
-                productInstance__productPromotion__slug__in=promotions,
-                productInstance__productPromotion__is_active=True,
-            )
+            from .bogo import BOGO_SLUG, bogo_listing_q
+            promo_slugs = [promotions] if isinstance(promotions, str) else list(promotions)
+            other_slugs = [s for s in promo_slugs if s != BOGO_SLUG]
+            promo_q = None
+            if BOGO_SLUG in promo_slugs:
+                promo_q = bogo_listing_q()
+            if other_slugs:
+                other_q = Q(
+                    productInstance__online=True,
+                    productInstance__productPromotion__slug__in=other_slugs,
+                    productInstance__productPromotion__is_active=True,
+                )
+                promo_q = other_q if promo_q is None else (promo_q | other_q)
+            if promo_q is not None:
+                products = products.filter(promo_q)
 
         filter_categories = filter_dict.get('Category', [])
         if filter_categories:
