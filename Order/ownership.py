@@ -13,7 +13,8 @@ Signed-in customer U owns CompleteSet S when
     before it was added to a cart).
 
 A guest (signed-out) session owns S when
-  * S is in this session's guest cart (``session['guest_cart_id']``), or
+  * S is in this session's guest cart (``session['guest_cart_id']``) and no
+    account has claimed it (``created_by`` empty), or
   * S is not on an order, has no ``created_by``, and carries this session's
     guest token (``session['cart_owner_token']``).
 
@@ -121,7 +122,10 @@ def owned_complete_sets_q(request):
     q = None
     guest_cart_id = request.session.get('guest_cart_id') if hasattr(request, 'session') else None
     if guest_cart_id:
-        q = Q(shoppingcart__id=guest_cart_id)
+        # Membership alone is not ownership: once an account has claimed the
+        # pair (created_by set) a guest session that still lists it in its
+        # cart (two sessions sharing one browser token) loses all access.
+        q = Q(shoppingcart__id=guest_cart_id, created_by__isnull=True)
     if session_q is not None:
         q = session_q if q is None else (q | session_q)
     return q
@@ -145,6 +149,23 @@ def get_owned_complete_set(request, set_id):
     if pk is None:
         return None
     return CompleteSet.objects.get(pk=pk)
+
+
+def lock_owned_complete_set(request, set_id):
+    """The CompleteSet, row-locked, if this request STILL owns it once the lock
+    is held, else None. Call inside ``transaction.atomic``: ownership is judged
+    on the committed state after any competing claim (attach_for_account locks
+    the same row), and the returned instance is fresh, so saving it cannot
+    write back stale ownership fields."""
+    from .models import CompleteSet
+    try:
+        set_id = int(set_id)
+    except (TypeError, ValueError):
+        return None
+    locked = CompleteSet.objects.select_for_update().filter(pk=set_id).first()
+    if locked is None:
+        return None
+    return get_owned_complete_set(request, set_id)
 
 
 def caller_owns_complete_set(request, set_id):
@@ -211,9 +232,21 @@ def claim_for_account(user, complete_set_ids):
     ids = list(complete_set_ids)
     if not ids:
         return 0
-    return CompleteSet.objects.filter(
+    claimed = list(CompleteSet.objects.filter(
         pk__in=ids, order__isnull=True, created_by__isnull=True,
-    ).update(created_by=user, guest_token='')
+    ).values_list('pk', flat=True))
+    if not claimed:
+        return 0
+    updated = CompleteSet.objects.filter(pk__in=claimed).update(created_by=user, guest_token='')
+    # Revoke every other guest session's hold: a signed-out cart (no account
+    # attached) that lists the pair loses it (e.g. a second session that
+    # shares the browser guest token and added the same pair).
+    from Customer.models import ShoppingCart
+    through = ShoppingCart.eyeglasses_set.through
+    through.objects.filter(
+        completeset_id__in=claimed, shoppingcart__customer__isnull=True,
+    ).delete()
+    return updated
 
 
 # ── Prescription uploads ─────────────────────────────────────────────────────

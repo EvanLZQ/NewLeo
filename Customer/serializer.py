@@ -114,12 +114,28 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
             'updated_at',
         ]
 
+    def _visible_sets(self, instance):
+        """The cart's pairs this view may show. A signed-out (guest) cart
+        lists only pairs nobody has claimed (plus, for a tab that has not
+        noticed it is signed in, the caller's own): membership of a pair an
+        account claimed is not access."""
+        sets = instance.eyeglasses_set.all()
+        guest_request = self.context.get('guest_view')
+        if guest_request is not None:
+            from django.db.models import Q
+            user = getattr(guest_request, 'user', None)
+            visible = Q(created_by__isnull=True)
+            if user is not None and user.is_authenticated:
+                visible |= Q(created_by=user)
+            sets = sets.filter(visible)
+        return sets
+
     def to_representation(self, instance):
         rep = super().to_representation(instance)
         # Newest addition first — nothing else in this chain orders the
         # M2M read, so it otherwise falls back to arbitrary DB order.
-        rep['eyeglasses_set'] = CompleteSetSerializer(
-            instance.eyeglasses_set.order_by('-id'), many=True).data
+        sets = self._visible_sets(instance).order_by('-id')
+        rep['eyeglasses_set'] = CompleteSetSerializer(sets, many=True).data
         return rep
 
     def update(self, instance, validated_data):
@@ -184,7 +200,9 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
         return instance
 
     def get_active_subtotal(self, obj):
-        return obj.active_sets_subtotal()
+        if self.context.get('guest_view') is None:
+            return obj.active_sets_subtotal()
+        return sum([cs.sub_total for cs in self._visible_sets(obj).filter(saved_for_later=False)])
 
     def _active_bogo_sets(self, obj):
         # #C18: a pair that cannot be bought (lens no longer offered, frame
@@ -195,7 +213,7 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
             from Product.availability import cart_item_blocked
             cache[obj.pk] = [
                 cs for cs in (
-                    obj.eyeglasses_set
+                    self._visible_sets(obj)
                     .filter(saved_for_later=False, order__isnull=True)
                     .select_related('frame', 'prescription')
                     .prefetch_related('frame__productPromotion', 'coatings'))

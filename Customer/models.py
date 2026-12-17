@@ -128,7 +128,15 @@ class ShoppingCart(models.Model):
             # must survive too.
             if attachable:
                 other_cart.eyeglasses_set.remove(*attachable)
-            other_cart.save()
+            if (not other_cart.customer.exists()
+                    and not other_cart.eyeglasses_set.exists()):
+                # A drained guest cart is closed: a guest add still holding
+                # it cannot land here after the merge (it finds no cart under
+                # the lock and answers guest_cart_closed instead of
+                # confirming an item nobody will ever read).
+                other_cart.delete()
+            else:
+                other_cart.save()
 
     def active_sets_subtotal(self):
         return sum([cs.sub_total for cs in self.eyeglasses_set.filter(saved_for_later=False)])

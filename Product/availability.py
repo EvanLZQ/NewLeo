@@ -39,19 +39,40 @@ def frame_unavailable_body(frame, reason=None):
     }
 
 
-def cart_item_blocked(complete_set):
-    """One predicate for "this open cart pair cannot be bought": its lens is
-    not offered any more, or its frame cannot be sold. Shared by the BOGO
-    pairing (#C18) so totals, BOGO and notices agree."""
+def current_price_if_sellable(complete_set):
+    """The price checkout would charge for this open pair right now (priced
+    from the price table, like the cart display and checkout's reprice), or
+    None when the pair cannot be bought: its lens is not offered any more, or
+    its frame cannot be sold. Nothing is saved."""
     from lens_workflow.pricing import LensNotOffered
     from Order.service.order_service import OrderService
     if frame_block_reason(complete_set.frame):
-        return True
+        return None
     try:
-        OrderService.calculate_complete_set_sub_total(complete_set)
+        return OrderService.calculate_complete_set_sub_total(complete_set)
     except LensNotOffered:
-        return True
-    return False
+        return None
+
+
+def cart_item_blocked(complete_set):
+    """One predicate for "this open cart pair cannot be bought" (shared by the
+    BOGO pairing #C18 so totals, BOGO and notices agree)."""
+    return current_price_if_sellable(complete_set) is None
+
+
+def sellable_repriced(complete_sets):
+    """The pairs that can be bought, each carrying the CURRENT price in its
+    in-memory ``sub_total`` (never saved): one basket for coupon, shipping and
+    BOGO previews, so they agree with the cart display and with checkout,
+    which reprices before it freezes a total."""
+    basket = []
+    for cs in complete_sets:
+        price = current_price_if_sellable(cs)
+        if price is None:
+            continue
+        cs.sub_total = price
+        basket.append(cs)
+    return basket
 
 
 def blocked_items(complete_sets):

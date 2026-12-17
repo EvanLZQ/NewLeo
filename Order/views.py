@@ -17,7 +17,10 @@ from rest_framework import status
 
 from .models import *
 from .serializer import CompleteSetSerializer, OrderSerializer, CompleteSetObjectSerializer
-from .ownership import caller_owns_complete_set, get_owned_complete_set, stamp_new_complete_set
+from .ownership import (
+    caller_owns_complete_set, get_owned_complete_set, lock_owned_complete_set, owned_complete_sets,
+    stamp_new_complete_set,
+)
 from .service.order_service import (
     OrderService, get_complete_set_line_items, money,
     bogo_discount_for_sets, bogo_free_item_ids, normalize_country,
@@ -518,15 +521,17 @@ def getCompleteSet(request):
 @authentication_classes(AUTH_CLASSES)
 @permission_classes([AllowAny])
 def deleteCompleteSet(request, set_id):
-    complete_set = get_owned_complete_set(request, set_id)
-    if complete_set is None:
-        # Same answer for "doesn't exist" and "not yours" (no id probing).
-        return Response({'error': 'Complete Set not found'}, status=status.HTTP_404_NOT_FOUND)
-    blocked = _release_items_for_edit(complete_set)
-    if blocked is not None:
-        return blocked
-    complete_set.delete()
-    return Response(status=status.HTTP_204_NO_CONTENT)
+    with transaction.atomic():
+        # Locked and re-authorized (see updateCompleteSet).
+        complete_set = lock_owned_complete_set(request, set_id)
+        if complete_set is None:
+            # Same answer for "doesn't exist" and "not yours" (no id probing).
+            return Response({'error': 'Complete Set not found'}, status=status.HTTP_404_NOT_FOUND)
+        blocked = _release_items_for_edit(complete_set)
+        if blocked is not None:
+            return blocked
+        complete_set.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 def _create_payload_problem(data):
@@ -722,10 +727,18 @@ def getTargetCompleteSet(request, set_id):
 @authentication_classes(AUTH_CLASSES)
 @permission_classes([AllowAny])
 def updateCompleteSet(request, set_id):
-    complete_set = get_owned_complete_set(request, set_id)
-    if complete_set is None:
-        # Same answer for "doesn't exist" and "not yours" (no id probing).
-        return Response({'error': 'Complete Set not found'}, status=status.HTTP_404_NOT_FOUND)
+    # Locked and re-authorized in one transaction: a claim by an account (which
+    # locks the same row) cannot be undone by an edit that read the pair before
+    # it, and a session that lost the pair to a claim gets 404.
+    with transaction.atomic():
+        complete_set = lock_owned_complete_set(request, set_id)
+        if complete_set is None:
+            # Same answer for "doesn't exist" and "not yours" (no id probing).
+            return Response({'error': 'Complete Set not found'}, status=status.HTTP_404_NOT_FOUND)
+        return _update_locked_complete_set(request, complete_set)
+
+
+def _update_locked_complete_set(request, complete_set):
     placed = _placed_item_response(complete_set)
     if placed is not None:
         return placed
@@ -843,15 +856,14 @@ def validateCoupon(request):
             status=status.HTTP_403_FORBIDDEN,
         )
 
-    from Product.availability import cart_item_blocked
+    from Product.availability import sellable_repriced
     # #C18: ONE basket for every number below. A pair that cannot be bought
     # (lens not offered, frame offline / sold out) is not part of it, so the
     # minimum order, the coupon, the shipping pair count and the BOGO
     # comparison all describe the same set of pairs.
-    complete_sets = [cs for cs in CompleteSet.objects.filter(
+    complete_sets = sellable_repriced(CompleteSet.objects.filter(
         id__in=complete_set_ids, saved_for_later=False, order__isnull=True,
-    ).select_related('frame').prefetch_related('frame__productPromotion')
-        if not cart_item_blocked(cs)]
+    ).select_related('frame').prefetch_related('frame__productPromotion'))
     min_error = _coupon_min_order_error(coupon, complete_sets)
     if min_error:
         return min_error
@@ -997,6 +1009,15 @@ def createPendingOrder(request):
         valid_sets = [
             cs for cs in locked_sets if cs.order_id is None and not cs.saved_for_later
         ]
+        # Ownership judged again with the rows locked: a claim by another
+        # account that landed after the first check revokes this request.
+        if owned_complete_sets(request).filter(id__in=complete_set_ids).count() \
+                != len(set(complete_set_ids)):
+            transaction.set_rollback(True)
+            return Response(
+                {'error': 'One or more complete sets do not belong to you'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         if len(valid_sets) != len(complete_set_ids):
             if held:
                 # An earlier checkout for these items has a PayPal payment that
@@ -1299,10 +1320,23 @@ def guestCart(request):
         # account may hold it, so it can never reach another account.)
         if cs_id and CompleteSet.objects.filter(id=cs_id, order__isnull=True).exists() \
                 and _caller_owns_complete_set(request, cs_id):
+            from Customer.models import ShoppingCart as ShoppingCartModel
             with transaction.atomic():
                 # Serialize with a sign-in merge of this cart (it locks the same row).
-                from Customer.models import ShoppingCart as ShoppingCartModel
-                ShoppingCartModel.objects.select_for_update().get(pk=cart.pk)
+                locked_cart = ShoppingCartModel.objects.select_for_update().filter(pk=cart.pk).first()
+                if locked_cart is None:
+                    # A sign-in merge emptied and closed this cart after the
+                    # request resolved it: nothing may be added to it. The pair
+                    # exists; adding it again as the signed-in shopper works.
+                    return Response(
+                        {'error': 'Your cart changed because you signed in. Please press Add to Cart again.',
+                         'code': 'guest_cart_closed'},
+                        status=status.HTTP_409_CONFLICT)
+                # The pair is locked and ownership judged again: an account
+                # that claimed it meanwhile revokes this session's access.
+                if lock_owned_complete_set(request, cs_id) is None \
+                        or CompleteSet.objects.filter(id=cs_id, order__isnull=False).exists():
+                    return Response(ShoppingCartSerializer(locked_cart, context={'guest_view': request}).data)
                 if not cart.eyeglasses_set.filter(id=cs_id).exists():
                     # #5: a frame that cannot be sold cannot be newly added.
                     from Product.availability import blocked_items, blocked_items_body
@@ -1315,7 +1349,7 @@ def guestCart(request):
         if cs_id:
             cart.eyeglasses_set.remove(cs_id)
 
-    serializer = ShoppingCartSerializer(cart)
+    serializer = ShoppingCartSerializer(cart, context={'guest_view': request})
     return Response(serializer.data)
 
 
@@ -1431,6 +1465,15 @@ def createPendingOrderGuest(request):
         valid_sets = [
             cs for cs in locked_sets if cs.order_id is None and not cs.saved_for_later
         ]
+        # Ownership judged again with the rows locked: a claim by another
+        # account that landed after the first check revokes this request.
+        if owned_complete_sets(request).filter(id__in=complete_set_ids).count() \
+                != len(set(complete_set_ids)):
+            transaction.set_rollback(True)
+            return Response(
+                {'error': 'One or more complete sets do not belong to you'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         if len(valid_sets) != len(complete_set_ids):
             if held:
                 return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
