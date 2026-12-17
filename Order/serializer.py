@@ -268,8 +268,18 @@ class CompleteSetSerializer(serializers.ModelSerializer):
         from django.db import transaction
         try:
             with transaction.atomic():
+                clear_coatings = (
+                    'coatings' in validated_data
+                    and not validated_data.get('coatings')
+                )
+                if clear_coatings:
+                    # Clear M2M before save() so pricing inside save() sees the
+                    # explicitly emptied coatings list atomically (e.g. switching
+                    # a coated set to $0 non_rx_sunglasses in one PATCH). If
+                    # pricing fails, the atomic block rolls back both writes.
+                    instance.coatings.set([])
                 instance.save()
-                if 'coatings' in validated_data:
+                if 'coatings' in validated_data and not clear_coatings:
                     instance.coatings.set(validated_data.get('coatings'))
                     instance.refresh_from_db()
         except LensNotOffered as exc:

@@ -891,7 +891,10 @@ class CartTests(_Imported):
         )
         self.assertEqual(res_opt.status_code, 400)
 
-        # Rejects offline sunglasses frame
+        # Rejects offline sunglasses frame (409 frame_unavailable at API edge + LensUnavailable in cart.price)
+        from Order.models import CompleteSet
+        from lens_workflow.pricing_v2 import cart as cart_v2
+        from lens_workflow.pricing_v2.cart import LensUnavailable
         sun_frame.online = False
         sun_frame.save(update_fields=["online"])
         res_offline = self.c.post(
@@ -899,7 +902,10 @@ class CartTests(_Imported):
             {"frame": {"sku": sun_frame.sku}, "lens_selection": sel},
             format="json",
         )
-        self.assertEqual(res_offline.status_code, 400)
+        self.assertEqual(res_offline.status_code, 409)
+        self.assertEqual(res_offline.data.get("code"), "frame_unavailable")
+        with self.assertRaises(LensUnavailable):
+            cart_v2.price(CompleteSet(frame=sun_frame, lens_selection=sel))
 
         # Rejects zero-stock sunglasses frame
         sun_frame.online = True
@@ -910,7 +916,10 @@ class CartTests(_Imported):
             {"frame": {"sku": sun_frame.sku}, "lens_selection": sel},
             format="json",
         )
-        self.assertEqual(res_oos.status_code, 400)
+        self.assertEqual(res_oos.status_code, 409)
+        self.assertEqual(res_oos.data.get("code"), "frame_unavailable")
+        with self.assertRaises(LensUnavailable):
+            cart_v2.price(CompleteSet(frame=sun_frame, lens_selection=sel))
 
     def test_sunglasses_legacy_lens_ids_enforce_sun_only_on_create_edit_and_preserve_paid_and_optical(self):
         from decimal import Decimal
@@ -1203,3 +1212,149 @@ class CartTests(_Imported):
         )
         self.assertEqual(res_patch_clean.status_code, 200, res_patch_clean.content)
         self.assertEqual(res_patch_clean.data["sub_total"], "24.95")
+
+        # 6. Coatings PATCH P2: switching a coated Rx sunglasses set to non_rx_sunglasses
+        #    in ONE PATCH with coatings: [] succeeds atomically; omitted/nonempty coatings
+        #    and direct ORM saves remain rejected; failed PATCH rolls back coatings & Rx.
+        from Order.models import CompleteSet
+        from lens_workflow.pricing import LensNotOffered
+        oleo_coat, _ = LensCoating.objects.get_or_create(
+            code="oleo_p2", defaults={"label": "Oleophobic", "price": Decimal("15.00")},
+        )
+        coated_rx = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": sun_frame.sku},
+                "lens_selection": {
+                    "category": "SINGLE_VISION", "lens_type": "SUN", "tint": "SOLID",
+                    "color": "gray", "depth": 80, "coating": "N", "line": "economic", "index": "1.56",
+                },
+                "prescription": {"id": rx.id},
+                "prescription_upload": str(upload.id),
+                "coatings": [blue_coat.id],
+            },
+            format="json",
+        )
+        self.assertEqual(coated_rx.status_code, 201, coated_rx.content)
+        coated_id = coated_rx.data["id"]
+        orig_obj = CompleteSet.objects.get(pk=coated_id)
+        orig_subtotal = orig_obj.sub_total
+        self.assertEqual(list(orig_obj.coatings.values_list("id", flat=True)), [blue_coat.id])
+
+        # Omitted coatings → 400
+        res_omit = self.c.patch(
+            f"/api/order/updatecompleteset/{coated_id}",
+            {"lens_selection": base_sel, "prescription": None, "prescription_upload": None},
+            format="json",
+        )
+        self.assertEqual(res_omit.status_code, 400, res_omit.content)
+
+        # Nonempty coatings → 400
+        res_nonempty = self.c.patch(
+            f"/api/order/updatecompleteset/{coated_id}",
+            {
+                "lens_selection": base_sel,
+                "prescription": None,
+                "prescription_upload": None,
+                "coatings": [blue_coat.id],
+            },
+            format="json",
+        )
+        self.assertEqual(res_nonempty.status_code, 400, res_nonempty.content)
+
+        # Invalid selection / un-cleared Rx alongside coatings: [] → 400 and rolls back coatings, Rx, subtotal
+        res_rollback = self.c.patch(
+            f"/api/order/updatecompleteset/{coated_id}",
+            {
+                "lens_selection": base_sel,
+                "prescription_upload": None,
+                "coatings": [],
+            },
+            format="json",
+        )
+        self.assertEqual(res_rollback.status_code, 400, res_rollback.content)
+        after_rb = CompleteSet.objects.get(pk=coated_id)
+        self.assertEqual(list(after_rb.coatings.values_list("id", flat=True)), [blue_coat.id])
+        self.assertEqual(after_rb.prescription_id, rx.id)
+        self.assertEqual(after_rb.prescription_upload_id, upload.id)
+        self.assertEqual(after_rb.sub_total, orig_subtotal)
+
+        # Direct ORM save with coatings still attached → rejected
+        direct_cs = CompleteSet.objects.get(pk=coated_id)
+        direct_cs.lens_selection = base_sel
+        direct_cs.prescription = None
+        direct_cs.prescription_upload = None
+        with self.assertRaises(LensNotOffered):
+            direct_cs.save()
+
+        # Normal nonempty coating replacement still works (on v2 set: M2M updated; on legacy set: M2M + subtotal updated)
+        res_replace = self.c.patch(
+            f"/api/order/updatecompleteset/{coated_id}",
+            {"coatings": [oleo_coat.id]},
+            format="json",
+        )
+        self.assertEqual(res_replace.status_code, 200, res_replace.content)
+        replaced = CompleteSet.objects.get(pk=coated_id)
+        self.assertEqual(list(replaced.coatings.values_list("id", flat=True)), [oleo_coat.id])
+        self.assertEqual(replaced.sub_total, orig_subtotal)
+
+        # One PATCH clearing Rx, upload, and coatings: [] → 200, empty M2M, frame-only $24.95
+        res_clear = self.c.patch(
+            f"/api/order/updatecompleteset/{coated_id}",
+            {
+                "lens_selection": base_sel,
+                "prescription": None,
+                "prescription_upload": None,
+                "coatings": [],
+            },
+            format="json",
+        )
+        self.assertEqual(res_clear.status_code, 200, res_clear.content)
+        self.assertEqual(res_clear.data["sub_total"], "24.95")
+        self.assertEqual(res_clear.data["coatings"], [])
+        cleared = CompleteSet.objects.get(pk=coated_id)
+        self.assertEqual(list(cleared.coatings.all()), [])
+        self.assertIsNone(cleared.prescription_id)
+        self.assertIsNone(cleared.prescription_upload_id)
+        self.assertEqual(cleared.sub_total, Decimal("24.95"))
+
+        # Legacy coated sunglasses set: normal coating replacement updates subtotal,
+        # and switching to non_rx_sunglasses in ONE PATCH with coatings: [] succeeds.
+        legacy_coated = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": sun_frame.sku},
+                "lens_type": svd.id,
+                "function_path": sun_fp.id,
+                "coatings": [blue_coat.id],
+            },
+            format="json",
+        )
+        self.assertEqual(legacy_coated.status_code, 201, legacy_coated.content)
+        legacy_id = legacy_coated.data["id"]
+        legacy_orig_total = CompleteSet.objects.get(pk=legacy_id).sub_total
+
+        res_leg_rep = self.c.patch(
+            f"/api/order/updatecompleteset/{legacy_id}",
+            {"coatings": [oleo_coat.id]},
+            format="json",
+        )
+        self.assertEqual(res_leg_rep.status_code, 200, res_leg_rep.content)
+        leg_after_rep = CompleteSet.objects.get(pk=legacy_id)
+        self.assertEqual(list(leg_after_rep.coatings.values_list("id", flat=True)), [oleo_coat.id])
+        self.assertEqual(leg_after_rep.sub_total, legacy_orig_total - blue_coat.price + oleo_coat.price)
+
+        res_leg_to_nonrx = self.c.patch(
+            f"/api/order/updatecompleteset/{legacy_id}",
+            {
+                "lens_selection": base_sel,
+                "lens_type": None,
+                "function_path": None,
+                "coatings": [],
+            },
+            format="json",
+        )
+        self.assertEqual(res_leg_to_nonrx.status_code, 200, res_leg_to_nonrx.content)
+        self.assertEqual(res_leg_to_nonrx.data["sub_total"], "24.95")
+        self.assertEqual(res_leg_to_nonrx.data["coatings"], [])
+        self.assertEqual(list(CompleteSet.objects.get(pk=legacy_id).coatings.all()), [])
