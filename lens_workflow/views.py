@@ -879,8 +879,7 @@ class LensWorkflowNextView(APIView):
         # Blue Light Filtering is already the step-3 function when that
         # was picked, so it is not offered again here. Classic, Sun/Tint,
         # and Photochromic still get it as a coating.
-        coatings = LensCoating.objects.filter(is_active=True).exclude(
-            code__in=LensCoating.V2_ONLY_CODES).order_by("price", "sort_order", "id")
+        coatings = LensCoating.legacy_queryset().order_by("price", "sort_order", "id")
         if _blue_light_function_selected(path):
             coatings = coatings.exclude(code=LensCoating.Code.BLUE_LIGHT_FILTERING)
         return _step_response(
@@ -889,8 +888,7 @@ class LensWorkflowNextView(APIView):
 
     def _after_coating(self, selected_ids, path):
         selected_ids = list(dict.fromkeys(selected_ids))  # de-dupe, keep order
-        coatings = list(LensCoating.objects.filter(
-            id__in=selected_ids, is_active=True).exclude(code__in=LensCoating.V2_ONLY_CODES))
+        coatings = list(LensCoating.legacy_queryset().filter(id__in=selected_ids))
 
         found_ids = {c.id for c in coatings}
         missing = [i for i in selected_ids if i not in found_ids]
@@ -915,17 +913,12 @@ class LensWorkflowNextView(APIView):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
-        seen_groups = {}
-        for c in coatings:
-            if not c.exclusive_group:
-                continue
-            if c.exclusive_group in seen_groups:
-                return Response(
-                    {"detail": f"'{c.label}' and '{seen_groups[c.exclusive_group]}' "
-                               "can't both be selected."},
-                    status=status.HTTP_400_BAD_REQUEST,
-                )
-            seen_groups[c.exclusive_group] = c.label
+        clash = LensCoating.exclusive_conflict(coatings)
+        if clash:
+            return Response(
+                {"detail": f"'{clash[0].label}' and '{clash[1].label}' can't both be selected."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
 
         return _step_response("COATING", [], path, is_complete=True)
 
@@ -968,11 +961,16 @@ class LensWorkflowSummaryView(APIView):
                 LensColorOption.objects.get(id=int(color_option_id))
                 if color_option_id else None
             )
-            coatings = list(LensCoating.objects.filter(id__in=coating_ids))
+            coatings = list(LensCoating.legacy_queryset().filter(id__in=coating_ids))
             if len(coatings) != len(set(coating_ids)):
                 raise LensCoating.DoesNotExist
         except DOES_NOT_EXIST_ERRORS as e:
             return Response({"detail": str(e)}, status=status.HTTP_404_NOT_FOUND)
+        clash = LensCoating.exclusive_conflict(coatings)
+        if clash:
+            return Response(
+                {"detail": f"'{clash[0].label}' and '{clash[1].label}' can't both be selected."},
+                status=status.HTTP_400_BAD_REQUEST)
 
         total = (
             function_path.extra_price
@@ -1169,13 +1167,12 @@ def _rx_quote_request(data, request):
     coatings = []
     coating_ids = data.get("coating_ids") or []
     if coating_ids:
-        coatings = list(LensCoating.objects.filter(id__in=coating_ids).exclude(
-            code__in=LensCoating.V2_ONLY_CODES))
+        coatings = list(LensCoating.legacy_queryset().filter(id__in=coating_ids))
         if len(coatings) != len(set(coating_ids)):
             raise QuoteError("One or more coating ids were not found.")
     codes = list(data.get("coating_codes") or [])
     if codes:
-        found = list(LensCoating.objects.filter(code__in=codes))
+        found = list(LensCoating.legacy_queryset().filter(code__in=codes))
         known = {choice for choice, _label in LensCoating.Code.choices
                  if choice not in LensCoating.V2_ONLY_CODES}
         unknown = [code for code in codes if code not in known]
@@ -1193,14 +1190,9 @@ def _rx_quote_request(data, request):
         for row in found:
             by_code.setdefault(row.code, row)
         coatings = list(by_code.values())
-    seen_groups = {}
-    for coating in coatings:
-        if not coating.exclusive_group:
-            continue
-        if coating.exclusive_group in seen_groups:
-            raise QuoteError(
-                f"'{coating.label}' and '{seen_groups[coating.exclusive_group]}' can't both be selected.")
-        seen_groups[coating.exclusive_group] = coating.label
+    clash = LensCoating.exclusive_conflict(coatings)
+    if clash:
+        raise QuoteError(f"'{clash[0].label}' and '{clash[1].label}' can't both be selected.")
     coating_codes = tuple(dict.fromkeys(
         [c.code for c in coatings] + [c for c in codes if c not in {row.code for row in coatings}]))
 

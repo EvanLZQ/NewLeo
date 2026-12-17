@@ -8,8 +8,10 @@ the addon_* values (falling back to the legacy ones when blank).
 Data: sets addon_* on HYDROPHOBIC / OLEOPHOBIC (new columns, so nothing is
 overwritten); creates the SHIELDCOAT and ANTIFOG_CLOTH rows and any missing
 included-coating row only when absent. Existing rows are otherwise untouched.
-Reverse: removes the SHIELDCOAT / ANTIFOG_CLOTH rows this migration creates
-(deactivates one if a cart still references it); addon_* go with the columns."""
+Existing SHIELDCOAT / ANTIFOG_CLOTH rows only get their kind (and the cloth is
+made active) so classification is right; prices and text are kept.
+Reverse: data no-op (no row is deleted or deactivated; only the columns go).
+The legacy flow excludes SHIELDCOAT / ANTIFOG_CLOTH by code, not by kind."""
 from decimal import Decimal
 
 from django.db import migrations, models
@@ -63,21 +65,21 @@ def seed(apps, schema_editor):
             setattr(row, k, v)
         row.save(update_fields=list(overlay) + ["updated_at"])
     for code, label, desc, price, kind, order in NEW_ROWS:
-        if not C.objects.filter(code=code).exists():
+        row = C.objects.filter(code=code).first()
+        if row is None:
             C.objects.create(code=code, label=label, description=desc, price=Decimal(price),
                              kind=kind, sort_order=order, is_active=True)
+        else:
+            row.kind = kind
+            fields = ["kind", "updated_at"]
+            if kind == "accessory":
+                row.is_active = True
+                fields.append("is_active")
+            row.save(update_fields=fields)
 
 
 def unseed(apps, schema_editor):
-    C = apps.get_model("lens_workflow", "LensCoating")
-    for code in ("SHIELDCOAT", "ANTIFOG_CLOTH"):
-        row = C.objects.filter(code=code).first()
-        if row is None:
-            continue
-        if row.complete_sets.exists():
-            C.objects.filter(pk=row.pk).update(is_active=False)
-        else:
-            row.delete()
+    """Data no-op on purpose: never delete or deactivate catalog rows."""
 
 
 class Migration(migrations.Migration):

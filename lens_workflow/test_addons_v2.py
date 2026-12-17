@@ -1,7 +1,7 @@
 """Coatings & Add-ons step (SHIELDCOAT / HYDROPHOBIC / OLEOPHOBIC / ANTIFOG_CLOTH)."""
 from decimal import Decimal
 
-from django.test import TestCase
+from django.test import TestCase, TransactionTestCase
 
 from rest_framework.test import APIClient
 
@@ -409,11 +409,15 @@ class LegacyV1CartPriceTests(TestCase):
 
 class LegacyCartWriteTests(_Api):
     def post(self, coatings, **extra):
-        return self.c.post("/api/order/createcompleteset",
-                           dict({"frame": {"sku": self.frame.sku}, "coatings": coatings}, **extra), format="json")
+        body = {"frame": {"sku": self.frame.sku}, "coatings": coatings}
+        if "lens_selection" not in extra:
+            body["reader_strength"] = self.strength.pk
+        return self.c.post("/api/order/createcompleteset", dict(body, **extra), format="json")
 
     def setUp(self):
         super().setUp()
+        from lens_workflow.models import LensReaderStrength
+        self.strength = LensReaderStrength.objects.create(strength_value=Decimal("1.00"), label="+1.00", price=0)
         LensCoating.objects.get_or_create(code="BLUE_LIGHT_FILTERING", defaults=dict(
             label="Blue Light Filtering", price=Decimal("9.95")))
 
@@ -456,6 +460,81 @@ class LegacyCartWriteTests(_Api):
         self.assertEqual(sorted(r.data["coatings"]), ["Blue Light Filtering", "Oleophobic"])
 
 
+    def test_paid_legacy_coatings_need_a_lens_configuration(self):
+        from Order.models import CompleteSet
+        free = self.c.post("/api/order/createcompleteset",
+                           {"frame": {"sku": self.frame.sku}, "coatings": []}, format="json")
+        self.assertEqual(free.status_code, 201, free.content)
+        body = {"frame": {"sku": self.frame.sku}, "coatings": self.ids("OLEOPHOBIC")}
+        self.assertEqual(self.c.post("/api/order/createcompleteset", body, format="json").status_code, 400)
+        cid = free.data["id"]
+        url = f"/api/order/updatecompleteset/{cid}"
+        self.assertEqual(self.c.patch(url, {"coatings": self.ids("OLEOPHOBIC")}, format="json").status_code, 400)
+        self.assertEqual(CompleteSet.objects.get(pk=cid).sub_total, Decimal("20.00"))   # nothing slipped in
+        # adding the lens in the same PATCH is fine, and the coating is charged
+        r = self.c.patch(url, {"coatings": self.ids("OLEOPHOBIC"), "reader_strength": self.strength.pk}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertEqual(CompleteSet.objects.get(pk=cid).sub_total, Decimal("24.95"))
+        # removing the lens while the paid coating stays is refused
+        r = self.c.patch(url, {"reader_strength": None}, format="json")
+        self.assertEqual(r.status_code, 400, r.content)
+        self.assertEqual(CompleteSet.objects.get(pk=cid).sub_total, Decimal("24.95"))
+
+    def test_cart_and_checkout_subtotals_after_rejected_frame_only_coating(self):
+        from Order.models import CompleteSet
+        from Order.service.order_service import OrderService
+        r = self.c.post("/api/order/createcompleteset",
+                        {"frame": {"sku": self.frame.sku}, "coatings": self.ids("OLEOPHOBIC")}, format="json")
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(CompleteSet.objects.count(), 0)
+        ok = self.post(self.ids("OLEOPHOBIC"))
+        cs = CompleteSet.objects.get(pk=ok.data["id"])
+        self.assertEqual(cs.sub_total, Decimal("24.95"))
+        self.assertEqual(OrderService.calculate_complete_set_sub_total(cs), Decimal("24.95"))
+
+    def test_water_oil_exclusive_by_code_even_with_blank_or_different_groups(self):
+        for water, oil in (("", ""), ("A", "B"), ("", "OLEO_HYDRO")):
+            LensCoating.objects.filter(code="HYDROPHOBIC").update(exclusive_group=water)
+            LensCoating.objects.filter(code="OLEOPHOBIC").update(exclusive_group=oil)
+            self.assertEqual(self.post(self.ids("HYDROPHOBIC", "OLEOPHOBIC")).status_code, 400, (water, oil))
+            with self.assertRaises(E.SelectionError):
+                A.resolve_addons(["HYDROPHOBIC", "OLEOPHOBIC"], {"addon_coatings_enabled": True,
+                                 "addon_coatings": list(PRICES)}, E.READERS)
+
+    def test_legacy_summary_and_quote_use_the_same_coating_rules(self):
+        from lens_workflow.models import LensType, LensFunctionPath, LensIndexOption
+        lt = LensType.objects.create(code="SVD", label="SV", is_prescription_required=True,
+                                     index_recommendation_category="SINGLE_VISION", is_active=True)
+        fp = LensFunctionPath.objects.create(lens_type=lt, function_code="CLEAR", function_label="Classic",
+                                             extra_price=Decimal("0"), is_active=True)
+        ix = LensIndexOption.objects.create(lens_type=lt, index_value=Decimal("1.60"), tier="Core",
+                                            option_label="1.60", price=Decimal("10"), is_active=True)
+
+        def summary(*codes):
+            ids = ",".join(str(i) for i in self.ids(*codes))
+            return self.c.get("/api/lens-workflow/summary/", {
+                "lens_type_id": lt.id, "function_path_id": fp.id, "index_option_id": ix.id, "coating_ids": ids})
+
+        def rxquote(**kw):
+            return self.c.post("/api/lens-workflow/rx-quote/", dict({
+                "od": {"sph": "-3.00", "cyl": "0"}, "os": {"sph": "-3.00", "cyl": "0"},
+                "lens_type_id": lt.id, "function_path_id": fp.id, "index_option_id": ix.id}, **kw), format="json")
+
+        self.assertEqual(summary("OLEOPHOBIC").status_code, 200)
+        self.assertEqual(summary("SHIELDCOAT").status_code, 404)
+        self.assertEqual(summary("HYDROPHOBIC", "OLEOPHOBIC").status_code, 400)
+        LensCoating.objects.filter(code="BLUE_LIGHT_FILTERING").update(is_active=False)
+        self.assertEqual(summary("BLUE_LIGHT_FILTERING").status_code, 404)
+        LensCoating.objects.filter(code="BLUE_LIGHT_FILTERING").update(is_active=True)
+        LensCoating.objects.filter(code="OLEOPHOBIC").update(is_active=False)
+        self.assertEqual(summary("OLEOPHOBIC").status_code, 404)
+        self.assertEqual(rxquote(coating_ids=self.ids("OLEOPHOBIC")).status_code, 400)
+        self.assertEqual(rxquote(coating_codes=["OLEOPHOBIC"]).status_code, 400)
+        self.assertEqual(rxquote(coating_ids=self.ids("SHIELDCOAT")).status_code, 400)
+        LensCoating.objects.filter(code="OLEOPHOBIC").update(is_active=True)
+        self.assertEqual(rxquote(coating_ids=self.ids("OLEOPHOBIC")).status_code, 200)
+
+
 class Migration0022Tests(_Api):
     def mod(self):
         import importlib
@@ -478,18 +557,62 @@ class Migration0022Tests(_Api):
         h = LensCoating.objects.get(code="HYDROPHOBIC")
         self.assertEqual((h.price, h.label, h.v2_price), (Decimal("8.00"), "My water", Decimal("4.95")))
 
-    def test_reverse_removes_only_created_rows_and_reapply_restores(self):
-        from Order.models import CompleteSet
+    def test_reverse_is_a_data_noop(self):
         m = self.mod()
-        LensCoating.objects.filter(code="OLEOPHOBIC").update(price=Decimal("5.55"))
-        cs = CompleteSet.objects.create(frame=self.frame)
-        cs.coatings.add(LensCoating.objects.get(code="ANTIFOG_CLOTH"))      # in use -> kept, deactivated
+        LensCoating.objects.filter(code="SHIELDCOAT").update(price=Decimal("12.00"))
+        before = list(LensCoating.objects.order_by("id").values())
         self.run_fn(m.unseed)
-        self.assertFalse(LensCoating.objects.filter(code="SHIELDCOAT").exists())
-        cloth = LensCoating.objects.get(code="ANTIFOG_CLOTH")
-        self.assertFalse(cloth.is_active)
-        self.assertEqual(LensCoating.objects.get(code="OLEOPHOBIC").price, Decimal("5.55"))   # untouched
-        for code in ("HYDROPHOBIC", "ANTI_GLARE"):
-            self.assertTrue(LensCoating.objects.filter(code=code).exists())
+        self.assertEqual(list(LensCoating.objects.order_by("id").values()), before)
+
+    def test_forward_fixes_kind_and_activates_existing_cloth_but_keeps_text_and_price(self):
+        m = self.mod()
+        LensCoating.objects.filter(code="ANTIFOG_CLOTH").update(
+            kind="coating", is_active=False, price=Decimal("3.00"), description="mine")
+        LensCoating.objects.filter(code="SHIELDCOAT").update(kind="accessory", price=Decimal("12.00"))
         self.run_fn(m.seed)
-        self.assertTrue(LensCoating.objects.filter(code="SHIELDCOAT", is_active=True).exists())
+        c = LensCoating.objects.get(code="ANTIFOG_CLOTH")
+        self.assertEqual((c.kind, c.is_active, c.price, c.description), ("accessory", True, Decimal("3.00"), "mine"))
+        s = LensCoating.objects.get(code="SHIELDCOAT")
+        self.assertEqual((s.kind, s.price), ("coating", Decimal("12.00")))
+
+
+class MigrationRoundTripTests(TransactionTestCase):
+    """Real MigrationExecutor 0021 -> 0022 -> 0021 -> 0022 on populated rows."""
+
+    def test_round_trip_keeps_rows(self):
+        from django.db import connection
+        from django.db.migrations.executor import MigrationExecutor
+        app = "lens_workflow"
+        old, new = [(app, "0021_premium_line_description_empty")], [(app, "0022_lenscoating_kind_and_addons")]
+
+        def go(target):
+            ex = MigrationExecutor(connection)
+            ex.migrate(target)
+            return ex.loader.project_state(target).apps
+
+        try:
+            apps = go(old)
+            C = apps.get_model(app, "LensCoating")
+            C.objects.update_or_create(code="SHIELDCOAT", defaults=dict(
+                label="Mine", price=Decimal("12.00"), sort_order=1, is_active=True))
+            C.objects.update_or_create(code="ANTIFOG_CLOTH", defaults=dict(
+                label="Cloth", price=Decimal("3.00"), is_active=False))
+            hydro_price = Decimal("9.95")
+            C.objects.update_or_create(code="HYDROPHOBIC", defaults=dict(label="Hydrophobic", price=hydro_price))
+            apps = go(new)
+            C = apps.get_model(app, "LensCoating")
+            s, c = C.objects.get(code="SHIELDCOAT"), C.objects.get(code="ANTIFOG_CLOTH")
+            self.assertEqual((s.label, s.price, s.kind), ("Mine", Decimal("12.00"), "coating"))
+            self.assertEqual((c.price, c.kind, c.is_active), (Decimal("3.00"), "accessory", True))
+            self.assertEqual(C.objects.get(code="HYDROPHOBIC").price, hydro_price)
+            C.objects.filter(code="SHIELDCOAT").update(price=Decimal("13.00"))
+            apps = go(old)                      # reverse: rows stay, columns go
+            C = apps.get_model(app, "LensCoating")
+            self.assertEqual(C.objects.get(code="SHIELDCOAT").price, Decimal("13.00"))
+            self.assertTrue(C.objects.filter(code="ANTIFOG_CLOTH").exists())
+            apps = go(new)                      # reapply
+            C = apps.get_model(app, "LensCoating")
+            self.assertEqual(C.objects.get(code="SHIELDCOAT").price, Decimal("13.00"))
+            self.assertEqual(C.objects.get(code="ANTIFOG_CLOTH").kind, "accessory")
+        finally:
+            go(MigrationExecutor(connection).loader.graph.leaf_nodes())

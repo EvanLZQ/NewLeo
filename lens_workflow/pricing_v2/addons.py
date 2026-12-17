@@ -70,10 +70,11 @@ def resolve_addons(raw, cfg, category):
     chosen = [r for code, r in rows.items() if code in asked]
     groups = {}
     for r in chosen:
-        if r.exclusive_group:
-            if r.exclusive_group in groups:
-                raise E.SelectionError(f"'{r.v2_label}' and '{groups[r.exclusive_group]}' can't both be selected")
-            groups[r.exclusive_group] = r.v2_label
+        for key in r.exclusion_keys:
+            if key in groups:
+                raise E.SelectionError(f"'{r.v2_label}' and '{groups[key]}' can't both be selected")
+        for key in r.exclusion_keys:
+            groups[key] = r.v2_label
     return [r.code for r in chosen], chosen
 
 

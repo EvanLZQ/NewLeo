@@ -58,7 +58,7 @@ class CompleteSetSerializer(serializers.ModelSerializer):
     tint_type     = serializers.PrimaryKeyRelatedField(queryset=LensFunctionPath.objects.all(), required=False, allow_null=True)
     index_option  = serializers.PrimaryKeyRelatedField(queryset=LensIndexOption.objects.all(), required=False, allow_null=True)
     color_option  = serializers.PrimaryKeyRelatedField(queryset=LensColorOption.objects.all(), required=False, allow_null=True)
-    coatings      = serializers.PrimaryKeyRelatedField(queryset=LensCoating.objects.filter(is_active=True).exclude(code__in=LensCoating.V2_ONLY_CODES),
+    coatings      = serializers.PrimaryKeyRelatedField(queryset=LensCoating.legacy_queryset(),
                                                     required=False, many=True)
     reader_strength = serializers.PrimaryKeyRelatedField(queryset=LensReaderStrength.objects.all(), required=False, allow_null=True)
     frame    = serializers.SerializerMethodField()
@@ -107,13 +107,10 @@ class CompleteSetSerializer(serializers.ModelSerializer):
             coatings = attrs['coatings']
         else:
             coatings = list(self.instance.coatings.all()) if self.instance is not None else []
-        groups = {}
-        for c in coatings:
-            if c.exclusive_group:
-                if c.exclusive_group in groups and groups[c.exclusive_group] != c.pk:
-                    raise serializers.ValidationError(
-                        {'coatings': f"'{c.label}' can't be combined with another coating from the same group."})
-                groups[c.exclusive_group] = c.pk
+        clash = LensCoating.exclusive_conflict(coatings)
+        if clash:
+            raise serializers.ValidationError(
+                {'coatings': f"'{clash[0].label}' can't be combined with '{clash[1].label}'."})
         if 'lens_selection' in attrs:
             selection = attrs['lens_selection']
         else:
@@ -121,6 +118,16 @@ class CompleteSetSerializer(serializers.ModelSerializer):
         if coatings and selection:
             raise serializers.ValidationError(
                 {'coatings': 'Legacy coatings cannot be combined with a lens selection.'})
+        # A paid coating needs a lens to be priced with: with no lens configuration
+        # the lens total is 0, so the coating would be listed but never charged.
+        def eff(name):
+            return attrs[name] if name in attrs else (
+                getattr(self.instance, name + '_id', None) if self.instance is not None else None)
+        has_lens = bool(selection) or any(eff(n) for n in
+                                          ('lens_type', 'function_path', 'index_option', 'reader_strength'))
+        if not has_lens and any(not c.is_included for c in coatings):
+            raise serializers.ValidationError(
+                {'coatings': 'Coatings need a lens configuration (lens type, index or reader strength).'})
         return attrs
 
     def validate_lens_selection(self, value):

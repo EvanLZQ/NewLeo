@@ -343,6 +343,34 @@ class LensCoating(TimeStampedModel):
 
     # Sold only by the v2 "Coatings & Add-ons" step, never by the legacy workflow.
     V2_ONLY_CODES = ("SHIELDCOAT", "ANTIFOG_CLOTH")
+    # Water / Oil resistance never combine, whatever exclusive_group says in the data.
+    CODE_EXCLUSIVE = ("HYDROPHOBIC", "OLEOPHOBIC")
+
+    @classmethod
+    def legacy_queryset(cls):
+        """Rows the legacy (v1) flow may use: active, not v2-only (matched by code)."""
+        return cls.objects.filter(is_active=True).exclude(code__in=cls.V2_ONLY_CODES)
+
+    @classmethod
+    def exclusive_conflict(cls, rows):
+        """(row, earlier row) of the first mutually exclusive pair, else None."""
+        seen = {}
+        for r in rows:
+            for k in r.exclusion_keys:
+                if k in seen and seen[k].pk != r.pk:
+                    return r, seen[k]
+            for k in r.exclusion_keys:
+                seen[k] = r
+        return None
+
+    @property
+    def exclusion_keys(self):
+        keys = set()
+        if self.exclusive_group:
+            keys.add(f"group:{self.exclusive_group}")
+        if self.code in self.CODE_EXCLUSIVE:
+            keys.add("code:water-oil")
+        return keys
 
     code = models.CharField(max_length=50, unique=True, choices=Code.choices)
     label = models.CharField(max_length=100)
