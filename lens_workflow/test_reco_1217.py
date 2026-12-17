@@ -188,6 +188,12 @@ class RecommendationTests(_Base):
         self.assertEqual({k: str(v) for k, v in q.card("economic").recommended.eye_prices.items()},
                          {"od": "34.95", "os": "34.95"})
 
+    def test_elite_never_folded_even_if_an_admin_adds_it(self):
+        q = self.q(E.SV, eye("-3.00", "-1.50", 90), folded_lines=["economic", "premium"])
+        self.assertEqual(q.card("premium").folded, [])
+        self.assertEqual(len(q.card("premium").options), 1)
+        self.assertTrue(q.card("economic").folded)
+
     # 17-18: cards ───────────────────────────────────────────────────────────────
 
     def test_elite_shows_no_alternates_core_does(self):
@@ -407,6 +413,40 @@ class NamingAndApiTests(_Imported):
         self.assertEqual(api._total_pd({"od": {"pd": "26"}, "os": {"pd": "26.5"}}), D_("52.5"))
         self.assertEqual(api._total_pd({"pd": "52", "od": {"pd": "31"}}), D_("52"))
 
+    def test_extreme_pd_is_no_pd_not_a_500(self):
+        from lens_workflow.models import LensPricingSettings
+        from lens_workflow.pricing_v2 import api
+        self.assertIsNone(api._total_pd({"pd": "1e1000000"}))
+        self.assertIsNone(api._total_pd({"od": {"pd": "1e1000000"}, "os": {"pd": "30"}}))
+        self.assertIsNone(api._pd_value("201"))
+        s = LensPricingSettings.load()
+        s.overrides = {"pd_bump": {"enabled": True, "large_frame_min_mm": 65}}
+        s.save()
+        body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00", "pd": "1e1000000"},
+                "os": {"sph": "-3.00", "pd": "30"}, "selection": {"lens_type": "CLEAR"}}
+        r = self.post("quote", body)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.data["cards"][1]["recommended"]["index"], "1.60")
+        r = self.post("quote", dict(body, pd="1e1000000"))
+        self.assertEqual(r.status_code, 200)
+
+    def test_sku_resolves_the_same_frame_as_the_cart(self):
+        from lens_workflow.models import LensPricingSettings
+        from Order.tests import _frame
+        old = _frame("PD-SKU-1", "20.00")                       # 70 mm, later reused model number
+        new = _frame("PD-SKU-2", "20.00")
+        new.product.__class__.objects.filter(pk=new.product_id).update(model_number="PD-SKU-1", lens_width=40, bridge=10)
+        old.product.__class__.objects.filter(pk=old.product_id).update(model_number="PD-SKU-1")
+        type(old).objects.filter(pk=old.pk).update(online=False)
+        s = LensPricingSettings.load()
+        s.overrides = {"pd_bump": {"enabled": True, "large_frame_min_mm": 65}}
+        s.save()
+        body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
+                "selection": {"lens_type": "CLEAR"}, "pd": "52", "model_number": "PD-SKU-1"}
+        idx = lambda r: r.data["cards"][1]["recommended"]["index"]                  # noqa: E731
+        self.assertEqual(idx(self.post("quote", body)), "1.60")                     # current product: 50 mm
+        self.assertEqual(idx(self.post("quote", dict(body, sku=old.sku))), "1.67")  # the SKU's own product: 70 mm
+
     def test_product_id_must_be_a_positive_whole_number(self):
         from lens_workflow.pricing_v2 import api
         for bad in (True, False, 12.9, "12.9", 0, -3, "-1", "abc", float("nan"), "1e400000", [1], {}):
@@ -468,6 +508,32 @@ class NamingAndApiTests(_Imported):
         self.assertEqual(snap["recommended_index"], rec["index"])
         self.assertEqual(snap["index"], rec["index"])
         self.assertEqual(Decimal(snap["unit_price"]), D(str(rec["price"])))
+
+    def test_cart_keeps_the_customers_pick_when_the_recommendation_is_bumped(self):
+        from lens_workflow.models import LensPricingSettings
+        from Order.models import CompleteSet
+        from Order.tests import _frame
+        frame = _frame("PD-CART-2", "20.00")
+        s = LensPricingSettings.load()
+        s.overrides = {"pd_bump": {"enabled": True, "large_frame_min_mm": 65}}
+        s.save()
+        body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
+                "selection": {"lens_type": "CLEAR"}, "pd": "52", "product_id": frame.product_id}
+        card = self.post("quote", body).data["cards"][1]
+        self.assertEqual(card["recommended"]["index"], "1.67")
+        picked = next(o for o in [card["recommended"]] + list(card.get("folded") or [])
+                      if o["index"] == "1.60")
+        c = APIClient(enforce_csrf_checks=False)
+        c.defaults["HTTP_X_FORWARDED_PROTO"] = "https"
+        from Prescription.testing import rx_via_api
+        rx = rx_via_api(c, sphere_r=-3.0, sphere_l=-3.0, cylinder_r=0, cylinder_l=0, pd_l=26, pd_r=26)
+        sel = {"category": "SINGLE_VISION", "lens_type": "CLEAR", "coating": "N", "line": "economic", "index": "1.60"}
+        r = c.post("/api/order/createcompleteset", {"frame": {"sku": frame.sku}, "lens_selection": sel,
+                                                    "prescription": {"id": rx.id}}, format="json")
+        snap = CompleteSet.objects.get(pk=r.data["id"]).price_snapshot
+        self.assertEqual(snap["recommended_index"], "1.67")
+        self.assertEqual(snap["index"], "1.60")
+        self.assertEqual(Decimal(snap["unit_price"]), D(str(picked["price"])))
 
 
 class OrdersKeepTheirNamesTests(_Imported):

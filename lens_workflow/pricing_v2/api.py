@@ -72,7 +72,7 @@ def _pd_value(v):
         d = Decimal(str(v))
     except (InvalidOperation, ValueError):
         return None
-    return d if d.is_finite() and d > 0 else None
+    return d if d.is_finite() and 0 < d <= 200 else None   # bounded: no Decimal overflow later
 
 
 def _total_pd(data):
@@ -103,6 +103,11 @@ def _product_id(v):
     return int(d)
 
 
+def _sku(v):
+    """The frame SKU (the cart resolves the frame by it), or None."""
+    return v.strip() if isinstance(v, str) and 0 < len(v.strip()) <= 20 else None
+
+
 def _frame_mm(data):
     """lens_width + bridge of the optional frame (`product_id` = ProductInfo id,
     or `model_number`, resolved like the storefront), or None when absent /
@@ -111,6 +116,8 @@ def _frame_mm(data):
     pid = _product_id(data.get("product_id"))
     if pid is not None:
         p = ProductInfo.objects.filter(pk=pid).first()
+    elif _sku(data.get("sku")):
+        p = ProductInfo.objects.filter(productInstance__sku=_sku(data.get("sku"))).first()
     elif data.get("model_number") not in (None, "") and isinstance(data.get("model_number"), (str, int)):
         p = ProductInfo.objects.current(str(data["model_number"]))
     else:

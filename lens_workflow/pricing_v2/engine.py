@@ -638,7 +638,7 @@ def _card_for_line(catalog, cfg, line, eyes, sel, category=None, ctx=None):
     # eye (Available, or a Recommended row that lost on price).
     folded = []
     for i in common:
-        if line.code not in (cfg.get("folded_lines") or []):
+        if line.code != "economic" or line.code not in (cfg.get("folded_lines") or []):
             break                     # R6 / deck slides 14-18: other indexes are Value Lens only
         if i == target or not (o_od[i].label or o_os[i].label):
             continue
