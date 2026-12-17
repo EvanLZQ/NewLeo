@@ -644,7 +644,8 @@ def _card_for_line(catalog, cfg, line, eyes, sel, category=None, ctx=None):
 
     rec = _pair_option(catalog, target, o_od, o_os, True, C.LABEL_RECOMMENDED)
     if bumped:
-        rec.rationale = PD_BUMP_RATIONALE
+        rec.rationale = (PD_BUMP_RATIONALE if (ctx.letter_size or "").strip().upper() == "L"
+                         else PD_BUMP_RATIONALE_PD_ONLY)
     priced = {}
     for i in common:
         opt = rec if i == target else _pair_option(catalog, i, o_od, o_os, False, "")
@@ -720,6 +721,7 @@ def over_max_cyl(cfg, od, os_):
 
 
 PD_BUMP_RATIONALE = "A thinner index is suggested for a large frame with a narrow PD."
+PD_BUMP_RATIONALE_PD_ONLY = "A thinner index is suggested for a narrow PD."   # unlabelled / unknown frame
 
 
 def quote(catalog, cfg, category, od, os_, sel, coating_deltas=True, ctx=None):

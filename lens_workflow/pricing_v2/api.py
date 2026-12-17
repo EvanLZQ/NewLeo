@@ -113,15 +113,14 @@ def _letter_size(data):
     or `model_number`, resolved like the storefront), or None when absent /
     unknown / malformed / unlabelled."""
     from Product.models import ProductInfo
-    pid = _product_id(data.get("product_id"))
+    pid, sku, model = _product_id(data.get("product_id")), _sku(data.get("sku")), data.get("model_number")
+    p = None
     if pid is not None:
         p = ProductInfo.objects.filter(pk=pid).first()
-    elif _sku(data.get("sku")):
-        p = ProductInfo.objects.filter(productInstance__sku=_sku(data.get("sku"))).first()
-    elif data.get("model_number") not in (None, "") and isinstance(data.get("model_number"), (str, int)):
-        p = ProductInfo.objects.current(str(data["model_number"]))
-    else:
-        return None
+    if p is None and sku:
+        p = ProductInfo.objects.filter(productInstance__sku=sku).first()
+    if p is None and model not in (None, "") and isinstance(model, (str, int)) and not isinstance(model, bool):
+        p = ProductInfo.objects.current(str(model))
     return p.letter_size if p else None
 
 
