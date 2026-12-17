@@ -113,11 +113,15 @@ def _letter_size(data):
     unknown / malformed / unlabelled. Resolved like the cart: the frame of `sku`
     when it resolves, else `product_id` (ProductInfo id), else `model_number`
     (as the storefront does). A value that finds nothing is skipped."""
-    from Product.models import ProductInfo
+    from Product.models import ProductInfo, ProductInstance
     pid, sku, model = _product_id(data.get("product_id")), _sku(data.get("sku")), data.get("model_number")
     p = None
     if sku:
-        p = ProductInfo.objects.filter(productInstance__sku=sku).first()
+        frame = ProductInstance.objects.select_related("product").filter(sku=sku).first()
+        if frame is not None:
+            # An existing sku decides the frame, even with no linked product
+            # (unlabelled, like the cart): never fall back to product_id/model.
+            return frame.product.letter_size if frame.product_id else None
     if p is None and pid is not None:
         p = ProductInfo.objects.filter(pk=pid).first()
     if p is None and model not in (None, "") and isinstance(model, (str, int)) and not isinstance(model, bool):

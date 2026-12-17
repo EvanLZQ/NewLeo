@@ -522,6 +522,30 @@ class NamingAndApiTests(_Imported):
         self.assertEqual(idx(self.post("quote", dict(body, product_id=l.product_id, sku="NOPE"))), "1.67")  # id used
         self.assertEqual(idx(self.post("quote", dict(body, product_id=m.product_id, sku="NOPE"))), "1.60")
 
+    def test_existing_sku_without_product_does_not_fall_back_to_product_id_or_model(self):
+        from lens_workflow.models import LensPricingSettings
+        from Order.tests import _frame
+        s = LensPricingSettings.load()
+        s.overrides = {"pd_bump": {"enabled": True}}
+        s.save()
+        body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
+                "selection": {"lens_type": "CLEAR"}, "pd": "52"}
+        card = lambda r: r.data["cards"][1]["recommended"]                          # noqa: E731
+        m = _large(_frame("PD-NOPROD-M", "20.00"), "M")
+        orphan = _frame("PD-NOPROD-O", "20.00")
+        type(orphan).objects.filter(pk=orphan.pk).update(product=None)
+        r = self.post("quote", dict(body, sku=orphan.sku, product_id=m.product_id, model_number=m.product.model_number))
+        self.assertEqual(card(r)["index"], "1.67")                      # unlabelled + PD 52: bump
+        self.assertEqual(card(r)["rationale"], E.PD_BUMP_RATIONALE_PD_ONLY)
+        # parity with the cart (frame without product)
+        from lens_workflow.pricing_v2 import cart
+        rx = type("Rx", (), {"pd_r": "26", "pd_l": "26"})()
+        orphan.refresh_from_db()
+        cs = type("CS", (), {"frame": orphan})()
+        from lens_workflow.pricing_v2 import config as C
+        ctx = cart._frame_ctx(cs, C.get_config(), rx, "SINGLE_VISION")
+        self.assertIsNone(ctx.letter_size)
+
     def test_bump_rationale_names_the_frame_only_when_it_is_labelled_l(self):
         from lens_workflow.models import LensPricingSettings
         from Order.tests import _frame
