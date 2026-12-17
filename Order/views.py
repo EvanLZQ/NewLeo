@@ -1294,14 +1294,11 @@ def guestCart(request):
         # Only an item this session created (or already holds) and that is not
         # on an order. Anything else is silently ignored, exactly like a
         # missing id, so another shopper's item can't be pulled in by id.
-        # A signed-in caller (a stale tab) may not put an ACCOUNT's pair into
-        # the session's guest cart: that cart is merged into whichever account
-        # signs in next.
-        from .ownership import _is_authenticated
-        candidates = CompleteSet.objects.filter(id=cs_id, order__isnull=True)
-        if _is_authenticated(request):
-            candidates = candidates.filter(created_by__isnull=True)
-        if cs_id and candidates.exists() and _caller_owns_complete_set(request, cs_id):
+        # (A tab that has not noticed it is signed in may put the account's own
+        # pair here; merge_with only lets a pair into an account cart if that
+        # account may hold it, so it can never reach another account.)
+        if cs_id and CompleteSet.objects.filter(id=cs_id, order__isnull=True).exists() \
+                and _caller_owns_complete_set(request, cs_id):
             with transaction.atomic():
                 # Serialize with a sign-in merge of this cart (it locks the same row).
                 from Customer.models import ShoppingCart as ShoppingCartModel

@@ -84,14 +84,18 @@ class OwnershipTests(TestCase):
         self.assertEqual((row.created_by, row.guest_token), (self.a, ''))
         self.assertEqual(client().get(f'/api/order/completeset/{pid}').status_code, 404)
 
-    def test_signed_in_caller_cannot_put_an_account_pair_in_the_guest_cart(self):
+    def test_account_pair_in_a_guest_cart_never_reaches_another_account(self):
+        # A's tab had not noticed it was signed in and put A's pair in the guest cart.
         c = client()
         c.force_login(self.a)
         pid = c.post(CREATE, payload('RF-1'), format='json').data['id']  # created_by=a
         res = c.post('/api/order/guest_cart', {'action': 'add', 'complete_set_id': pid}, format='json')
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.data['eyeglasses_set'], [])
-        self.assertFalse(ShoppingCart.objects.filter(eyeglasses_set=pid).exists())
+        self.assertEqual([i['id'] for i in res.data['eyeglasses_set']], [pid])
+        guest_cart = ShoppingCart.objects.get(eyeglasses_set=pid)
+        self.b.shopping_cart.merge_with(guest_cart)
+        self.assertEqual(self.b.shopping_cart.eyeglasses_set.count(), 0)
+        self.a.shopping_cart.merge_with(ShoppingCart.objects.get(pk=guest_cart.pk))
+        self.assertEqual([p.id for p in self.a.shopping_cart.eyeglasses_set.all()], [pid])
 
     def test_guest_can_still_add_their_own_pair(self):
         c = client()
