@@ -112,7 +112,7 @@ def generate_order_number():
 PENDING_ORDER_EXPIRY = datetime.timedelta(minutes=30)
 
 
-def _cancel_orders(queryset):
+def _cancel_orders(queryset, allowed_customers=None):
     """
     Cancel a queryset of UNPAID OrderInfo rows WITHOUT deleting them: detach
     their CompleteSet items (order=None, freeing them to be re-added to a
@@ -128,19 +128,60 @@ def _cancel_orders(queryset):
     cancelled here: cancelling it is how a paid order used to be lost. Those
     are left untouched and their ids are returned, so the caller can answer
     "payment in progress" instead of pretending the items are free.
+
+    ``allowed_customers`` (a set of customer ids; None stands for a guest order)
+    scopes WHOSE orders this call may cancel. Orders outside it are never
+    touched and come back in the returned list, so the caller refuses instead
+    of releasing someone else's checkout. The check runs again under the row
+    lock (an order can be assigned to an account between selection and lock).
+    None (the default) means no scoping: staff command, prescription edits.
     """
     ids = list(queryset.values_list('pk', flat=True))
     if not ids:
         return []
-    safe, held = [], []
+
+    def _foreign(order):
+        return (allowed_customers is not None
+                and order.customer_id not in allowed_customers)
+    # Decide first (this may call PayPal, which must not happen while row
+    # locks are held), remembering the PayPal id each decision was based on.
+    held, judged = [], {}
     for order in OrderInfo.objects.filter(pk__in=ids):
-        (held if payments.payment_in_flight(order) else safe).append(order.pk)
+        if _foreign(order) or payments.payment_in_flight(order):
+            held.append(order.pk)
+        else:
+            judged[order.pk] = order.paypal_order_id
+    safe = []
+    if judged:
+        # Then lock the rows (attaching a PayPal id and settling a payment take
+        # the same lock) and re-read the state: anything that changed since the
+        # decision is treated as payment-in-flight and left alone.
+        with transaction.atomic():
+            for order in (OrderInfo.objects.select_for_update()
+                          .filter(pk__in=list(judged)).order_by('pk')):
+                if order.order_status == 'CANCELED' and order.payment_status == 'UNPAID':
+                    continue   # someone else already cancelled it: nothing to do
+                changed = (
+                    _foreign(order)
+                    or order.payment_status != 'UNPAID'
+                    or order.needs_review
+                    or order.paypal_order_id != judged[order.pk]
+                    or OrderPayment.objects.filter(order=order).exists()
+                )
+                (held if changed else safe).append(order.pk)
+            if safe:
+                # Order rows first (above), then the affected pair rows, both in
+                # id order; the requested pairs are locked after this in the
+                # same order, so overlapping requests queue instead of crossing.
+                list(CompleteSet.objects.select_for_update()
+                     .filter(order_id__in=safe).order_by('pk')
+                     .values_list('pk', flat=True))
+                CompleteSet.objects.filter(order_id__in=safe).update(order=None)
+                OrderInfo.objects.filter(
+                    pk__in=safe, payment_status='UNPAID').update(order_status='CANCELED')
     if held:
         logging.getLogger(__name__).warning(
             'Not cancelling orders %s: a PayPal payment may be in flight', held)
-    if safe:
-        CompleteSet.objects.filter(order_id__in=safe).update(order=None)
-        OrderInfo.objects.filter(pk__in=safe).update(order_status='CANCELED')
     return held
 
 
@@ -488,6 +529,72 @@ def _total_coupon_saving(coupon, customer, complete_sets,
         ship_saving = Decimal('0')
 
     return item_saving + ship_saving, item_saving
+
+
+class CouponQuote:
+    """The discount decision for one cart: BOGO amount and free frames, the
+    coupon's item saving and total saving, and which of the two applies."""
+    __slots__ = ('bogo', 'bogo_ids', 'coupon_saving', 'total_coupon', 'applied')
+
+    def __init__(self, bogo, bogo_ids, coupon_saving, total_coupon, applied):
+        self.bogo = bogo
+        self.bogo_ids = bogo_ids
+        self.coupon_saving = coupon_saving   # items (frame + lens + order)
+        self.total_coupon = total_coupon     # items + shipping
+        self.applied = applied      # 'coupon' | 'bogo' | 'none'
+
+    @property
+    def shipping_saving(self):
+        return self.total_coupon - self.coupon_saving
+
+
+def _fresh_quote_sets(complete_set_ids):
+    """The open (unsaved, unordered) pairs among ``complete_set_ids``, each
+    priced from the price table as it is NOW, in memory only (nothing is
+    written). Order creation freezes the same numbers with
+    ``_reprice_linked_sets``; the cart GET shows them. Returns (sets, error):
+    error is a 400 Response when a pair can no longer be made."""
+    from Product.availability import frame_block_reason
+    sets = list(CompleteSet.objects.filter(
+        id__in=list(complete_set_ids), saved_for_later=False, order__isnull=True,
+    ).select_related('frame').prefetch_related('frame__productPromotion'))
+    # A pair whose frame cannot be sold (offline / sold out) is not part of
+    # the basket: the cart shows it as unavailable and order creation refuses
+    # it with 409, so it must not move the minimum, coupon, shipping or BOGO.
+    sets = [cs for cs in sets if not frame_block_reason(cs.frame)]
+    try:
+        for complete_set in sets:
+            complete_set.sub_total = OrderService.calculate_complete_set_sub_total(complete_set)
+    except LensNotOffered as exc:
+        return None, Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+    return sets, None
+
+
+def _coupon_quote(coupon, customer, complete_sets, country, shipping_method):
+    """THE quote logic, shared by validate_coupon (preview) and both
+    create_pending views: coupon minimum, BOGO, coupon saving (items and
+    shipping) and the bigger-saving-wins decision (a tie goes to the coupon).
+    ``complete_sets`` must already carry their current prices
+    (_fresh_quote_sets for a preview, the re-priced rows for an order).
+    Returns (CouponQuote, None) or (None, 400 Response)."""
+    if coupon:
+        min_error = _coupon_min_order_error(coupon, complete_sets)
+        if min_error:
+            return None, min_error
+    bogo = bogo_discount_for_sets(complete_sets)
+    bogo_ids = bogo_free_item_ids(complete_sets)
+    coupon_saving = Decimal('0')
+    total_coupon = Decimal('0')
+    applied = 'none'
+    if coupon:
+        total_coupon, coupon_saving = _total_coupon_saving(
+            coupon, customer, complete_sets,
+            country or None, shipping_method or None, len(complete_sets),
+        )
+        applied = 'bogo' if bogo > total_coupon else 'coupon'
+    elif bogo > 0:
+        applied = 'bogo'
+    return CouponQuote(bogo, bogo_ids, coupon_saving, total_coupon, applied), None
 
 
 # ── PayPal server-side verification ─────────────────────────────────────────
@@ -867,36 +974,29 @@ def validateCoupon(request):
             status=status.HTTP_403_FORBIDDEN,
         )
 
-    from Product.availability import sellable_repriced
-    # #C18: ONE basket for every number below. A pair that cannot be bought
-    # (lens not offered, frame offline / sold out) is not part of it, so the
-    # minimum order, the coupon, the shipping pair count and the BOGO
-    # comparison all describe the same set of pairs.
-    complete_sets = sellable_repriced(CompleteSet.objects.filter(
-        id__in=complete_set_ids, saved_for_later=False, order__isnull=True,
-    ).select_related('frame').prefetch_related('frame__productPromotion'))
-    min_error = _coupon_min_order_error(coupon, complete_sets)
-    if min_error:
-        return min_error
+    # #C18 + checkout quote: ONE basket and ONE decision for every number
+    # below (minimum order, coupon, shipping pair count, BOGO comparison).
+    complete_sets, error = _fresh_quote_sets(complete_set_ids)
+    if error:
+        return error
     country = normalize_country(request.data.get('country')) or ''
     shipping_method = request.data.get('shipping_method') or ''
-    pair_count = len(complete_sets) if (country and shipping_method) else None
-    coupon_discount = _preview_coupon_discount(coupon, customer, complete_sets)
-    bogo = bogo_discount_for_sets(complete_sets)
-    bogo_ids = bogo_free_item_ids(complete_sets)
-    total_coupon, _ = _total_coupon_saving(
-        coupon, customer, complete_sets,
-        country or None, shipping_method or None, pair_count,
-    )
-    applied = 'bogo' if bogo > total_coupon else 'coupon'
+    quote, error = _coupon_quote(coupon, customer, complete_sets, country, shipping_method)
+    if error:
+        return error
 
     return Response({
         'code': coupon.code,
         'description': coupon.description or '',
-        'discount_amount': str(coupon_discount),
-        'bogo_discount': str(bogo),
-        'bogo_free_item_ids': bogo_ids,
-        'applied_discount': applied,
+        'discount_amount': str(quote.coupon_saving),
+        # Same split the order uses: the order's coupon saving is
+        # item_discount + shipping_discount when the coupon wins.
+        'item_discount': str(quote.coupon_saving),
+        'shipping_discount': str(quote.shipping_saving),
+        'total_coupon_saving': str(quote.total_coupon),
+        'bogo_discount': str(quote.bogo),
+        'bogo_free_item_ids': quote.bogo_ids,
+        'applied_discount': 'bogo' if quote.applied == 'bogo' else 'coupon',
     }, status=status.HTTP_200_OK)
 
 
@@ -982,29 +1082,36 @@ def createPendingOrder(request):
         #   • Frontend cancel failures  (network error, page refresh, tab close)
         # ALL CompleteSet rows on those orders are freed — not just the requested
         # ones — so the order is left in a consistent state.
-        held = _cancel_orders(
-            OrderInfo.objects.filter(
-                completeset__id__in=complete_set_ids,
-                payment_status='UNPAID',
-            ).exclude(order_status='CANCELED').distinct()
-        )
-
-        # ── Step 0b: age-based expiry ─────────────────────────────────────────
+        # Both passes (items, then this customer's stale orders) are collected
+        # FIRST and handed to ONE _cancel_orders call: the PayPal lookups all
+        # happen before any row lock is taken, and order rows, then pair rows,
+        # are locked in primary-key order. This keeps lock acquisition
+        # consistently ordered; it is not a proof against every possible
+        # deadlock (PostgreSQL would abort one request, which then fails).
+        #
+        # ── Step 0b (included below): age-based expiry ─────────────────────────
         # Cancel this customer's OTHER unpaid orders, but only ones that have
         # actually gone stale (no payment for PENDING_ORDER_EXPIRY) — not every
         # unrelated pending order just because they're checking out again.
         # Wiping out everything unconditionally on every checkout attempt is
-        # what produced ghost 404s: a customer could still be looking at (or
-        # about to click into) an order that a separate, later checkout
-        # attempt had already erased.
+        # what produced ghost 404s.
         expiry_cutoff = timezone.now() - PENDING_ORDER_EXPIRY
-        held += _cancel_orders(
+        cleanup_ids = set(
+            OrderInfo.objects.filter(
+                completeset__id__in=complete_set_ids,
+                payment_status='UNPAID',
+            ).exclude(order_status='CANCELED').values_list('pk', flat=True)
+        ) | set(
             OrderInfo.objects.filter(
                 customer=request.user,
                 payment_status='UNPAID',
                 created_at__lt=expiry_cutoff,
-            ).exclude(order_status='CANCELED')
+            ).exclude(order_status='CANCELED').values_list('pk', flat=True)
         )
+        # Only this customer's own orders, or guest orders (customer NULL: a
+        # guest hold carried over by sign-in / cart merge), may be released.
+        held = _cancel_orders(OrderInfo.objects.filter(pk__in=cleanup_ids),
+                              allowed_customers={request.user.pk, None})
 
         # ── Validate (after cleanup so freed items now pass) ────────────────────
         # select_for_update() locks these specific rows for the rest of this
@@ -1015,7 +1122,7 @@ def createPendingOrder(request):
         # actually claimed the items, leaving one of them with an OrderInfo
         # row that has a total but no real items attached.
         locked_sets = list(
-            CompleteSet.objects.select_for_update().filter(id__in=complete_set_ids)
+            CompleteSet.objects.select_for_update().filter(id__in=complete_set_ids).order_by("pk")
         )
         valid_sets = [
             cs for cs in locked_sets if cs.order_id is None and not cs.saved_for_later
@@ -1030,9 +1137,14 @@ def createPendingOrder(request):
                 status=status.HTTP_403_FORBIDDEN,
             )
         if len(valid_sets) != len(complete_set_ids):
-            if held:
-                # An earlier checkout for these items has a PayPal payment that
-                # may be real; it was deliberately not cancelled.
+            # Refusing: undo the cleanup above too (a cancellation must not
+            # commit when the request as a whole is turned down).
+            transaction.set_rollback(True)
+            if held and any(cs.order_id in held for cs in locked_sets):
+                # An earlier checkout for THESE items has a PayPal payment that
+                # may be real; it was deliberately not cancelled. (A held order
+                # unrelated to the requested items is not the reason for the
+                # refusal: that stays a 400.)
                 return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
             return Response(
                 {'error': 'One or more complete sets are invalid or already attached to an order'},
@@ -1050,6 +1162,7 @@ def createPendingOrder(request):
         # (_detach_paid_order_address), not here.
         order_address, address_error = _resolve_checkout_address(request.user, data)
         if address_error:
+            transaction.set_rollback(True)
             return address_error
 
         # Country (customs fee, UPS) comes from the address we will ship to,
@@ -1105,30 +1218,18 @@ def createPendingOrder(request):
             .prefetch_related('frame__productPromotion')
             .filter(order=order)
         )
-        if coupon:
-            min_error = _coupon_min_order_error(coupon, linked_sets_list)
-            if min_error:
-                # Undo the whole attempt (cancellations, address, order shell).
-                transaction.set_rollback(True)
-                return min_error
-        bogo = bogo_discount_for_sets(linked_sets_list)
-        bogo_ids = bogo_free_item_ids(linked_sets_list)
-        coupon_saving = Decimal('0')
-        applied_discount = 'none'
-
-        if coupon:
-            total_coupon, coupon_saving = _total_coupon_saving(
-                coupon, request.user, linked_sets_list,
-                country, shipping_method, len(linked_sets_list),
-            )
-            if bogo > total_coupon:
-                order.coupon_used = None
-                OrderInfo.objects.filter(pk=order.pk).update(coupon_used=None)
-                applied_discount = 'bogo'
-            else:
-                applied_discount = 'coupon'
-        elif bogo > 0:
-            applied_discount = 'bogo'
+        quote, quote_error = _coupon_quote(
+            coupon, request.user, linked_sets_list, country, shipping_method)
+        if quote_error:
+            # Undo the whole attempt (cancellations, address, order shell).
+            transaction.set_rollback(True)
+            return quote_error
+        bogo, bogo_ids = quote.bogo, quote.bogo_ids
+        coupon_saving = quote.coupon_saving
+        applied_discount = quote.applied
+        if coupon and applied_discount == 'bogo':
+            order.coupon_used = None
+            OrderInfo.objects.filter(pk=order.pk).update(coupon_used=None)
 
         # ── Step 3: calculate totals ───────────────────────────────────────────
         # order.coupon_used is correct now (None if BOGO won above), so
@@ -1171,6 +1272,7 @@ def createPendingOrder(request):
             'bogo_discount':      str(bogo),
             'bogo_free_item_ids': bogo_ids,
             'applied_discount':   applied_discount,
+            'complete_set_ids':   sorted(cs.pk for cs in linked_sets_list),
         },
         status=status.HTTP_201_CREATED,
     )
@@ -1238,7 +1340,8 @@ def cancelPendingOrder(request, order_id):
         return Response({'error': 'Pending order not found'}, status=status.HTTP_404_NOT_FOUND)
 
     # Never cancel an order whose PayPal payment may be real (P0-1).
-    if _cancel_orders(OrderInfo.objects.filter(pk=order.pk)):
+    if _cancel_orders(OrderInfo.objects.filter(pk=order.pk),
+                      allowed_customers={request.user.pk}):
         return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
 
     return Response(status=status.HTTP_204_NO_CONTENT)
@@ -1468,28 +1571,37 @@ def createPendingOrderGuest(request):
             return error
 
     with transaction.atomic():
-        # Step 0a: item-based cleanup — same as authenticated
-        held = _cancel_orders(
+        # Step 0a (items) and 0b (this session's previous order) are collected
+        # first and cancelled in ONE _cancel_orders call: PayPal is asked before
+        # any lock is taken and the locks are taken once, in pk order. The
+        # previous order is looked up only among guest orders (customer NULL),
+        # already scoped to the one session-tracked order, so no age check.
+        prev_order_id = request.session.get('guest_pending_order_id')
+        cleanup_ids = set(
             OrderInfo.objects.filter(
                 completeset__id__in=complete_set_ids,
                 payment_status='UNPAID',
-            ).exclude(order_status='CANCELED').distinct()
+            ).exclude(order_status='CANCELED').values_list('pk', flat=True)
         )
-
-        # Step 0b: session-based cleanup — cancel previous guest pending order
-        # (already scoped to this one session-tracked order, not a blanket
-        # sweep, so no age check needed here like the authenticated path).
-        prev_order_id = request.session.get('guest_pending_order_id')
         if prev_order_id:
-            held += _cancel_orders(
+            cleanup_ids |= set(
                 OrderInfo.objects.filter(
-                    pk=prev_order_id, payment_status='UNPAID',
-                ).exclude(order_status='CANCELED')
+                    pk=prev_order_id, customer__isnull=True, payment_status='UNPAID',
+                ).exclude(order_status='CANCELED').values_list('pk', flat=True)
             )
+        held = _cancel_orders(OrderInfo.objects.filter(pk__in=cleanup_ids),
+                              allowed_customers={None})
+        if prev_order_id and prev_order_id in held:
+            # The session's earlier order may be paid or being paid. A new order
+            # would replace it as the session's pending order and strand its
+            # confirmation / release. Refuse, undo any cleanup done above, and
+            # keep the pointer on the earlier order.
+            transaction.set_rollback(True)
+            return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
 
         # Validate — locked, same reasoning as createPendingOrder above.
         locked_sets = list(
-            CompleteSet.objects.select_for_update().filter(id__in=complete_set_ids)
+            CompleteSet.objects.select_for_update().filter(id__in=complete_set_ids).order_by("pk")
         )
         valid_sets = [
             cs for cs in locked_sets if cs.order_id is None and not cs.saved_for_later
@@ -1504,7 +1616,8 @@ def createPendingOrderGuest(request):
                 status=status.HTTP_403_FORBIDDEN,
             )
         if len(valid_sets) != len(complete_set_ids):
-            if held:
+            transaction.set_rollback(True)
+            if held and any(cs.order_id in held for cs in locked_sets):
                 return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
             return Response(
                 {'error': 'One or more complete sets are invalid or already attached to an order'},
@@ -1571,30 +1684,18 @@ def createPendingOrderGuest(request):
             .prefetch_related('frame__productPromotion')
             .filter(order=order)
         )
-        if coupon:
-            min_error = _coupon_min_order_error(coupon, linked_sets_list)
-            if min_error:
-                # Undo the whole attempt (cancellations, address, order shell).
-                transaction.set_rollback(True)
-                return min_error
-        bogo = bogo_discount_for_sets(linked_sets_list)
-        bogo_ids = bogo_free_item_ids(linked_sets_list)
-        coupon_saving = Decimal('0')
-        applied_discount = 'none'
-
-        if coupon:
-            total_coupon, coupon_saving = _total_coupon_saving(
-                coupon, None, linked_sets_list,
-                country, shipping_method, len(linked_sets_list),
-            )
-            if bogo > total_coupon:
-                order.coupon_used = None
-                OrderInfo.objects.filter(pk=order.pk).update(coupon_used=None)
-                applied_discount = 'bogo'
-            else:
-                applied_discount = 'coupon'
-        elif bogo > 0:
-            applied_discount = 'bogo'
+        quote, quote_error = _coupon_quote(
+            coupon, None, linked_sets_list, country, shipping_method)
+        if quote_error:
+            # Undo the whole attempt (cancellations, address, order shell).
+            transaction.set_rollback(True)
+            return quote_error
+        bogo, bogo_ids = quote.bogo, quote.bogo_ids
+        coupon_saving = quote.coupon_saving
+        applied_discount = quote.applied
+        if coupon and applied_discount == 'bogo':
+            order.coupon_used = None
+            OrderInfo.objects.filter(pk=order.pk).update(coupon_used=None)
 
         # Calculate totals
         totals = OrderService.compute_checkout_totals(order, country, shipping_method)
@@ -1620,7 +1721,15 @@ def createPendingOrderGuest(request):
         if discount_amount > 0:
             OrderInfo.objects.filter(pk=order.pk).update(discount=discount_amount)
 
-    # Track in session for ownership
+    # Track in session for ownership. The order this one replaces is kept as a
+    # "recent" session order when it may already be paid (a webhook can settle
+    # it before its own tab confirms), so that tab's confirmation still works.
+    if prev_order_id and prev_order_id != order.pk:
+        if OrderInfo.objects.filter(pk=prev_order_id, customer__isnull=True).exclude(
+                payment_status='UNPAID').exists():
+            recent = [i for i in request.session.get('guest_recent_orders', [])
+                      if i != prev_order_id]
+            request.session['guest_recent_orders'] = (recent + [prev_order_id])[-5:]
     request.session['guest_pending_order_id'] = order.pk
 
     return Response({
@@ -1635,6 +1744,7 @@ def createPendingOrderGuest(request):
         'bogo_discount':      str(bogo),
         'bogo_free_item_ids': bogo_ids,
         'applied_discount':   applied_discount,
+        'complete_set_ids':   sorted(cs.pk for cs in linked_sets_list),
     }, status=status.HTTP_201_CREATED)
 
 
@@ -1662,7 +1772,8 @@ def confirmPaymentGuest(request):
 
     # Session-based ownership check
     session_order_id = request.session.get('guest_pending_order_id')
-    if session_order_id != order_id:
+    recent_orders = request.session.get('guest_recent_orders') or []
+    if session_order_id != order_id and order_id not in recent_orders:
         # A retry after a successful first confirm (the session was cleared
         # then): answer idempotently when it is the same, already-paid order.
         done = request.session.get('guest_completed_order') or {}
@@ -1686,17 +1797,22 @@ def confirmPaymentGuest(request):
         return Response(result.body, status=result.http_status)
     order = result.order
 
-    # Clean up session
-    request.session.pop('guest_pending_order_id', None)
-    request.session.pop('guest_cart_id', None)
+    # Remove paid items from guest cart + send the confirmation e-mail
+    _log_blocked_frames_after_payment(order)
+    email_sent, email_error = payments.finalize_paid_order(order)
+
+    # Clean up session. The guest cart pointer is always kept: finalize_paid_order
+    # took out only the paid pairs, and anything saved for later or added in
+    # another tab (even while this request ran) must stay reachable. An empty
+    # cart is harmless; the pointer goes on sign-in (merge) or logout.
+    if session_order_id == order_id:
+        request.session.pop('guest_pending_order_id', None)
+    if order_id in recent_orders:
+        request.session['guest_recent_orders'] = [i for i in recent_orders if i != order_id]
     request.session['guest_completed_order'] = {
         'order_number': order.order_number,
         'email': order.email,
     }
-
-    # Remove paid items from guest cart + send the confirmation e-mail
-    _log_blocked_frames_after_payment(order)
-    email_sent, email_error = payments.finalize_paid_order(order)
 
     return Response(
         {
@@ -1724,7 +1840,7 @@ def cancelPendingOrderGuest(request, order_id):
     except OrderInfo.DoesNotExist:
         return Response({'error': 'Pending order not found'}, status=status.HTTP_404_NOT_FOUND)
 
-    if _cancel_orders(OrderInfo.objects.filter(pk=order.pk)):
+    if _cancel_orders(OrderInfo.objects.filter(pk=order.pk), allowed_customers={None}):
         return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
     request.session.pop('guest_pending_order_id', None)
 
