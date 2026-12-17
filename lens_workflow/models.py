@@ -449,8 +449,8 @@ class LensIndexRecommendationRule(TimeStampedModel):
 
 class LensPriceBlock(TimeStampedModel):
     class Tier(models.TextChoices):
-        PREMIUM = "premium", "Digital Relax Lens (Conant)"
-        ECONOMIC = "economic", "Economic Lens (Value)"
+        PREMIUM = "premium", "Digital Relax Elite (Conant)"
+        ECONOMIC = "economic", "Digital Relax Core (OEM)"
 
     tier = models.CharField(max_length=20, choices=Tier.choices, db_index=True)
     position = models.PositiveIntegerField(
