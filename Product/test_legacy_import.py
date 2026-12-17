@@ -1184,3 +1184,254 @@ class LegacyImportFlowAndRollbackTests(TestCase):
         warnings = meta_huge['models'][0]['rows'][0]['warnings']
         self.assertTrue(any('超出合理范围' in w for w in warnings))
         self.assertEqual(meta_huge['models'][0]['rows'][0]['discount_suggestion'], '')
+
+    def test_color_display_name_max_length_rejected_and_exact_persisted_uniqueness(self):
+        prefix = 'A' * 100
+        long_a = prefix + '1'
+        long_b = prefix + '2'
+        base_qs = (
+            'c_id=1&p_id=1&original_price=10&sku_sale_price=25&sku_discount=0&nosepad_type=1'
+            '&gender=1&size=M&bridge=18&lens_width=52&frame_width=138&temple_length=140'
+            '&lens_height=40&frame_weight=20&pd_range=58-72&featrue=No&matche_standard=136'
+            '&matched_max=140&matched_min=130&rim=1&cur_stock_num=5'
+        )
+        link1 = f'sku_name=NEW100+Blue&sku_code=NEW100&{base_qs}'
+        link2 = f'sku_name=NEW100+Green&sku_code=NEW100&{base_qs}'
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        token, _ = legacy.stage_legacy_batch(f'{link1}\n{link2}', user_id=self.superuser.pk, fetcher=fetcher)
+
+        # Two names sharing first 100 chars but >100 chars MUST be rejected server-side (never truncated identically)
+        post = QueryDict(mutable=True)
+        post['m_0_supplier_id'] = str(self.supplier.pk)
+        post['m_0_nose_pad'] = 'Standard'
+        post['r_0_0_action'] = 'create'
+        post['r_0_0_sku'] = 'NEW100-BLU-001'
+        post['r_0_0_color_display_name'] = long_a
+        post['r_0_0_color_base_name'] = 'blue'
+        post['r_0_0_color_img_id'] = str(self.swatch_grey.pk)
+        post['r_0_1_action'] = 'create'
+        post['r_0_1_sku'] = 'NEW100-GRN-002'
+        post['r_0_1_color_display_name'] = long_b
+        post['r_0_1_color_base_name'] = 'green'
+        post['r_0_1_color_img_id'] = str(self.swatch_grey.pk)
+        with self.assertRaises(legacy.LegacyImportError) as ctx_new:
+            legacy.apply_legacy_batch(token, post, user=self.superuser)
+        err_text = ' '.join(ctx_new.exception.errors)
+        self.assertIn('超过 100 字符', err_text)
+        self.assertFalse(ProductInfo.objects.filter(model_number='NEW100').exists())
+
+        # Also rejected on update action
+        token_u, _ = legacy.stage_legacy_batch(JQ1015_LINK, user_id=self.superuser.pk, fetcher=fetcher)
+        post_u = QueryDict(mutable=True)
+        post_u['m_0_supplier_id'] = str(self.supplier.pk)
+        post_u['m_0_nose_pad'] = 'Standard'
+        post_u['r_0_0_action'] = 'update'
+        post_u['r_0_0_target_instance_id'] = str(self.jq_gry.pk)
+        post_u['r_0_0_color_display_name'] = long_a
+        post_u['r_0_0_color_base_name'] = 'gray'
+        post_u['r_0_0_color_img_id'] = str(self.swatch_grey.pk)
+        with self.assertRaises(legacy.LegacyImportError) as ctx_upd:
+            legacy.apply_legacy_batch(token_u, post_u, user=self.superuser)
+        self.assertIn('超过 100 字符', ' '.join(ctx_upd.exception.errors))
+
+    def test_download_trickle_response_enforces_image_and_batch_deadlines(self):
+        from unittest import mock
+
+        clock = {'t': 100.0}
+        read1_sizes = []
+        recorded_timeouts = []
+
+        class _TrickleResp:
+            status = 200
+
+            def __init__(self, step_seconds=0.3, total_chunks=20):
+                self.step_seconds = step_seconds
+                self.remaining_chunks = total_chunks
+
+            def geturl(self):
+                return legacy.CDN_UPLOADS_PREFIX + 'carousel/trickle.jpg'
+
+            def settimeout(self, t):
+                recorded_timeouts.append(t)
+
+            def read1(self, n=-1):
+                read1_sizes.append(n)
+                if self.remaining_chunks <= 0:
+                    return b''
+                self.remaining_chunks -= 1
+                clock['t'] += self.step_seconds
+                return b'x'
+
+            def read(self, n=-1):
+                raise AssertionError('download_legacy_image must prefer bounded read1() when available')
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _TrickleOpener:
+            def __init__(self, step_seconds=0.3, total_chunks=20):
+                self.step_seconds = step_seconds
+                self.total_chunks = total_chunks
+
+            def open(self, req, timeout=None):
+                return _TrickleResp(self.step_seconds, self.total_chunks)
+
+        # 1. Per-image deadline exceeded by slow 1-byte trickle (no socket.timeout ever raised)
+        with mock.patch.object(legacy.time, 'monotonic', side_effect=lambda: clock['t']):
+            with self.assertRaises(ValueError) as img_ctx:
+                legacy.download_legacy_image(
+                    'carousel/trickle.jpg',
+                    deadline_seconds=1.0,
+                    opener=_TrickleOpener(step_seconds=0.35, total_chunks=20),
+                )
+        self.assertIn('总耗时超时', str(img_ctx.exception))
+        self.assertTrue(read1_sizes)
+        self.assertTrue(all(0 < s <= legacy.DOWNLOAD_READ_CHUNK_BYTES for s in read1_sizes))
+        # Stopped early after ~3 trickle reads instead of consuming all 20 chunks
+        self.assertLess(len(read1_sizes), 6)
+        # Subsequent socket timeouts shrank toward remaining deadline
+        self.assertGreater(recorded_timeouts[0], recorded_timeouts[-1])
+
+        # 2. Batch deadline exceeded across trickling download in stage_legacy_batch
+        clock['t'] = 500.0
+        trickle_link = (
+            'sku_name=TRK1+Black&sku_code=TRK1&c_id=1&p_id=1&original_price=10'
+            '&sku_sale_price=25&sku_discount=0&nosepad_type=1&gender=1&size=M'
+            '&bridge=18&lens_width=52&frame_width=138&temple_length=140&lens_height=40'
+            '&frame_weight=20&pd_range=58-72&featrue=No&matche_standard=136&matched_max=140'
+            '&matched_min=130&rim=1&cur_stock_num=5&carousel_img=carousel/t1.jpg,carousel/t2.jpg'
+        )
+        opener_batch = _TrickleOpener(step_seconds=0.4, total_chunks=20)
+
+        def _batch_fetcher(rel_path, *, deadline_seconds=legacy.DOWNLOAD_DEADLINE_SECONDS):
+            return legacy.download_legacy_image(
+                rel_path, deadline_seconds=deadline_seconds, opener=opener_batch,
+            )
+
+        _batch_fetcher._accepts_deadline = True
+
+        with mock.patch.object(legacy.time, 'monotonic', side_effect=lambda: clock['t']):
+            with self.assertRaises(legacy.LegacyImportError) as batch_ctx:
+                legacy.stage_legacy_batch(
+                    trickle_link,
+                    user_id=self.superuser.pk,
+                    fetcher=_batch_fetcher,
+                    batch_deadline_seconds=1.0,
+                )
+        self.assertIn('总耗时超过上限', ' '.join(batch_ctx.exception.errors))
+
+    def test_extreme_integer_exponents_handled_as_row_error_without_overflow(self):
+        # Direct parser check: abs(Decimal('1e1000000')) would raise decimal.Overflow
+        self.assertIsNone(legacy._parse_int('1e1000000'))
+        self.assertIsNone(legacy._parse_int('-1e1000000'))
+        self.assertIsNone(legacy._parse_int('1e9999999999999999999999'))
+
+        # Staging a link with extreme exponent integer fields must not crash
+        ext_link = (
+            'sku_name=EXP1+Black&sku_code=EXP1&c_id=1&p_id=1&original_price=10'
+            '&sku_sale_price=25&sku_discount=0&nosepad_type=1&gender=1&size=M'
+            '&bridge=18&lens_width=1e1000000&frame_width=138&temple_length=140&lens_height=40'
+            '&frame_weight=20&pd_range=58-72&featrue=No&matche_standard=136&matched_max=140'
+            '&matched_min=130&rim=1&cur_stock_num=1e1000000'
+        )
+        token, meta = legacy.stage_legacy_batch(ext_link, user_id=self.superuser.pk)
+        self.assertEqual(meta['models'][0]['lens_width'], 0)
+        self.assertEqual(meta['models'][0]['rows'][0]['stock'], 0)
+
+        # Submitting extreme exponent in apply POST returns a clean row/model error
+        post = QueryDict(mutable=True)
+        post['m_0_supplier_id'] = str(self.supplier.pk)
+        post['m_0_nose_pad'] = 'Standard'
+        post['m_0_lens_width'] = '52'
+        post['r_0_0_action'] = 'create'
+        post['r_0_0_sku'] = 'EXP1-BLK-001'
+        post['r_0_0_color_base_name'] = 'black'
+        post['r_0_0_color_img_id'] = str(self.swatch_grey.pk)
+        post['r_0_0_stock'] = '1e1000000'
+        with self.assertRaises(legacy.LegacyImportError) as ctx:
+            legacy.apply_legacy_batch(token, post, user=self.superuser)
+        err_text = ' '.join(ctx.exception.errors)
+        self.assertIn('库存', err_text)
+        self.assertIn('必须是整数', err_text)
+
+    def test_replace_images_and_skip_do_not_require_supplier_nosepad_or_swatch(self):
+        orig_supplier_id = self.jq_model.supplier_id
+        orig_nose_pad = self.jq_model.nose_pad
+        orig_color_img_id = self.jq_gry.color_img_id
+        orig_color_base = self.jq_gry.color_base_name
+        orig_color_display = self.jq_gry.color_display_name
+        orig_price = self.jq_gry.price
+        orig_stock = self.jq_gry.stock
+        orig_online = self.jq_gry.online
+
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        token, meta = legacy.stage_legacy_batch(JQ1015_LINK, user_id=self.superuser.pk, fetcher=fetcher)
+        # Default action is skip -> confirm page metadata marks model & row fields not required
+        self.assertFalse(meta['models'][0]['requires_model_fields'])
+        self.assertFalse(meta['models'][0]['rows'][0]['requires_row_fields'])
+
+        # Confirm page HTML for skip does not label swatch as 必选
+        self.client.force_login(self.superuser)
+        url = reverse('admin:Product_productinfo_import_legacy')
+        from unittest import mock
+        with mock.patch.object(legacy, 'download_legacy_image', side_effect=lambda p, **kw: fetcher(p)):
+            parse_res = self.client.post(url, {'step': 'parse', 'links_text': JQ1015_LINK})
+        self.assertEqual(parse_res.status_code, 200)
+        html = parse_res.content.decode('utf-8')
+        self.assertIn('（跳过时无需选择）', html)
+        self.assertIn('syncModelRequirements', html)
+
+        # replace_images succeeds with supplier, nose_pad, swatch, and colour fields all EMPTY
+        post = QueryDict(mutable=True)
+        post['m_0_supplier_id'] = ''
+        post['m_0_nose_pad'] = ''
+        post['r_0_0_action'] = 'replace_images'
+        post['r_0_0_target_instance_id'] = str(self.jq_gry.pk)
+        post['r_0_0_color_img_id'] = ''
+        post['r_0_0_color_base_name'] = ''
+        post['r_0_0_color_display_name'] = ''
+
+        batch, res = legacy.apply_legacy_batch(token, post, user=self.superuser)
+        self.assertEqual(res['summary']['skus_replace_images'], 1)
+        self.assertEqual(res['summary']['models_update'], 0)
+
+        self.jq_model.refresh_from_db()
+        self.jq_gry.refresh_from_db()
+        # Supplier, nose_pad, swatch, and all non-image fields remain completely unchanged
+        self.assertEqual(self.jq_model.supplier_id, orig_supplier_id)
+        self.assertEqual(self.jq_model.nose_pad, orig_nose_pad)
+        self.assertEqual(self.jq_gry.color_img_id, orig_color_img_id)
+        self.assertEqual(self.jq_gry.color_base_name, orig_color_base)
+        self.assertEqual(self.jq_gry.color_display_name, orig_color_display)
+        self.assertEqual(self.jq_gry.price, orig_price)
+        self.assertEqual(self.jq_gry.stock, orig_stock)
+        self.assertEqual(self.jq_gry.online, orig_online)
+        # Images WERE replaced
+        self.assertEqual(self.jq_gry.productImage.filter(image_type='carousel').count(), 4)
+        self.assertEqual(self.jq_gry.productImage.filter(image_type='tryon').count(), 1)
+        rollback_batch(batch, user=self.superuser)
+
+        # Contrasting check: update STILL requires supplier, nose_pad, and swatch
+        token2, _ = legacy.stage_legacy_batch(JQ1015_LINK, user_id=self.superuser.pk, fetcher=fetcher)
+        post_upd = post.copy()
+        post_upd['r_0_0_action'] = 'update'
+        with self.assertRaises(legacy.LegacyImportError) as ctx_upd:
+            legacy.apply_legacy_batch(token2, post_upd, user=self.superuser)
+        upd_err = ' '.join(ctx_upd.exception.errors)
+        self.assertIn('供应商', upd_err)
+        self.assertIn('鼻托', upd_err)
+        self.assertIn('色块', upd_err)
+
+        # Contrasting check: add_color STILL requires swatch
+        post_add = QueryDict(mutable=True)
+        post_add['r_0_0_action'] = 'add_color'
+        post_add['r_0_0_sku'] = 'JQ1015-BLU-099'
+        post_add['r_0_0_color_display_name'] = 'Sky Blue'
+        post_add['r_0_0_color_base_name'] = 'blue'
+        post_add['r_0_0_color_img_id'] = ''
+        with self.assertRaises(legacy.LegacyImportError) as ctx_add:
+            legacy.apply_legacy_batch(token2, post_add, user=self.superuser)
+        self.assertIn('色块', ' '.join(ctx_add.exception.errors))

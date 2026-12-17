@@ -18,7 +18,7 @@ Flow:
    creations and image replacements.
 """
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 import json
 import os
 from pathlib import Path
@@ -64,8 +64,10 @@ MAX_LEGACY_PRICE = Decimal('999.99')
 DOWNLOAD_TIMEOUT = 20
 DOWNLOAD_DEADLINE_SECONDS = 30.0
 BATCH_DOWNLOAD_DEADLINE_SECONDS = 180.0
+DOWNLOAD_READ_CHUNK_BYTES = 8192
 MODEL_MAX_LEN = ProductInfo._meta.get_field('model_number').max_length
 SKU_MAX_LEN = ProductInstance._meta.get_field('sku').max_length
+COLOR_DISPLAY_MAX_LEN = ProductInstance._meta.get_field('color_display_name').max_length
 
 # Allowlisted Pillow image formats -> canonical extension & MIME type.
 # Extensions and preview MIME types are ALWAYS derived from verified Pillow
@@ -292,9 +294,9 @@ def _parse_int(raw: str) -> Optional[int]:
     except ValueError:
         try:
             d = Decimal(s)
-            if d.is_finite() and abs(d) <= Decimal('1000000000') and d == int(d):
+            if d.is_finite() and d.copy_abs() <= Decimal('1000000000') and d == int(d):
                 return int(d)
-        except (InvalidOperation, ValueError, OverflowError):
+        except (DecimalException, ValueError, OverflowError):
             pass
     return None
 
@@ -305,7 +307,7 @@ def _parse_decimal(raw: str) -> Optional[Decimal]:
         return None
     try:
         d = Decimal(s)
-    except (InvalidOperation, ValueError):
+    except (DecimalException, ValueError, OverflowError):
         return None
     if not d.is_finite():
         return None
@@ -537,9 +539,10 @@ def build_legacy_image_url(raw_path: str) -> str:
     return CDN_UPLOADS_PREFIX + validate_legacy_image_path(raw_path)
 
 
-def _set_response_socket_timeout(resp, remaining: float) -> None:
+def _set_response_socket_timeout(resp, remaining: float, max_timeout: Optional[float] = None) -> None:
     """Clamp the underlying socket timeout to the remaining total deadline."""
-    timeout = max(0.05, float(remaining))
+    cap = min(float(remaining), float(max_timeout)) if max_timeout is not None else float(remaining)
+    timeout = max(0.01, cap)
     sock = None
     if hasattr(resp, 'settimeout') and callable(resp.settimeout):
         sock = resp
@@ -554,6 +557,14 @@ def _set_response_socket_timeout(resp, remaining: float) -> None:
             pass
 
 
+def _read_response_chunk(resp, size: int = DOWNLOAD_READ_CHUNK_BYTES) -> bytes:
+    """Perform a single bounded read so slow trickles return control for deadline checks."""
+    read1 = getattr(resp, 'read1', None)
+    if callable(read1):
+        return read1(size)
+    return resp.read(size)
+
+
 def download_legacy_image(
     raw_path: str,
     *,
@@ -565,12 +576,16 @@ def download_legacy_image(
     """Download an image strictly from https://cdn.leoptique.com/uploads/<path>.
 
     Rejects non-allowlisted paths, traversal, redirects, oversize payloads (>10 MB),
-    total download deadline exceedance (including blocking reads via per-read socket
-    timeout clamping), and HTTP errors.
+    total download deadline exceedance (including slow trickle responses via bounded
+    single-read operations and per-read socket timeout clamping), and HTTP errors.
     """
     url = build_legacy_image_url(raw_path)
     if not url.startswith(CDN_UPLOADS_PREFIX):
         raise ValueError(f'不允许的图片地址：{url}')
+
+    deadline_limit = float(deadline_seconds)
+    if deadline_limit <= 0:
+        raise ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}')
 
     req = urllib.request.Request(
         url,
@@ -579,8 +594,8 @@ def download_legacy_image(
     if opener is None:
         opener = urllib.request.build_opener(_NoRedirectHandler)
 
-    deadline = time.monotonic() + float(deadline_seconds)
-    eff_timeout = min(float(timeout), max(0.05, float(deadline_seconds)))
+    deadline = time.monotonic() + deadline_limit
+    eff_timeout = min(float(timeout), max(0.01, deadline_limit))
 
     try:
         with opener.open(req, timeout=eff_timeout) as resp:
@@ -596,27 +611,27 @@ def download_legacy_image(
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise ValueError(f'图片下载总耗时超时（>{deadline_seconds:.0f}s）：{raw_path}')
-                _set_response_socket_timeout(resp, remaining)
-                chunk = resp.read(65536)
+                    raise ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}')
+                _set_response_socket_timeout(resp, remaining, max_timeout=timeout)
+                chunk = _read_response_chunk(resp, DOWNLOAD_READ_CHUNK_BYTES)
+                if time.monotonic() > deadline:
+                    raise ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}')
                 if not chunk:
                     break
                 total += len(chunk)
                 if total > max_bytes:
                     raise ValueError(f'图片超过大小上限（{max_bytes // (1024 * 1024)} MB）：{raw_path}')
-                if time.monotonic() > deadline:
-                    raise ValueError(f'图片下载总耗时超时（>{deadline_seconds:.0f}s）：{raw_path}')
                 chunks.append(chunk)
             return b''.join(chunks)
     except (TimeoutError, socket.timeout) as exc:
-        raise ValueError(f'图片下载总耗时超时（>{deadline_seconds:.0f}s）：{raw_path}') from exc
+        raise ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}') from exc
     except urllib.error.HTTPError as exc:
         if 300 <= exc.code < 400:
             raise ValueError(f'图片下载禁止跳转（HTTP {exc.code}）：{raw_path}') from exc
         raise ValueError(f'图片下载失败（HTTP {exc.code}）：{raw_path}') from exc
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-            raise ValueError(f'图片下载总耗时超时（>{deadline_seconds:.0f}s）：{raw_path}') from exc
+            raise ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}') from exc
         raise ValueError(f'图片下载失败（网络错误）：{raw_path} ({exc.reason})') from exc
 
 
@@ -917,6 +932,10 @@ def stage_legacy_batch(
                 row_errors = []
 
                 color_display = extract_color_display_name(row['sku_name'], raw_code)
+                if len(color_display) > COLOR_DISPLAY_MAX_LEN:
+                    row_warnings.append(
+                        f'颜色英文名超过 {COLOR_DISPLAY_MAX_LEN} 字符（当前 {len(color_display)} 字符），导入前请缩短'
+                    )
                 norm_cd = _norm_key(color_display)
 
                 # In-batch duplicate detection
@@ -1003,7 +1022,7 @@ def stage_legacy_batch(
                     elif row_sale_price > raw_discount:
                         try:
                             discount_suggestion = str((row_sale_price - raw_discount).quantize(Decimal('0.01')))
-                        except (InvalidOperation, ValueError, OverflowError):
+                        except (DecimalException, ValueError, OverflowError):
                             row_warnings.append(
                                 f'旧站减价 sku_discount={row["sku_discount"]} 无法计算参考折后价（未导入，请确认）'
                             )
@@ -1028,7 +1047,7 @@ def stage_legacy_batch(
                 for c_idx, rel_path in enumerate(carousel_paths):
                     remaining_batch = batch_deadline - time.monotonic()
                     if remaining_batch <= 0:
-                        raise LegacyImportError([f'本次批量下载图片总耗时超过上限（{batch_deadline_seconds:.0f}s），请分批导入'])
+                        raise LegacyImportError([f'本次批量下载图片总耗时超过上限（{batch_deadline_seconds:g}s），请分批导入'])
                     try:
                         if getattr(fetch_fn, '_accepts_deadline', False) is True:
                             img_bytes = fetch_fn(
@@ -1037,6 +1056,8 @@ def stage_legacy_batch(
                             )
                         else:
                             img_bytes = fetch_fn(rel_path)
+                        if time.monotonic() >= batch_deadline:
+                            raise LegacyImportError([f'本次批量下载图片总耗时超过上限（{batch_deadline_seconds:g}s），请分批导入'])
                         if len(img_bytes) > MAX_IMAGE_BYTES:
                             raise ValueError(f'图片超过单张上限（{MAX_IMAGE_BYTES // (1024 * 1024)} MB）')
                         if total_staged_bytes + len(img_bytes) > max_batch_bytes:
@@ -1064,13 +1085,15 @@ def stage_legacy_batch(
                     except LegacyImportError:
                         raise
                     except Exception as exc:  # noqa: BLE001
+                        if time.monotonic() >= batch_deadline:
+                            raise LegacyImportError([f'本次批量下载图片总耗时超过上限（{batch_deadline_seconds:g}s），请分批导入']) from exc
                         row_errors.append(f'轮播图 #{c_idx + 1}（{rel_path}）下载/校验失败：{exc}')
 
                 staged_tryon = None
                 if row['try_path']:
                     remaining_batch = batch_deadline - time.monotonic()
                     if remaining_batch <= 0:
-                        raise LegacyImportError([f'本次批量下载图片总耗时超过上限（{batch_deadline_seconds:.0f}s），请分批导入'])
+                        raise LegacyImportError([f'本次批量下载图片总耗时超过上限（{batch_deadline_seconds:g}s），请分批导入'])
                     try:
                         if getattr(fetch_fn, '_accepts_deadline', False) is True:
                             t_bytes = fetch_fn(
@@ -1079,6 +1102,8 @@ def stage_legacy_batch(
                             )
                         else:
                             t_bytes = fetch_fn(row['try_path'])
+                        if time.monotonic() >= batch_deadline:
+                            raise LegacyImportError([f'本次批量下载图片总耗时超过上限（{batch_deadline_seconds:g}s），请分批导入'])
                         if len(t_bytes) > MAX_IMAGE_BYTES:
                             raise ValueError(f'试戴图超过单张上限（{MAX_IMAGE_BYTES // (1024 * 1024)} MB）')
                         if total_staged_bytes + len(t_bytes) > max_batch_bytes:
@@ -1107,6 +1132,8 @@ def stage_legacy_batch(
                     except LegacyImportError:
                         raise
                     except Exception as exc:  # noqa: BLE001
+                        if time.monotonic() >= batch_deadline:
+                            raise LegacyImportError([f'本次批量下载图片总耗时超过上限（{batch_deadline_seconds:g}s），请分批导入']) from exc
                         row_errors.append(f'试戴图（{row["try_path"]}）下载/校验失败：{exc}')
 
                 # Preserve existing reduced_price on matched SKUs unless explicitly changed
@@ -1132,6 +1159,7 @@ def stage_legacy_batch(
                     'matched_reduced_price': str(matched_inst.reduced_price) if matched_inst else '',
                     'matched_stock': matched_inst.stock if matched_inst else None,
                     'action': default_action,
+                    'requires_row_fields': default_action in ('create', 'add_color', 'update'),
                     'sku': suggested_sku,
                     'color_display_name': color_display,
                     'color_base_name': color_base,
@@ -1208,6 +1236,7 @@ def stage_legacy_batch(
                 'shape_unknown': shape_unknown,
                 'warnings': model_warnings,
                 'errors': model_errors,
+                'requires_model_fields': any(r['action'] in ('create', 'update') for r in sku_entries),
                 'rows': sku_entries,
             })
 
@@ -1411,6 +1440,7 @@ def _refresh_preview_targets(merged: dict, locked_instances_by_product: Dict[int
                 for _, inst in sorted(inst_map.items(), key=lambda kv: kv[0])
             ]
         for r in m.get('rows', []):
+            r['requires_row_fields'] = r.get('action') in ('create', 'add_color', 'update')
             tid = r.get('matched_instance_id')
             selected = inst_map.get(tid) if tid else None
             if selected is not None:
@@ -1435,6 +1465,9 @@ def _refresh_preview_targets(merged: dict, locked_instances_by_product: Dict[int
                 r['matched_price'] = ''
                 r['matched_reduced_price'] = ''
                 r['matched_stock'] = None
+        m['requires_model_fields'] = any(
+            r.get('action') in ('create', 'update') for r in m.get('rows', [])
+        )
 
 
 def _validate_int_field(val, label, errors, *, min_val=0, max_val=999) -> Optional[int]:
@@ -1458,7 +1491,7 @@ def _validate_decimal_field(val, label, errors, *, min_val=Decimal('0'), max_val
         return None
     try:
         return parsed.quantize(Decimal('0.01'))
-    except (InvalidOperation, ValueError):
+    except (DecimalException, ValueError, OverflowError):
         errors.append(f'{label} 数值无效')
         return None
 
@@ -1788,8 +1821,13 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
 
                             if r['color_base_name'] not in VALID_COLOR_BASES:
                                 errors.append(f'{r_label}：必须选择基础色')
-                            if not r['color_display_name']:
+                            color_display = (r.get('color_display_name') or '').strip()
+                            if not color_display:
                                 errors.append(f'{r_label}：颜色英文名不能为空')
+                            elif len(color_display) > COLOR_DISPLAY_MAX_LEN:
+                                errors.append(
+                                    f'{r_label}：颜色英文名长度（{len(color_display)}）超过 {COLOR_DISPLAY_MAX_LEN} 字符，请缩短'
+                                )
 
                             swatch_raw = str(r.get('color_img_id', '') or '').strip()
                             swatch = valid_swatches.get(swatch_raw) if swatch_raw else None
@@ -1803,7 +1841,7 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
                                 'row': r,
                                 'target_instance': target_inst,
                                 'values': {
-                                    'color_display_name': r['color_display_name'][:100],
+                                    'color_display_name': color_display,
                                     'color_base_name': r['color_base_name'],
                                     'color_img_id': swatch.pk if swatch else None,
                                     'price': r_price,
@@ -1831,8 +1869,13 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
 
                         if r['color_base_name'] not in VALID_COLOR_BASES:
                             errors.append(f'{r_label}：必须选择基础色')
-                        if not r['color_display_name']:
+                        color_display = (r.get('color_display_name') or '').strip()
+                        if not color_display:
                             errors.append(f'{r_label}：颜色英文名不能为空')
+                        elif len(color_display) > COLOR_DISPLAY_MAX_LEN:
+                            errors.append(
+                                f'{r_label}：颜色英文名长度（{len(color_display)}）超过 {COLOR_DISPLAY_MAX_LEN} 字符，请缩短'
+                            )
 
                         stock = _validate_int_field(r['stock'], f'{r_label} 库存', errors, min_val=0, max_val=100)
                         r_price = _validate_decimal_field(r['price'], f'{r_label} 售价', errors, min_val=Decimal('0.01'))
@@ -1852,7 +1895,7 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
                             'row': r,
                             'values': {
                                 'sku': sku,
-                                'color_display_name': r['color_display_name'][:100],
+                                'color_display_name': color_display,
                                 'color_base_name': r['color_base_name'],
                                 'color_img': swatch,
                                 'price': r_price,
@@ -1909,7 +1952,7 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
                 for pr in mutated_rows:
                     r = pr['row']
                     r_label = f'第 {r["line_no"]} 行（{r["sku_name"] or r["sku"]}）'
-                    cname = (r.get('color_display_name') or '').strip()
+                    cname = pr['values']['color_display_name']
                     if not cname:
                         continue
                     ck = _norm_key(cname)
@@ -1933,7 +1976,7 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
                 for pr in created_rows:
                     r = pr['row']
                     r_label = f'第 {r["line_no"]} 行（{r["sku_name"] or r["sku"]}）'
-                    cname = (r.get('color_display_name') or '').strip()
+                    cname = pr['values']['color_display_name']
                     if not cname:
                         continue
                     ck = _norm_key(cname)

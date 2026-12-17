@@ -107,7 +107,7 @@
     <input type="hidden" name="payload_json" id="id_legacy_payload_json" value="">
 
     {% for m in preview.models %}
-    <div class="lg-card">
+    <div class="lg-card" data-model-key="{{ m.model_key }}">
       <h3 style="margin-top:0;">
         型号组：{{ m.raw_sku_code }}
         {% if m.existing_product_id %}
@@ -128,6 +128,10 @@
       </div>
       {% endif %}
 
+      <div class="lg-box lg-info lg-model-optional-hint" data-model-key="{{ m.model_key }}" style="margin:8px 0; padding:6px 10px; font-size:12px;{% if m.requires_model_fields %} display:none;{% endif %}">
+        当前型号未选择“新建型号”或“更新资料”，供应商、鼻托等型号级字段不会被修改，无需填写。
+      </div>
+
       <div class="lg-grid">
         <div class="lg-field">
           <label>新型号编号 model_number（≤20字）</label>
@@ -140,7 +144,7 @@
           <div class="lg-old">{% if m.existing_product_id %}已有型号保留原款名{% else %}新型号默认保留旧名，可改{% endif %}</div>
         </div>
         <div class="lg-field">
-          <label>商品分类 category *</label>
+          <label>商品分类 category <span class="lg-req lg-model-req"{% if not m.requires_model_fields %} style="display:none;"{% endif %}>*</span></label>
           <select name="m_{{ m.model_key }}_category">
             <option value="">-- 请选择 --</option>
             {% for val, label in category_choices %}
@@ -150,7 +154,7 @@
           <div class="lg-old">旧 c_id：{{ m.c_id_label }}</div>
         </div>
         <div class="lg-field">
-          <label>供应商 supplier *</label>
+          <label>供应商 supplier <span class="lg-req lg-model-req"{% if not m.requires_model_fields %} style="display:none;"{% endif %}>*</span></label>
           <select name="m_{{ m.model_key }}_supplier_id">
             <option value="">-- 请选择新站供应商 --</option>
             {% for s in suppliers %}
@@ -160,7 +164,7 @@
           <div class="lg-old">旧 p_id：{{ m.p_id_raw|default:"空" }}</div>
         </div>
         <div class="lg-field">
-          <label>销售价 USD price *</label>
+          <label>销售价 USD price <span class="lg-req lg-model-req"{% if not m.requires_model_fields %} style="display:none;"{% endif %}>*</span></label>
           <input type="text" name="m_{{ m.model_key }}_price" value="{{ m.price }}">
           <div class="lg-old">旧 sku_sale_price：{{ m.price }}</div>
         </div>
@@ -170,7 +174,7 @@
           <div class="lg-old">旧 original_price → rmb_price：{{ m.rmb_price }}</div>
         </div>
         <div class="lg-field">
-          <label>尺码 letter_size *</label>
+          <label>尺码 letter_size <span class="lg-req lg-model-req"{% if not m.requires_model_fields %} style="display:none;"{% endif %}>*</span></label>
           <select name="m_{{ m.model_key }}_letter_size">
             <option value="">-- 请选择 --</option>
             {% for val, label in letter_size_choices %}
@@ -180,7 +184,7 @@
           <div class="lg-old">旧 size：{{ m.letter_size_raw|default:"空" }}</div>
         </div>
         <div class="lg-field">
-          <label>性别 gender *</label>
+          <label>性别 gender <span class="lg-req lg-model-req"{% if not m.requires_model_fields %} style="display:none;"{% endif %}>*</span></label>
           <select name="m_{{ m.model_key }}_gender">
             <option value="">-- 请选择 --</option>
             {% for val, label in gender_choices %}
@@ -190,7 +194,7 @@
           <div class="lg-old">旧 gender：{{ m.gender_raw }}</div>
         </div>
         <div class="lg-field">
-          <label>鼻托类型 nose_pad *</label>
+          <label>鼻托类型 nose_pad <span class="lg-req lg-model-req"{% if not m.requires_model_fields %} style="display:none;"{% endif %}>*</span></label>
           <select name="m_{{ m.model_key }}_nose_pad">
             <option value="">-- 请选择 --</option>
             {% for val, label in nosepad_choices %}
@@ -200,7 +204,7 @@
           <div class="lg-old">旧 nosepad_type：{{ m.nose_pad_raw }}</div>
         </div>
         <div class="lg-field">
-          <label>框型 frame_style *</label>
+          <label>框型 frame_style <span class="lg-req lg-model-req"{% if not m.requires_model_fields %} style="display:none;"{% endif %}>*</span></label>
           <select name="m_{{ m.model_key }}_frame_style">
             <option value="">-- 请选择 --</option>
             {% for val, label in frame_style_choices %}
@@ -279,7 +283,7 @@
 
       <h4 style="margin:14px 0 6px;">颜色 / SKU（{{ m.rows|length }} 条链接）</h4>
       {% for r in m.rows %}
-      <div class="lg-row">
+      <div class="lg-row" data-model-key="{{ m.model_key }}" data-row-key="{{ r.row_key }}">
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
           <div>
             <strong>第 {{ r.line_no }} 行：{{ r.sku_name }}</strong>
@@ -292,7 +296,7 @@
           </div>
           <div>
             <label style="font-weight:600; font-size:12px;">本行操作：</label>
-            <select name="r_{{ r.row_key }}_action" style="font-size:12px; padding:4px;">
+            <select name="r_{{ r.row_key }}_action" class="lg-action-select" data-model-key="{{ m.model_key }}" data-row-key="{{ r.row_key }}" style="font-size:12px; padding:4px;">
               {% if m.existing_product_id %}
                 <option value="skip" {% if r.action == "skip" %}selected{% endif %}>跳过（不修改）</option>
                 {% if r.matched_instance_id or m.existing_skus %}
@@ -331,6 +335,10 @@
         </div>
         {% endif %}
 
+        <div class="lg-box lg-info lg-row-optional-hint" data-row-key="{{ r.row_key }}" style="margin:6px 0; padding:6px 10px; font-size:12px;{% if r.requires_row_fields %} display:none;{% endif %}">
+          {% if r.action == "replace_images" %}当前操作为“只换图片”，仅替换轮播图和试戴图；供应商、鼻托、色块、颜色名、价格与库存均无需填写且保持不变。{% else %}当前操作为“跳过”，本行不会写入数据库，所有字段均无需填写。{% endif %}
+        </div>
+
         <div class="lg-grid">
           <div class="lg-field">
             <label>新 SKU（≤20字）</label>
@@ -341,7 +349,7 @@
             <input type="text" name="r_{{ r.row_key }}_color_display_name" value="{{ r.color_display_name }}" maxlength="100">
           </div>
           <div class="lg-field">
-            <label>基础色 color_base_name *</label>
+            <label>基础色 color_base_name <span class="lg-req lg-row-req"{% if not r.requires_row_fields %} style="display:none;"{% endif %}>*</span></label>
             <select name="r_{{ r.row_key }}_color_base_name">
               <option value="">-- 请选择基础色 --</option>
               {% for val, label in color_base_choices %}
@@ -370,7 +378,7 @@
         </div>
 
         <div class="lg-field" style="margin-top:6px;">
-          <label>色块 color_img *（必选，旧 color_id={{ r.color_id_legacy|default:"空" }}，请从新站色块选择）</label>
+          <label>色块 color_img <span class="lg-req lg-row-req"{% if not r.requires_row_fields %} style="display:none;"{% endif %}>*</span><span class="lg-swatch-hint" data-legacy-color="{{ r.color_id_legacy|default:'空' }}">{% if r.requires_row_fields %}（必选，旧 color_id={{ r.color_id_legacy|default:"空" }}，请从新站色块选择）{% elif r.action == "replace_images" %}（只换图片时无需选择，保持原色块不变）{% else %}（跳过时无需选择）{% endif %}</span></label>
           <div class="lg-swatch-list">
             {% for ci in color_imgs %}
             <label class="lg-swatch-opt">
@@ -457,6 +465,70 @@
       selects[i].addEventListener('change', function (ev) {
         syncTargetRow(ev.target, true);
       });
+    }
+
+    // Sync required markers and optional hints when row actions change
+    function syncModelRequirements(card) {
+      var actionSelects = card.querySelectorAll('select.lg-action-select');
+      var modelNeedsFields = false;
+      for (var i = 0; i < actionSelects.length; i++) {
+        var sel = actionSelects[i];
+        var act = sel.value;
+        var rowNeedsFields = (act === 'create' || act === 'add_color' || act === 'update');
+        if (act === 'create' || act === 'update') {
+          modelNeedsFields = true;
+        }
+        var rowEl = sel.closest('.lg-row');
+        if (rowEl) {
+          var rowReqs = rowEl.querySelectorAll('.lg-row-req');
+          for (var j = 0; j < rowReqs.length; j++) {
+            rowReqs[j].style.display = rowNeedsFields ? '' : 'none';
+          }
+          var swatchHint = rowEl.querySelector('.lg-swatch-hint');
+          if (swatchHint) {
+            var legacyColor = swatchHint.getAttribute('data-legacy-color') || '空';
+            if (rowNeedsFields) {
+              swatchHint.textContent = '（必选，旧 color_id=' + legacyColor + '，请从新站色块选择）';
+            } else if (act === 'replace_images') {
+              swatchHint.textContent = '（只换图片时无需选择，保持原色块不变）';
+            } else {
+              swatchHint.textContent = '（跳过时无需选择）';
+            }
+          }
+          var rowHint = rowEl.querySelector('.lg-row-optional-hint');
+          if (rowHint) {
+            if (rowNeedsFields) {
+              rowHint.style.display = 'none';
+            } else {
+              rowHint.textContent = act === 'replace_images'
+                ? '当前操作为“只换图片”，仅替换轮播图和试戴图；供应商、鼻托、色块、颜色名、价格与库存均无需填写且保持不变。'
+                : '当前操作为“跳过”，本行不会写入数据库，所有字段均无需填写。';
+              rowHint.style.display = '';
+            }
+          }
+        }
+      }
+      var modelReqs = card.querySelectorAll('.lg-model-req');
+      for (var m = 0; m < modelReqs.length; m++) {
+        modelReqs[m].style.display = modelNeedsFields ? '' : 'none';
+      }
+      var modelHint = card.querySelector('.lg-model-optional-hint');
+      if (modelHint) {
+        modelHint.style.display = modelNeedsFields ? 'none' : '';
+      }
+    }
+
+    var modelCards = form.querySelectorAll('.lg-card[data-model-key]');
+    for (var c = 0; c < modelCards.length; c++) {
+      (function (card) {
+        syncModelRequirements(card);
+        var actSels = card.querySelectorAll('select.lg-action-select');
+        for (var a = 0; a < actSels.length; a++) {
+          actSels[a].addEventListener('change', function () {
+            syncModelRequirements(card);
+          });
+        }
+      })(modelCards[c]);
     }
 
     // Track explicit admin edits to reduced_price so untouched discounts preserve locked DB values
