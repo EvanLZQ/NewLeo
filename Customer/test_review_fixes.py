@@ -147,13 +147,16 @@ class CouponBasketTests(TestCase):
 
     def test_preview_describes_only_the_pairs_that_can_be_bought(self):
         ProductInstance.objects.filter(sku='RF-C2').update(online=False)
-        with mock.patch('Order.views._preview_coupon_discount', return_value=Decimal('1')) as prev, \
-                mock.patch('Order.views._total_coupon_saving', return_value=(Decimal('1'), None)) as tot, \
+        # The coupon decision (item + shipping saving, incl. the preview of the
+        # item discount) now lives in _total_coupon_saving, reached through the
+        # shared _coupon_quote; both it and the minimum see the same basket.
+        with mock.patch('Order.views._total_coupon_saving',
+                        return_value=(Decimal('1'), Decimal('1'))) as tot, \
                 mock.patch('Order.views._coupon_min_order_error', return_value=None) as mn:
             res = self.c.post('/api/order/validate_coupon',
                               {'code': 'FLAT10', 'complete_set_ids': self.ids}, format='json')
         self.assertEqual(res.status_code, 200, res.content)
-        for fn, pos in ((prev, 2), (tot, 2), (mn, 1)):
+        for fn, pos in ((tot, 2), (mn, 1)):
             self.assertEqual([cs.id for cs in fn.call_args[0][pos]], [self.ids[0]])
 
 
