@@ -1358,3 +1358,53 @@ class CartTests(_Imported):
         self.assertEqual(res_leg_to_nonrx.data["sub_total"], "24.95")
         self.assertEqual(res_leg_to_nonrx.data["coatings"], [])
         self.assertEqual(list(CompleteSet.objects.get(pk=legacy_id).coatings.all()), [])
+
+    def test_equal_price_coating_replacement_preserves_subtotal(self):
+        """Replacing one coating with a different equal-price coating must not
+        leave the intermediate post_remove subtotal persisted in the DB."""
+        from decimal import Decimal
+        from Order.models import CompleteSet
+        from lens_workflow.models import LensCoating, LensFunctionPath, LensType
+
+        svd = LensType.objects.create(code="EQ_SVD", label="Single Vision", is_prescription_required=False)
+        clear_fp = LensFunctionPath.objects.create(lens_type=svd, function_code="CLEAR", function_label="Clear")
+        coat_a, _ = LensCoating.objects.get_or_create(
+            code="eq_coat_a", defaults={"label": "Coating A", "price": Decimal("15.00")},
+        )
+        coat_b, _ = LensCoating.objects.get_or_create(
+            code="eq_coat_b", defaults={"label": "Coating B", "price": Decimal("15.00")},
+        )
+
+        created = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": self.frame.sku},
+                "lens_type": svd.id,
+                "function_path": clear_fp.id,
+                "coatings": [coat_a.id],
+            },
+            format="json",
+        )
+        self.assertEqual(created.status_code, 201, created.content)
+        cs_id = created.data["id"]
+        expected_total = Decimal(str(self.frame.price)) + Decimal("15.00")
+        self.assertEqual(Decimal(created.data["sub_total"]), expected_total)
+        self.assertEqual(CompleteSet.objects.get(pk=cs_id).sub_total, expected_total)
+
+        # Equal-price coating replacement via PATCH
+        patched = self.c.patch(
+            f"/api/order/updatecompleteset/{cs_id}",
+            {"coatings": [coat_b.id]},
+            format="json",
+        )
+        self.assertEqual(patched.status_code, 200, patched.content)
+        self.assertEqual(patched.data["coatings"], [coat_b.label])
+        self.assertEqual(Decimal(patched.data["sub_total"]), expected_total)
+        refreshed = CompleteSet.objects.get(pk=cs_id)
+        self.assertEqual(list(refreshed.coatings.values_list("id", flat=True)), [coat_b.id])
+        self.assertEqual(refreshed.sub_total, expected_total)
+
+        # Equal-price coating replacement via direct ORM .set()
+        refreshed.coatings.set([coat_a])
+        self.assertEqual(refreshed.sub_total, expected_total)
+        self.assertEqual(CompleteSet.objects.get(pk=cs_id).sub_total, expected_total)
