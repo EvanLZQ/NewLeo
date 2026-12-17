@@ -206,13 +206,18 @@ def attach_for_account(user, complete_set_ids, request=None, require_owned=False
     else's) are refused. ``recover_cart_id`` is the guest cart being merged:
     the pending order the checkout tied to that cart (``guest_cart_ref``,
     written in the order's own transaction) is the session's own order even
-    when the session has not learned its id yet. Read after the pair locks.
+    when the session has not learned its id yet. Those order rows are locked
+    before the pair rows (the cleanup's order).
     """
     from .models import CompleteSet
     ids = sorted({int(i) for i in complete_set_ids})
     if not ids:
         return []
-    list(CompleteSet.objects.select_for_update().filter(pk__in=ids).order_by('pk').values_list('pk', flat=True))
+    # Lock order: order rows FIRST, then pair rows (each in pk order). The
+    # checkout cleanup (_cancel_orders) takes them the same way; taking the
+    # pairs first here deadlocked against it. Which orders are recoverable
+    # does not depend on the pairs, so reading them first loses nothing; pair
+    # ownership is still judged below, after the pair locks.
     recoverable = set()
     if recover_order_id is not None or recover_cart_id is not None:
         from .models import OrderInfo
@@ -223,7 +228,8 @@ def attach_for_account(user, complete_set_ids, request=None, require_owned=False
             own |= Q(guest_cart_ref=recover_cart_id)
         recoverable = set(OrderInfo.objects.select_for_update().filter(
             own, customer__isnull=True, payment_status='UNPAID')
-            .exclude(order_status='CANCELED').values_list('pk', flat=True))
+            .exclude(order_status='CANCELED').order_by('pk').values_list('pk', flat=True))
+    list(CompleteSet.objects.select_for_update().filter(pk__in=ids).order_by('pk').values_list('pk', flat=True))
     rows = list(CompleteSet.objects.filter(pk__in=ids).values(
         'pk', 'created_by_id', 'order_id', 'order__customer_id'))
     allowed_by_request = None

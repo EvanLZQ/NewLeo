@@ -6,6 +6,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django.shortcuts import redirect
 from rest_framework.response import Response
@@ -1333,15 +1334,21 @@ def cancelPendingOrder(request, order_id):
     in the customer's order history. Used when the user goes back from the
     Payment step.
     """
-    try:
-        order = OrderInfo.objects.get(
-            pk=order_id, payment_status='UNPAID', customer=request.user)
-    except OrderInfo.DoesNotExist:
+    # The account's own order, or a guest order whose pair the sign-in merge
+    # recovered for this account (the pair is stamped created_by=this user by
+    # the exclusive claim; the order itself stays customer-less). Without the
+    # second case such a hold could be released by nobody once the session
+    # lost its pending-order id.
+    order = OrderInfo.objects.filter(
+        Q(customer=request.user)
+        | Q(customer__isnull=True, completeset__created_by=request.user),
+        pk=order_id, payment_status='UNPAID').distinct().first()
+    if order is None:
         return Response({'error': 'Pending order not found'}, status=status.HTTP_404_NOT_FOUND)
 
     # Never cancel an order whose PayPal payment may be real (P0-1).
     if _cancel_orders(OrderInfo.objects.filter(pk=order.pk),
-                      allowed_customers={request.user.pk}):
+                      allowed_customers={request.user.pk, None}):
         return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
 
     return Response(status=status.HTTP_204_NO_CONTENT)
