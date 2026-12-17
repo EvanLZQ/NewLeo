@@ -236,3 +236,46 @@ class BogoListingFilterAndSerializerTests(TestCase):
         self.assertEqual(r2.status_code, 200)
         self.assertEqual(r2.data['total_count'], 7)
         self.assertLessEqual(len(ctx2), len(ctx1) + 1)
+
+    def test_alternate_slug_bogo_promotion_aligns_listing_and_serializer(self):
+        alt_bogo = ProductPromotion.objects.create(
+            slug='alt-bogo-promo',
+            name='Alternate 1+1',
+            code='ALTBOGO',
+            promo_type='1+1',
+            is_active=True,
+        )
+        self._create_product('OPT-ALT-BOGO', ProductInfo.CATEGORY_OPTICAL, [alt_bogo])
+        self._create_product('SUN-ALT-BOGO', ProductInfo.CATEGORY_SUNGLASSES, [alt_bogo])
+        self._create_product('SUN-ALT-BOTH', ProductInfo.CATEGORY_SUNGLASSES, [alt_bogo, self.other])
+        self._create_product('CLIP-ALT-BOGO', ProductInfo.CATEGORY_CLIPON, [alt_bogo])
+
+        # Alternate-slug 1+1 listing matches optical only (matches serializer stripping)
+        alt_data = self._filter({'Promotion': ['alt-bogo-promo']})
+        self.assertEqual(alt_data['total_count'], 1)
+        self.assertEqual([r['model_number'] for r in alt_data['results']], ['OPT-ALT-BOGO'])
+
+        # Combined canonical + alternate 1+1 stays optical-only
+        both_bogo = self._filter({'Promotion': ['buy_one_get_one_free', 'alt-bogo-promo']})
+        self.assertEqual(
+            {r['model_number'] for r in both_bogo['results']},
+            {'OPT-BOGO', 'OPT-BOGO-2', 'OPT-ALT-BOGO'},
+        )
+
+        # Non-1+1 promotion on the same excluded SKU is NOT hidden by the attached 1+1 promo
+        other_data = self._filter({'Promotion': ['summer-sale']})
+        self.assertIn('SUN-ALT-BOTH', {r['model_number'] for r in other_data['results']})
+
+        # Serializer keeps alternate 1+1 on optical, strips on sunglasses/clip-on, preserves summer-sale
+        all_data = self._filter({'Category': ['optical', 'sunglasses', 'clipon']}, number=50)
+        by_model = {r['model_number']: r for r in all_data['results']}
+        self.assertEqual(
+            [p['slug'] for p in by_model['OPT-ALT-BOGO']['productInstance'][0]['productPromotion']],
+            ['alt-bogo-promo'],
+        )
+        self.assertEqual(by_model['SUN-ALT-BOGO']['productInstance'][0]['productPromotion'], [])
+        self.assertEqual(by_model['CLIP-ALT-BOGO']['productInstance'][0]['productPromotion'], [])
+        self.assertEqual(
+            [p['slug'] for p in by_model['SUN-ALT-BOTH']['productInstance'][0]['productPromotion']],
+            ['summer-sale'],
+        )

@@ -5,9 +5,9 @@ canonical active 1+1 BOGO promotion qualify. Sunglasses and clip-on frames
 are excluded from both the qualifying and the discounted (free) slots, even
 if staff manually attach the BOGO promotion in admin.
 """
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 
-from .models import ProductInfo
+from .models import ProductInfo, ProductPromotion
 
 BOGO_SLUG = 'buy_one_get_one_free'
 BOGO_TYPE = '1+1'
@@ -80,3 +80,46 @@ def bogo_listing_q():
         productInstance__productPromotion__is_active=True,
         productInstance__productPromotion__promo_type=BOGO_TYPE,
     )
+
+
+def promotion_listing_q(promo_slugs):
+    """Q predicate for ProductInfo listing queries filtered by Promotion slugs.
+
+    Aligns listing visibility with ProductInstanceSerializer:
+    - Canonical BOGO_SLUG uses bogo_listing_q() (optical + active 1+1).
+    - Non-canonical slugs with promo_type == '1+1' match optical products only,
+      matching is_bogo_promotion_record() which strips 1+1 rows on excluded
+      categories during serialization.
+    - Non-1+1 active promotions match any category with an online SKU carrying
+      that promotion (per-promotion Exists so an unrelated 1+1 promo on the
+      same excluded product never hides a valid non-BOGO promo).
+    """
+    slugs = [promo_slugs] if isinstance(promo_slugs, str) else list(promo_slugs)
+    if not slugs:
+        return None
+    other_slugs = [s for s in slugs if s != BOGO_SLUG]
+    promo_q = None
+    if BOGO_SLUG in slugs:
+        promo_q = bogo_listing_q()
+    if other_slugs:
+        optical_other_q = Q(
+            category__in=(ProductInfo.CATEGORY_OPTICAL, ''),
+        ) & Q(Exists(
+            ProductPromotion.objects.filter(
+                productInstance__product_id=OuterRef('pk'),
+                productInstance__online=True,
+                slug__in=other_slugs,
+                is_active=True,
+            )
+        ))
+        non_bogo_other_q = Q(Exists(
+            ProductPromotion.objects.filter(
+                productInstance__product_id=OuterRef('pk'),
+                productInstance__online=True,
+                slug__in=other_slugs,
+                is_active=True,
+            ).exclude(promo_type=BOGO_TYPE)
+        ))
+        other_q = optical_other_q | non_bogo_other_q
+        promo_q = other_q if promo_q is None else (promo_q | other_q)
+    return promo_q
