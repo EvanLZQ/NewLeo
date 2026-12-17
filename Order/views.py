@@ -739,6 +739,15 @@ def updateCompleteSet(request, set_id):
         reason = frame_block_reason(target) if target else None
         if reason:
             return Response(frame_unavailable_body(target, reason), status=status.HTTP_409_CONFLICT)
+    # #5: a saved-for-later pair whose frame cannot be sold does not go back
+    # into the active cart (the UI disables "Move to cart"; this is the rule).
+    wants_active = request.data.get('saved_for_later') in (False, 'false', 'False', 0, '0') \
+        if hasattr(request.data, 'get') and 'saved_for_later' in request.data else False
+    if wants_active and complete_set.saved_for_later:
+        from Product.availability import frame_block_reason, frame_unavailable_body
+        reason = frame_block_reason(complete_set.frame)
+        if reason:
+            return Response(frame_unavailable_body(complete_set.frame, reason), status=status.HTTP_409_CONFLICT)
     serializer = CompleteSetSerializer(
         instance=complete_set, data=request.data, partial=True, context={'request': request}
     )
@@ -834,9 +843,15 @@ def validateCoupon(request):
             status=status.HTTP_403_FORBIDDEN,
         )
 
-    complete_sets = list(CompleteSet.objects.filter(
+    from Product.availability import cart_item_blocked
+    # #C18: ONE basket for every number below. A pair that cannot be bought
+    # (lens not offered, frame offline / sold out) is not part of it, so the
+    # minimum order, the coupon, the shipping pair count and the BOGO
+    # comparison all describe the same set of pairs.
+    complete_sets = [cs for cs in CompleteSet.objects.filter(
         id__in=complete_set_ids, saved_for_later=False, order__isnull=True,
-    ).select_related('frame').prefetch_related('frame__productPromotion'))
+    ).select_related('frame').prefetch_related('frame__productPromotion')
+        if not cart_item_blocked(cs)]
     min_error = _coupon_min_order_error(coupon, complete_sets)
     if min_error:
         return min_error
@@ -844,10 +859,8 @@ def validateCoupon(request):
     shipping_method = request.data.get('shipping_method') or ''
     pair_count = len(complete_sets) if (country and shipping_method) else None
     coupon_discount = _preview_coupon_discount(coupon, customer, complete_sets)
-    from Product.availability import cart_item_blocked
-    bogo_sets = [cs for cs in complete_sets if not cart_item_blocked(cs)]
-    bogo = bogo_discount_for_sets(bogo_sets)
-    bogo_ids = bogo_free_item_ids(bogo_sets)
+    bogo = bogo_discount_for_sets(complete_sets)
+    bogo_ids = bogo_free_item_ids(complete_sets)
     total_coupon, _ = _total_coupon_saving(
         coupon, customer, complete_sets,
         country or None, shipping_method or None, pair_count,
@@ -1281,15 +1294,25 @@ def guestCart(request):
         # Only an item this session created (or already holds) and that is not
         # on an order. Anything else is silently ignored, exactly like a
         # missing id, so another shopper's item can't be pulled in by id.
-        if cs_id and CompleteSet.objects.filter(id=cs_id, order__isnull=True).exists() \
-                and _caller_owns_complete_set(request, cs_id):
-            if not cart.eyeglasses_set.filter(id=cs_id).exists():
-                # #5: a frame that cannot be sold cannot be newly added.
-                from Product.availability import blocked_items, blocked_items_body
-                blocked = blocked_items(CompleteSet.objects.filter(id=cs_id).select_related('frame'))
-                if blocked:
-                    return Response(blocked_items_body(blocked), status=status.HTTP_409_CONFLICT)
-            cart.eyeglasses_set.add(cs_id)
+        # A signed-in caller (a stale tab) may not put an ACCOUNT's pair into
+        # the session's guest cart: that cart is merged into whichever account
+        # signs in next.
+        from .ownership import _is_authenticated
+        candidates = CompleteSet.objects.filter(id=cs_id, order__isnull=True)
+        if _is_authenticated(request):
+            candidates = candidates.filter(created_by__isnull=True)
+        if cs_id and candidates.exists() and _caller_owns_complete_set(request, cs_id):
+            with transaction.atomic():
+                # Serialize with a sign-in merge of this cart (it locks the same row).
+                from Customer.models import ShoppingCart as ShoppingCartModel
+                ShoppingCartModel.objects.select_for_update().get(pk=cart.pk)
+                if not cart.eyeglasses_set.filter(id=cs_id).exists():
+                    # #5: a frame that cannot be sold cannot be newly added.
+                    from Product.availability import blocked_items, blocked_items_body
+                    blocked = blocked_items(CompleteSet.objects.filter(id=cs_id).select_related('frame'))
+                    if blocked:
+                        return Response(blocked_items_body(blocked), status=status.HTTP_409_CONFLICT)
+                cart.eyeglasses_set.add(cs_id)
     elif action == 'remove':
         cs_id = _single_id(request.data.get('complete_set_id'))
         if cs_id:

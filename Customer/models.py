@@ -103,20 +103,28 @@ class ShoppingCart(models.Model):
         set(): a concurrent add to this cart can no longer be overwritten.
         Pairs a guest made that enter an account cart are claimed by it."""
         from django.db import transaction
+        if self.pk == other_cart.pk:
+            return
         with transaction.atomic():
             first, second = sorted([self.pk, other_cart.pk])
             list(ShoppingCart.objects.select_for_update().filter(pk__in=[first, second]).order_by('pk'))
             moving = list(other_cart.eyeglasses_set.values_list('id', flat=True))
-            if moving:
-                self.eyeglasses_set.add(*moving)
-                owner = self.customer.first()
-                if owner is not None:
-                    from Order.ownership import claim_for_account
-                    claim_for_account(owner, moving)
+            owner = self.customer.first()
+            if moving and owner is not None:
+                # Only pairs this account may hold (claims guest-made ones;
+                # a pair another account owns never enters the cart).
+                from Order.ownership import attach_for_account
+                attachable = attach_for_account(owner, moving)
+            else:
+                attachable = moving
+            if attachable:
+                self.eyeglasses_set.add(*attachable)
             self.save()
 
-            # Clear the other cart
-            other_cart.eyeglasses_set.clear()
+            # Empty the other cart of what it held when we locked it (not
+            # clear(): a pair added since the snapshot must survive).
+            if moving:
+                other_cart.eyeglasses_set.remove(*moving)
             other_cart.save()
 
     def active_sets_subtotal(self):

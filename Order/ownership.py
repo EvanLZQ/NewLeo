@@ -163,6 +163,46 @@ def stamp_new_complete_set(request, complete_set):
         setattr(complete_set, key, value)
 
 
+def attach_for_account(user, complete_set_ids, request=None, require_owned=False):
+    """The ids among ``complete_set_ids`` that ``user`` may hold in an account
+    cart, claiming unclaimed guest-made pairs on the way.
+
+    The candidate rows are locked (pk order, so concurrent attachers cannot
+    deadlock) and judged AFTER the lock, so two accounts holding the same
+    guest token cannot both attach one pair: the second sees it claimed.
+    Allowed: pairs nobody has claimed (guest-made; claimed now unless already
+    on an order) and pairs the account already owns. Refused: a pair claimed
+    by another account, or placed on another account's order. With
+    ``require_owned`` the request's own ownership rule is applied as well
+    (pairs from a client-supplied id list). Call inside ``transaction.atomic``.
+    """
+    from .models import CompleteSet
+    ids = sorted({int(i) for i in complete_set_ids})
+    if not ids:
+        return []
+    list(CompleteSet.objects.select_for_update().filter(pk__in=ids).order_by('pk').values_list('pk', flat=True))
+    rows = list(CompleteSet.objects.filter(pk__in=ids).values(
+        'pk', 'created_by_id', 'order_id', 'order__customer_id'))
+    allowed_by_request = None
+    if require_owned and request is not None:
+        allowed_by_request = set(owned_complete_sets(request).filter(
+            pk__in=ids).values_list('pk', flat=True))
+    ok, to_claim = [], []
+    for r in rows:
+        if allowed_by_request is not None and r['pk'] not in allowed_by_request:
+            continue
+        if r['created_by_id'] not in (None, user.pk):
+            continue
+        if r['order_id'] is not None and r['order__customer_id'] not in (None, user.pk):
+            continue
+        ok.append(r['pk'])
+        if r['created_by_id'] is None and r['order_id'] is None:
+            to_claim.append(r['pk'])
+    if to_claim:
+        claim_for_account(user, to_claim)
+    return ok
+
+
 def claim_for_account(user, complete_set_ids):
     """Pairs a signed-out browser made, once they are in ``user``'s cart, belong
     to that account (not to whoever later holds the browser token). Only rows

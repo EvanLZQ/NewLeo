@@ -188,6 +188,18 @@ class IdempotencyTests(Base):
         ok = client().post(URL, payload(idempotency_key=k), format='json')
         self.assertEqual(ok.status_code, 201)
 
+    def test_lens_not_offered_on_replay_is_400_not_500(self):
+        from lens_workflow.pricing import LensNotOffered
+        from Order.service.order_service import OrderService
+        k = key()
+        c = client()
+        self.assertEqual(c.post(URL, payload(idempotency_key=k), format='json').status_code, 201)
+        with mock.patch.object(OrderService, 'calculate_complete_set_sub_total',
+                               side_effect=LensNotOffered('gone')):
+            res = c.post(URL, payload(idempotency_key=k), format='json')
+        self.assertEqual(res.status_code, 400, res.content)
+        self.assertEqual(CompleteSet.objects.count(), 1)
+
     def test_unknown_sku_is_400(self):
         res = client().post(URL, payload('NOPE', idempotency_key=key()), format='json')
         self.assertEqual(res.status_code, 400)

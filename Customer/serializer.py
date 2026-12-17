@@ -163,9 +163,18 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
                 CompleteSet.objects.filter(id__in=new_ids).select_related('frame'))}
             keep = [i for i in keep if i not in skip]
 
-        instance.eyeglasses_set.clear()
-        if keep:
-            instance.eyeglasses_set.add(*CompleteSet.objects.filter(id__in=keep))
+        # Ownership is judged again under a row lock, and pairs a guest made
+        # are claimed by the account (same rule as the incremental PATCH).
+        from django.db import transaction
+        with transaction.atomic():
+            user = getattr(request, 'user', None)
+            if new_ids and user is not None and getattr(user, 'is_authenticated', False):
+                from Order.ownership import attach_for_account
+                fresh_ids = set(attach_for_account(user, [i for i in keep if i in new_ids]))
+                keep = [i for i in keep if i in already_in_cart or i in fresh_ids]
+            instance.eyeglasses_set.clear()
+            if keep:
+                instance.eyeglasses_set.add(*CompleteSet.objects.filter(id__in=keep))
 
         # Update other fields
         for attr, value in validated_data.items():
@@ -180,15 +189,19 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
     def _active_bogo_sets(self, obj):
         # #C18: a pair that cannot be bought (lens no longer offered, frame
         # offline/sold out) takes no part in BOGO, same as the storefront.
-        from Product.availability import cart_item_blocked
-        return [
-            cs for cs in (
-                obj.eyeglasses_set
-                .filter(saved_for_later=False, order__isnull=True)
-                .select_related('frame')
-                .prefetch_related('frame__productPromotion'))
-            if not cart_item_blocked(cs)
-        ]
+        # Priced once per serialized cart: both BOGO fields share the answer.
+        cache = self.__dict__.setdefault('_bogo_sets_cache', {})
+        if obj.pk not in cache:
+            from Product.availability import cart_item_blocked
+            cache[obj.pk] = [
+                cs for cs in (
+                    obj.eyeglasses_set
+                    .filter(saved_for_later=False, order__isnull=True)
+                    .select_related('frame', 'prescription')
+                    .prefetch_related('frame__productPromotion', 'coatings'))
+                if not cart_item_blocked(cs)
+            ]
+        return cache[obj.pk]
 
     def get_bogo_discount(self, obj):
         return str(bogo_discount_for_sets(self._active_bogo_sets(obj)))
