@@ -15,6 +15,7 @@ from Prescription.models import PrescriptionInfo
 from Prescription.serializer import PrescriptionSerializer
 from .serializer import *
 from rest_framework import status
+from Customer.account_guard import guard_expected_account
 from rest_framework.authentication import SessionAuthentication
 from Leoptique.throttles import RegisterThrottle
 from google.oauth2 import id_token
@@ -118,7 +119,7 @@ def get_user(request):
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
 def is_authenticated(request):
-    return Response(status=status.HTTP_200_OK)
+    return Response({'account': request.user.pk}, status=status.HTTP_200_OK)
 
 # Below is shopping cart views
 
@@ -137,6 +138,7 @@ def getShoppingCart(request, cart_id):
 @api_view(['GET'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def getUserShoppingCart(request, cart_id):
     user = request.user
     shopping_cart = user.shopping_cart
@@ -188,6 +190,7 @@ def _merge_session_guest_cart(request, shopping_cart):
 @api_view(['POST'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def createShoppingCart(request):
     if request.user.shopping_cart_id:
         # Already has one — behave like a fetch rather than minting a second,
@@ -228,6 +231,7 @@ def _id_list(value):
 @api_view(['PATCH'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def updateShoppingCart(request, cart_id):
     if not request.user.shopping_cart_id or cart_id != request.user.shopping_cart_id:
         return Response({'error': 'Shopping cart not found'}, status=status.HTTP_404_NOT_FOUND)
@@ -308,7 +312,7 @@ def login_view(request):
             # the caller already proved they know the password).
             return _blocked_response()
         login(request, user)
-        return Response({"message": "Login successful!"})
+        return Response({"message": "Login successful!", "account": user.pk})
     _record_failure(rl_key)
     return Response({"error": "Invalid credentials"}, status=400)
 
@@ -409,6 +413,7 @@ def google_login(request):
         "phone": user.phone,
         "gender": user.gender,
         "icon_url": user.icon_url,
+        "account": user.pk,
     }
     response = Response(user_brief, status=200)
 
@@ -427,6 +432,7 @@ def getCustomerProfile(request):
 @api_view(['PATCH'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def updateCustomerProfile(request):
     user = request.user
     serializer = CustomerProfileSerializer(
@@ -591,6 +597,7 @@ def _reencode_avatar(upload):
 @permission_classes([IsAuthenticated])
 @parser_classes([MultiPartParser])
 @throttle_classes([AvatarUploadThrottle])
+@guard_expected_account
 def uploadCustomerAvatar(request):
     """Signed-in customers only. The client's `title` and file name are ignored;
     the picture is validated, downscaled and re-encoded, then served from
@@ -613,6 +620,7 @@ def uploadCustomerAvatar(request):
 @api_view(['POST'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def addCustomerPrescription(request):
     user = request.user
     serializer = PrescriptionSerializer(data=request.data)
@@ -635,6 +643,7 @@ def getCustomerAddress(request):
 @api_view(['POST'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def addCustomerAddress(request):
     user = request.user
     serializer = AddressSerializer(data=request.data)
@@ -647,6 +656,7 @@ def addCustomerAddress(request):
 @api_view(['PATCH'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def updateCustomerAddress(request, address_id):
     try:
         address = Address.objects.get(id=address_id, customer=request.user)
@@ -664,6 +674,7 @@ def updateCustomerAddress(request, address_id):
 @api_view(['DELETE'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def deleteCustomerAddress(request, address_id):
     try:
         address = Address.objects.get(id=address_id, customer=request.user)
@@ -716,6 +727,7 @@ def getTargetWishList(request, list_id):
 
 
 @api_view(['POST'])
+@guard_expected_account
 def addWishList(request):
     from Order.ownership import SESSION_WISH_LIST_KEY
     if request.user.is_authenticated and request.user.wish_list_id:
@@ -733,6 +745,7 @@ def addWishList(request):
 
 
 @api_view(['PATCH'])
+@guard_expected_account
 def updateWishList(request, list_id):
     wish_list = _owned_wish_list(request, list_id)
     if wish_list is None:
@@ -789,6 +802,7 @@ def updateWishList(request, list_id):
 
 
 @api_view(['DELETE'])
+@guard_expected_account
 def deleteWishList(request, list_id):
     wish_list = _owned_wish_list(request, list_id)
     if wish_list is None:

@@ -7,6 +7,7 @@ from .serializer import PrescriptionSerializer
 from rest_framework.decorators import throttle_classes
 from Leoptique.throttles import GuestPrescriptionThrottle
 from .limits import create_with_cap
+from Customer.account_guard import guard_expected_account
 
 
 # Security fix 2026-11-11: guest prescriptions (customer NULL) used to be
@@ -27,6 +28,7 @@ def _rx_not_found():
 
 @api_view(['GET', 'POST'])
 @throttle_classes([GuestPrescriptionThrottle])
+@guard_expected_account
 def prescription_list_create(request):
     from Order.ownership import claim_guest_prescriptions, prescription_owner_fields
     if request.method == 'GET':
@@ -58,6 +60,7 @@ def prescription_list_create(request):
 
 
 @api_view(['GET', 'PATCH', 'DELETE'])
+@guard_expected_account
 def prescription_detail(request, pk):
     from Order.ownership import get_owned_prescription
     # Archived rows stay readable (the cart item that still uses one shows it)
@@ -138,6 +141,7 @@ class _UserUploadThrottle(UserRateThrottle):
 @api_view(['POST'])
 @parser_classes([MultiPartParser, FormParser])
 @throttle_classes([_AnonUploadThrottle, _UserUploadThrottle])
+@guard_expected_account
 def prescription_upload(request):
     """POST multipart `file` → the stored upload (id, name, type, size,
     download_url). No public URL: the file goes to private storage.
