@@ -84,10 +84,26 @@ def rollback_batch(batch, user=None):
                 for f, v in (it.before or {}).items():
                     setattr(obj, f, v)
                 obj.save()
-        # retired SKUs last: their old names are free now that the new ones are gone
+        # retired SKUs and replaced images last: old SKU names are free now
+        # that the new ones are gone, and new images are already deleted.
         for it in items:
             if it.action == Item.ACTION_RETIRE:
-                ProductInstance.objects.filter(pk=it.object_id).update(**it.before)
+                if it.kind == 'productinstance':
+                    ProductInstance.objects.filter(pk=it.object_id).update(**it.before)
+                elif it.kind == 'productimage':
+                    before = dict(it.before or {})
+                    inst_id = before.pop('productInstance_id', None)
+                    image_name = before.pop('image', '')
+                    if inst_id and ProductInstance.objects.filter(pk=inst_id).exists():
+                        restored = ProductImage(
+                            productInstance_id=inst_id,
+                            alt=before.get('alt', ''),
+                            image_type=before.get('image_type', 'carousel'),
+                            sort_order=before.get('sort_order', 0),
+                            white_background=bool(before.get('white_background', False)),
+                        )
+                        restored.image.name = image_name
+                        restored.save()
 
         ProductColorImg.objects.filter(pk__in=created.get('colorimg', [])).delete()
         batch.status = ProductImportBatch.STATUS_ROLLED_BACK
