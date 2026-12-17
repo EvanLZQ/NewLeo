@@ -969,6 +969,14 @@ def _v2_price(complete_set):
     return _dec(total), items
 
 
+REASON_COATINGS_NEED_LENS = "Coatings need a lens configuration (lens type, index or reader strength)."
+
+
+def _refuse_unpriced_paid_coatings(complete_set):
+    if complete_set.pk and complete_set.coatings.filter(is_included=False).exclude(code__in=_INCLUDED).exists():
+        raise LensNotOffered(REASON_COATINGS_NEED_LENS)
+
+
 def lens_total_for_complete_set(complete_set):
     """Lens portion of a CompleteSet (no frame). Raises `LensNotOffered`
     when the sheet is loaded and this configuration cannot be made."""
@@ -976,13 +984,18 @@ def lens_total_for_complete_set(complete_set):
         return _v2_price(complete_set)[0]
     if complete_set.lens_type_id is None and complete_set.function_path_id is None \
             and complete_set.index_option_id is None and complete_set.reader_strength_id is None:
+        _refuse_unpriced_paid_coatings(complete_set)
         return Decimal("0.00")
     try:
         result = quote_for_complete_set(complete_set)
     except QuoteError as exc:
         raise LensNotOffered(str(exc)) from exc
     if result.pricing_source == "legacy":
-        return result.total_lens_price or Decimal("0.00")
+        if result.total_lens_price is None:
+            # No priceable lens: a paid coating would be listed but charged 0.
+            _refuse_unpriced_paid_coatings(complete_set)
+            return Decimal("0.00")
+        return result.total_lens_price
     if result.blocked or not result.available:
         message = result.block_reason or (
             result.selection.reason if result.selection is not None else REASON_NOT_OFFERED)

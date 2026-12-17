@@ -1179,6 +1179,10 @@ def _rx_quote_request(data, request):
         if unknown:
             raise QuoteError(f"Unknown coating code(s): {unknown}.")
         present = {row.code for row in found}
+        inactive = set(LensCoating.objects.filter(code__in=codes, is_active=False)
+                       .values_list("code", flat=True))
+        if inactive:
+            raise QuoteError(f"Coating code(s) {sorted(inactive)} are not available.")
         missing_priced = [
             code for code in codes
             if code not in present and code not in ("BLUE_LIGHT_FILTERING",

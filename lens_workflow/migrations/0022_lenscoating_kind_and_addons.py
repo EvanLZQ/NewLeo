@@ -8,9 +8,14 @@ the addon_* values (falling back to the legacy ones when blank).
 Data: sets addon_* on HYDROPHOBIC / OLEOPHOBIC (new columns, so nothing is
 overwritten); creates the SHIELDCOAT and ANTIFOG_CLOTH rows and any missing
 included-coating row only when absent. Existing rows are otherwise untouched.
-Existing SHIELDCOAT / ANTIFOG_CLOTH rows only get their kind (and the cloth is
-made active) so classification is right; prices and text are kept.
+Existing SHIELDCOAT / ANTIFOG_CLOTH rows only get their kind, so classification
+is right; prices, text and is_active (an admin may have disabled the row) are kept.
 Reverse: data no-op (no row is deleted or deactivated; only the columns go).
+ROLLBACK NOTE: after rolling this back together with the code, the ShieldCoat and
+Anti-Fog Cloth rows stay active and the pre-feature legacy workflow would list
+them. Deleting rows is unsafe (carts/orders may reference them), so deactivate
+them manually if needed:
+  LensCoating.objects.filter(code__in=["SHIELDCOAT", "ANTIFOG_CLOTH"]).update(is_active=False)
 The legacy flow excludes SHIELDCOAT / ANTIFOG_CLOTH by code, not by kind."""
 from decimal import Decimal
 
@@ -71,11 +76,7 @@ def seed(apps, schema_editor):
                              kind=kind, sort_order=order, is_active=True)
         else:
             row.kind = kind
-            fields = ["kind", "updated_at"]
-            if kind == "accessory":
-                row.is_active = True
-                fields.append("is_active")
-            row.save(update_fields=fields)
+            row.save(update_fields=["kind", "updated_at"])
 
 
 def unseed(apps, schema_editor):
