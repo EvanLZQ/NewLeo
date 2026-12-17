@@ -273,3 +273,67 @@ class PrescriptionWishlistLogoutTests(Base):
 
     def test_logout_when_already_signed_out_is_idempotent_not_a_prompt(self):
         self.assertEqual(client().post('/api/user/logout', {}, format='json', **hdr(self.a.pk)).status_code, 200)
+
+
+class ThrottleBeforeGuardTests(Base):
+    """P1-5 round 2: a refused stale-tab request must not use up the signed-in account's throttle quota."""
+
+    class limit:
+        def __init__(self, cls, rate):
+            self.cls, self.rate = cls, rate
+
+        def __enter__(self):
+            self.old = self.cls.__dict__.get('rate', None)
+            self.cls.rate = self.rate
+            cache.clear()
+
+        def __exit__(self, *exc):
+            if self.old is None:
+                del self.cls.rate
+            else:
+                self.cls.rate = self.old
+            cache.clear()
+
+    def test_create_pair_stale_requests_do_not_consume_quota_or_429(self):
+        from Leoptique.throttles import CompleteSetCreateThrottle
+        c = as_user(self.b)
+        with self.limit(CompleteSetCreateThrottle, '2/hour'):
+            for _ in range(5):
+                self.assertChanged(c.post(CREATE, payload(as_account=True, idempotency_key=key()), format='json',
+                                          **hdr(self.a.pk)))
+            codes = [c.post(CREATE, payload(as_account=True, idempotency_key=key()), format='json',
+                            **hdr(self.b.pk)).status_code for _ in range(3)]
+        self.assertEqual(codes, [201, 201, 429])
+
+    def test_create_pending_stale_requests_do_not_consume_quota(self):
+        from Leoptique.throttles import CreatePendingThrottle, GuardedCreatePendingThrottle
+        c = as_user(self.b)
+        with self.limit(CreatePendingThrottle, '1/hour'), self.limit(GuardedCreatePendingThrottle, '1/hour'):
+            for _ in range(4):
+                self.assertChanged(c.post('/api/order/create_pending', {}, format='json', **hdr(self.a.pk)))
+            first = c.post('/api/order/create_pending', {}, format='json', **hdr(self.b.pk))
+            second = c.post('/api/order/create_pending', {}, format='json', **hdr(self.b.pk))
+        self.assertNotEqual(first.status_code, 429)   # B's quota was untouched by the four stale calls
+        self.assertEqual(second.status_code, 429)
+
+    def test_avatar_and_prescription_upload_stale_requests_do_not_consume_quota(self):
+        from Customer.views import AvatarUploadThrottle
+        from Prescription.views import _UserUploadThrottle
+        for url, cls in (('/api/user/upload_avatar', AvatarUploadThrottle),
+                         ('/api/prescriptions/upload', _UserUploadThrottle)):
+            with self.subTest(url=url), self.limit(cls, '1/hour'):
+                c = as_user(self.b)
+                for _ in range(3):
+                    self.assertChanged(c.post(url, {}, format='multipart', **hdr(self.a.pk)))
+                ok = c.post(url, {}, format='multipart', **hdr(self.b.pk))
+                again = c.post(url, {}, format='multipart', **hdr(self.b.pk))
+                self.assertNotEqual(ok.status_code, 429)
+                self.assertEqual(again.status_code, 429)
+
+    def test_a_bogus_header_does_not_bypass_the_throttle_on_the_guest_order_view(self):
+        from Leoptique.throttles import CreatePendingThrottle
+        c = as_user(self.b)
+        with self.limit(CreatePendingThrottle, '1/hour'):
+            codes = [c.post('/api/order/create_pending_guest', {}, format='json', **hdr(self.a.pk)).status_code
+                     for _ in range(3)]
+        self.assertEqual(codes[-1], 429)

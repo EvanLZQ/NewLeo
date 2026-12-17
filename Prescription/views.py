@@ -123,6 +123,7 @@ from rest_framework.decorators import parser_classes, throttle_classes  # noqa: 
 from rest_framework.parsers import MultiPartParser, FormParser  # noqa: E402
 from rest_framework.throttling import AnonRateThrottle, UserRateThrottle  # noqa: E402
 
+from Leoptique.throttles import SkipOnAccountMismatch  # noqa: E402
 from .models import PrescriptionUpload  # noqa: E402
 from .serializer import PrescriptionUploadSerializer  # noqa: E402
 from .uploads import UploadRejected, validate_upload  # noqa: E402
@@ -133,7 +134,7 @@ class _AnonUploadThrottle(AnonRateThrottle):
     rate = "30/hour"
 
 
-class _UserUploadThrottle(UserRateThrottle):
+class _UserUploadThrottle(SkipOnAccountMismatch, UserRateThrottle):
     scope = "prescription_upload_user"
     rate = "60/hour"
 

@@ -17,7 +17,7 @@ from .serializer import *
 from rest_framework import status
 from Customer.account_guard import guard_expected_account
 from rest_framework.authentication import SessionAuthentication
-from Leoptique.throttles import RegisterThrottle
+from Leoptique.throttles import RegisterThrottle, SkipOnAccountMismatch
 from google.oauth2 import id_token
 from django.utils import timezone
 import uuid
@@ -550,7 +550,7 @@ AVATAR_MAX_PIXELS = 24_000_000              # decompression-bomb guard (before d
 AVATAR_MAX_EDGE = 512                       # stored size
 
 
-class AvatarUploadThrottle(UserRateThrottle):
+class AvatarUploadThrottle(SkipOnAccountMismatch, UserRateThrottle):
     scope = 'avatar_upload'
     rate = '20/hour'
 

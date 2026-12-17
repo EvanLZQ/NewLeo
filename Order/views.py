@@ -29,7 +29,8 @@ from .service.order_service import (
 )
 from lens_workflow.pricing import LensNotOffered
 from Leoptique.throttles import (
-    CompleteSetCreateThrottle, CouponBurstThrottle, CouponDayThrottle, CreatePendingThrottle)
+    CompleteSetCreateThrottle, CouponBurstThrottle, CouponDayThrottle, CreatePendingThrottle,
+    GuardedCreatePendingThrottle)
 
 AUTH_CLASSES = [SessionAuthentication]
 
@@ -1014,7 +1015,7 @@ def validateCoupon(request):
 @api_view(['POST'])
 @authentication_classes(AUTH_CLASSES)
 @permission_classes([IsAuthenticated])
-@throttle_classes([CreatePendingThrottle])
+@throttle_classes([GuardedCreatePendingThrottle])
 @guard_expected_account
 def createPendingOrder(request):
     """
