@@ -902,6 +902,12 @@ def _coatings_of(complete_set):
     for c in coatings:
         if not c.is_active:
             raise LensNotOffered(f"{c.label} is no longer available. Please remove it to continue.")
+        if c.code in c.V2_ONLY_CODES:
+            raise LensNotOffered(f"{c.label} is not available with this lens. Please remove it to continue.")
+    clash = type(coatings[0]).exclusive_conflict(coatings) if coatings else None
+    if clash:
+        raise LensNotOffered(
+            f"{clash[0].label} and {clash[1].label} cannot be combined. Please remove one to continue.")
     return coatings
 
 
@@ -1029,7 +1035,7 @@ def line_items_for_complete_set(complete_set):
         return None
     try:
         result = quote_for_complete_set(complete_set)
-    except QuoteError as exc:
+    except (QuoteError, LensNotOffered) as exc:
         return [{
             "component": "lens",
             "label": str(exc),

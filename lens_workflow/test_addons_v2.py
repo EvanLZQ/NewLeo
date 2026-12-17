@@ -597,6 +597,71 @@ class LegacyCartWriteTests(_Api):
         cs = CompleteSet.objects.get(pk=cs.pk)
         lens_total_for_complete_set(cs)   # paid: no refusal
 
+    def _legacy_pair_with_coatings(self, *codes):
+        """Non-reader legacy pair created through the API, then given coatings behind the serializer's back."""
+        from Order.models import CompleteSet
+        from lens_workflow.models import LensType
+        lt = LensType.objects.get_or_create(code="SVQ", defaults=dict(
+            label="SV", is_prescription_required=True,
+            index_recommendation_category="SINGLE_VISION", is_active=True))[0]
+        r = self.c.post("/api/order/createcompleteset",
+                        {"frame": {"sku": self.frame.sku}, "lens_type": lt.pk}, format="json")
+        self.assertEqual(r.status_code, 201, r.content)
+        CompleteSet.objects.get(pk=r.data["id"]).coatings.add(*self.ids(*codes))
+        return r.data["id"]
+
+    def _guest_checkout(self, ids):
+        return self.c.post("/api/order/create_pending_guest", {
+            "complete_set_ids": ids, "email": "guest@example.com",
+            "address_data": {"full_name": "A B", "phone": "5555550100", "address": "1 Main St",
+                             "city": "Austin", "province_state": "TX", "country": "United States",
+                             "post_code": "78701"},
+            "shipping_method": "Priority Shipping", "country": "United States"}, format="json")
+
+    def test_cart_get_survives_deactivated_legacy_coating_and_checkout_refuses(self):
+        good = self.post([]).data["id"]
+        bad = self._legacy_pair_with_coatings("OLEOPHOBIC")
+        for cid in (good, bad):
+            self.assertEqual(self.c.post("/api/order/guest_cart", {"action": "add", "complete_set_id": cid},
+                                         format="json").status_code, 200)
+        LensCoating.objects.filter(code="OLEOPHOBIC").update(is_active=False)
+        cart = self.c.post("/api/order/guest_cart", {"action": "get"}, format="json")
+        self.assertEqual(cart.status_code, 200, cart.content)
+        by_id = {s["id"]: s for s in cart.data["eyeglasses_set"]}
+        self.assertTrue(any(i.get("unavailable") for i in by_id[bad]["price_breakdown"]))
+        self.assertIn("no longer available", by_id[bad]["lens_unavailable"])
+        self.assertFalse(any(i.get("unavailable") for i in by_id[good]["price_breakdown"]))
+        self.assertIsNone(by_id[good]["lens_unavailable"])
+        r = self._guest_checkout([good, bad])
+        self.assertGreaterEqual(r.status_code, 400, r.content)
+        from Order.models import OrderInfo
+        self.assertEqual(OrderInfo.objects.count(), 0)
+        gone = self.c.post("/api/order/guest_cart", {"action": "remove", "complete_set_id": bad}, format="json")
+        self.assertEqual(gone.status_code, 200, gone.content)
+        self.assertEqual([s["id"] for s in gone.data["eyeglasses_set"]], [good])
+        self.assertEqual(self._guest_checkout([good]).status_code, 201)
+
+    def test_persisted_exclusive_or_v2_only_legacy_coatings_refused_at_checkout(self):
+        from Order.models import CompleteSet, OrderInfo
+        from lens_workflow.pricing import LensNotOffered, lens_total_for_complete_set
+        cases = [("HYDROPHOBIC", "OLEOPHOBIC"), ("SHIELDCOAT",), ("ANTIFOG_CLOTH",)]
+        for codes in cases:
+            cid = self._legacy_pair_with_coatings(*codes)
+            with self.assertRaises(LensNotOffered, msg=codes):
+                lens_total_for_complete_set(CompleteSet.objects.get(pk=cid))
+            self.assertGreaterEqual(self._guest_checkout([cid]).status_code, 400, codes)
+        # exclusive group changed by an admin after both were saved
+        LensCoating.objects.filter(code__in=("BLUE_LIGHT_FILTERING", "ANTI_GLARE")).update(exclusive_group="G")
+        cid = self._legacy_pair_with_coatings("BLUE_LIGHT_FILTERING", "ANTI_GLARE")
+        with self.assertRaises(LensNotOffered):
+            lens_total_for_complete_set(CompleteSet.objects.get(pk=cid))
+        self.assertEqual(OrderInfo.objects.count(), 0)
+        # paid orders keep what was bought
+        order = OrderInfo.objects.create(email="a@example.com", payment_status="PAID", refound_amount=0)
+        CompleteSet.objects.filter(pk=cid).update(order=order)
+        from lens_workflow.pricing import _coatings_of
+        self.assertEqual(len(_coatings_of(CompleteSet.objects.get(pk=cid))), 2)
+
     def test_water_oil_exclusive_by_code_even_with_blank_or_different_groups(self):
         for water, oil in (("", ""), ("A", "B"), ("", "OLEO_HYDRO")):
             LensCoating.objects.filter(code="HYDROPHOBIC").update(exclusive_group=water)
