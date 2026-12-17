@@ -1818,3 +1818,138 @@ class LegacyImportFlowAndRollbackTests(TestCase):
         opt_row = opt_meta['models'][0]['rows'][0]
         self.assertEqual(opt_row['discount_suggestion'], '19.95')
         self.assertEqual(opt_row['sunglasses_discount_notice'], '')
+
+    def test_sunglasses_matched_sku_update_resets_reduced_price_to_zero_unless_edited(self):
+        """Updating an existing sunglasses SKU resets stored reduced_price to 0 unless explicitly edited."""
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        self.client.force_login(self.superuser)
+        url = reverse('admin:Product_productinfo_import_legacy')
+
+        # Seed existing SPR-S660001 sunglasses with a non-zero stored reduced_price (19.95)
+        sun_prod = ProductInfo.objects.create(
+            model_number='SPR-S660001',
+            name='SPR-S660001',
+            category=ProductInfo.CATEGORY_SUNGLASSES,
+            supplier=self.supplier,
+            price=Decimal('29.95'),
+            rmb_price=Decimal('10.00'),
+            description='old sun',
+            letter_size='M',
+            string_size='52-18-140',
+            lens_width=52,
+            bridge=18,
+            temple_length=140,
+            frame_width=138,
+            lens_height=42,
+            frame_weight=25,
+            pd_lower_range=54,
+            pd_upper_range=76,
+            upper_wearable_width=142,
+            lower_wearable_width=132,
+            gender='Unisex',
+            nose_pad='Standard',
+            frame_style='Full-Rim',
+            bifocal=False,
+        )
+        sun_inst = ProductInstance.objects.create(
+            product=sun_prod,
+            sku='SPR-S660001-CLR-001',
+            color_display_name='Translucent',
+            color_base_name='gray',
+            color_img=self.swatch_grey,
+            price=Decimal('29.95'),
+            reduced_price=Decimal('19.95'),
+            stock=5,
+            online=False,
+        )
+
+        # 1. Staging a matched sunglasses SKU defaults reduced_price to '0' (not stored 19.95)
+        with patch.object(legacy, 'download_legacy_image', side_effect=fetcher):
+            res_parse = self.client.post(url, {'step': 'parse', 'links_text': SPR_LINK})
+        self.assertEqual(res_parse.status_code, 200)
+        row0 = res_parse.context['preview']['models'][0]['rows'][0]
+        self.assertEqual(row0['matched_instance_id'], sun_inst.pk)
+        self.assertEqual(row0['reduced_price'], '0')
+        self.assertEqual(row0['initial_reduced_price'], '0')
+        self.assertFalse(row0['reduced_price_edited'])
+
+        # 2. Failed-submit redisplay keeps untouched sunglasses reduced_price at '0'
+        token = res_parse.context['token']
+        res_err = self.client.post(url, {
+            'step': 'apply',
+            'token': token,
+            'm_0_supplier_id': str(self.supplier.pk),
+            'm_0_nose_pad': '',  # force validation error
+            'r_0_0_action': 'update',
+            'r_0_0_target_instance_id': str(sun_inst.pk),
+            'r_0_0_color_base_name': 'gray',
+            'r_0_0_color_img_id': str(self.swatch_grey.pk),
+            'r_0_0_reduced_price': '0',
+            'r_0_0_reduced_price_edited': '0',
+        })
+        self.assertEqual(res_err.status_code, 200)
+        self.assertEqual(res_err.context['preview']['models'][0]['rows'][0]['reduced_price'], '0')
+
+        # 3. Valid update without editing reduced_price resets DB reduced_price to 0.00
+        res_apply = self.client.post(url, {
+            'step': 'apply',
+            'token': token,
+            'm_0_supplier_id': str(self.supplier.pk),
+            'm_0_nose_pad': 'Standard',
+            'r_0_0_action': 'update',
+            'r_0_0_target_instance_id': str(sun_inst.pk),
+            'r_0_0_color_base_name': 'gray',
+            'r_0_0_color_img_id': str(self.swatch_grey.pk),
+            'r_0_0_reduced_price': '0',
+            'r_0_0_reduced_price_edited': '0',
+        })
+        self.assertEqual(res_apply.status_code, 200)
+        self.assertFalse(res_apply.context.get('errors'), res_apply.context.get('errors'))
+        sun_inst.refresh_from_db()
+        self.assertEqual(sun_inst.price, Decimal('24.95'))
+        self.assertEqual(sun_inst.reduced_price, Decimal('0.00'))
+
+        # 4. Explicitly editing reduced_price on the confirm page persists the edited value
+        sun_inst.reduced_price = Decimal('19.95')
+        sun_inst.save(update_fields=['reduced_price'])
+        with patch.object(legacy, 'download_legacy_image', side_effect=fetcher):
+            res_parse2 = self.client.post(url, {'step': 'parse', 'links_text': SPR_LINK})
+        token2 = res_parse2.context['token']
+        res_apply_edit = self.client.post(url, {
+            'step': 'apply',
+            'token': token2,
+            'm_0_supplier_id': str(self.supplier.pk),
+            'm_0_nose_pad': 'Standard',
+            'r_0_0_action': 'update',
+            'r_0_0_target_instance_id': str(sun_inst.pk),
+            'r_0_0_color_base_name': 'gray',
+            'r_0_0_color_img_id': str(self.swatch_grey.pk),
+            'r_0_0_reduced_price': '18.50',
+            'r_0_0_reduced_price_edited': '1',
+        })
+        self.assertEqual(res_apply_edit.status_code, 200)
+        self.assertFalse(res_apply_edit.context.get('errors'), res_apply_edit.context.get('errors'))
+        sun_inst.refresh_from_db()
+        self.assertEqual(sun_inst.price, Decimal('24.95'))
+        self.assertEqual(sun_inst.reduced_price, Decimal('18.50'))
+
+        # 5. Direct POST without edited flag explicitly setting 18.50 (matching prior DB value)
+        #    still counts as an explicit edit because initial_reduced_price was '0'
+        with patch.object(legacy, 'download_legacy_image', side_effect=fetcher):
+            res_parse3 = self.client.post(url, {'step': 'parse', 'links_text': SPR_LINK})
+        token3 = res_parse3.context['token']
+        res_apply_direct = self.client.post(url, {
+            'step': 'apply',
+            'token': token3,
+            'm_0_supplier_id': str(self.supplier.pk),
+            'm_0_nose_pad': 'Standard',
+            'r_0_0_action': 'update',
+            'r_0_0_target_instance_id': str(sun_inst.pk),
+            'r_0_0_color_base_name': 'gray',
+            'r_0_0_color_img_id': str(self.swatch_grey.pk),
+            'r_0_0_reduced_price': '18.50',
+        })
+        self.assertEqual(res_apply_direct.status_code, 200)
+        self.assertFalse(res_apply_direct.context.get('errors'), res_apply_direct.context.get('errors'))
+        sun_inst.refresh_from_db()
+        self.assertEqual(sun_inst.reduced_price, Decimal('18.50'))

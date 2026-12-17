@@ -454,7 +454,10 @@
         var rpInput = form.querySelector('input.lg-reduced-price[data-row-key="' + rk + '"]');
         var rpEdited = form.querySelector('input.lg-reduced-price-edited[data-row-key="' + rk + '"]');
         if (rpInput) {
-          var targetDiscount = (opt && opt.getAttribute('data-reduced-price')) || '0';
+          var card = sel.closest('.lg-card[data-model-key]');
+          var catSel = card ? card.querySelector('select[name$="_category"]') : null;
+          var isSunglasses = catSel && catSel.value === 'sunglasses';
+          var targetDiscount = isSunglasses ? '0' : ((opt && opt.getAttribute('data-reduced-price')) || '0');
           rpInput.value = targetDiscount;
         }
         if (rpEdited) {

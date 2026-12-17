@@ -1430,8 +1430,12 @@ def stage_legacy_batch(
                             raise LegacyImportError([f'本次批量下载图片总耗时超过上限（{batch_deadline_seconds:g}s），请分批导入']) from exc
                         row_errors.append(f'试戴图（{row["try_path"]}）下载/校验失败：{exc}')
 
-                # Preserve existing reduced_price on matched SKUs unless explicitly changed
-                initial_reduced = str(matched_inst.reduced_price) if matched_inst else '0'
+                # Sunglasses always default reduced_price to 0 (even on matched existing SKUs);
+                # other categories preserve existing reduced_price unless explicitly changed.
+                if effective_category == ProductInfo.CATEGORY_SUNGLASSES:
+                    initial_reduced = '0'
+                else:
+                    initial_reduced = str(matched_inst.reduced_price) if matched_inst else '0'
 
                 all_warnings.extend(row_warnings)
                 sku_entries.append({
@@ -1714,12 +1718,13 @@ def _is_reduced_price_explicitly_edited(r: dict, m: dict, target_inst: ProductIn
     initial_dec = _parse_decimal(str(r.get('initial_reduced_price', '0') or '0'))
     if initial_dec is not None and submitted_dec == initial_dec:
         return False
-    for es in m.get('existing_skus', []):
-        if es.get('id') == target_inst.pk:
-            es_dec = _parse_decimal(str(es.get('reduced_price', '0') or '0'))
-            if es_dec is not None and submitted_dec == es_dec:
-                return False
-            break
+    if m.get('category') != ProductInfo.CATEGORY_SUNGLASSES:
+        for es in m.get('existing_skus', []):
+            if es.get('id') == target_inst.pk:
+                es_dec = _parse_decimal(str(es.get('reduced_price', '0') or '0'))
+                if es_dec is not None and submitted_dec == es_dec:
+                    return False
+                break
     return True
 
 
@@ -1757,7 +1762,11 @@ def _refresh_preview_targets(merged: dict, locked_instances_by_product: Dict[int
                 if explicit:
                     r['reduced_price_edited'] = True
                 else:
-                    r['reduced_price'] = str(selected.reduced_price)
+                    r['reduced_price'] = (
+                        '0'
+                        if m.get('category') == ProductInfo.CATEGORY_SUNGLASSES
+                        else str(selected.reduced_price)
+                    )
                     r['reduced_price_edited'] = False
             else:
                 r['matched_sku'] = ''
@@ -2155,11 +2164,16 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
                             stock = _validate_int_field(r['stock'], f'{r_label} 库存', errors, min_val=0, max_val=100)
                             r_price = _validate_decimal_field(r['price'], f'{r_label} 售价', errors, min_val=Decimal('0.01'))
 
-                            # Preserve locked DB reduced_price unless admin explicitly edited it
+                            # Sunglasses reset reduced_price to 0 unless admin explicitly edited it;
+                            # other categories preserve locked DB reduced_price unless explicitly edited.
                             explicit_edit = _is_reduced_price_explicitly_edited(r, m, target_inst)
                             r['_reduced_price_explicit_edit'] = explicit_edit
                             if not explicit_edit:
-                                r_red = target_inst.reduced_price
+                                r_red = (
+                                    Decimal('0.00')
+                                    if m.get('category') == ProductInfo.CATEGORY_SUNGLASSES
+                                    else target_inst.reduced_price
+                                )
                             else:
                                 r_red = _validate_decimal_field(r['reduced_price'], f'{r_label} 折后价', errors, min_val=Decimal('0'))
 
