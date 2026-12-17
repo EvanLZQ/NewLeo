@@ -118,7 +118,8 @@ class ShoppingCart(models.Model):
                 # a pair another account owns never enters the cart).
                 from Order.ownership import attach_for_account
                 attachable = attach_for_account(
-                    owner, moving, recover_order_id=pending_order_id)
+                    owner, moving, recover_order_id=pending_order_id,
+                    recover_cart_id=other_cart.pk)
             else:
                 attachable = moving
             if attachable:

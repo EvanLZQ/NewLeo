@@ -147,3 +147,62 @@ class LateAddIntoRetainedCartTests(TransactionTestCase):
                            {'add_set_ids': [self.mine]}, format='json')
         self.assertEqual(retry.status_code, 200, retry.content)
         self.assertEqual([i['id'] for i in retry.data['eyeglasses_set']], [self.mine])
+
+
+class ConcurrentPendingOrderAndSignInTests(TransactionTestCase):
+    """Round 5 fix 6: the order commits before the session learns its id; a
+    sign-in merge overlapping that window must still recover the pair."""
+
+    def setUp(self):
+        cache.clear()
+        make_frame('F6-1')
+        self.a = make_user('f6a')
+        self.guest = client(SHARED_TOKEN)
+        self.pid = self.guest.post(CREATE, payload('F6-1'), format='json').data['id']
+        self.guest.post(GUEST_CART, {'action': 'add', 'complete_set_id': self.pid}, format='json')
+
+    def test_sign_in_merge_overlapping_the_pending_order_keeps_the_pair(self):
+        from Order import views
+        real = views._reprice_linked_sets
+        attached, go = threading.Event(), threading.Event()
+        out = {}
+
+        def pause_after_attach(ids):
+            result = real(ids)
+            attached.set()
+            go.wait(10)
+            return result
+
+        def checkout():
+            try:
+                with mock.patch.object(views, '_reprice_linked_sets', pause_after_attach):
+                    out['pending'] = self.guest.post(
+                        PENDING, {**BODY, 'complete_set_ids': [self.pid]}, format='json')
+            finally:
+                connection.close()
+
+        acct = client(SHARED_TOKEN)
+        acct.cookies = self.guest.cookies
+        acct.force_login(self.a)       # session loaded now: no pending order in it yet
+
+        def merge():
+            try:
+                out['merge'] = acct.get(merge_url(self.a))
+            finally:
+                connection.close()
+
+        t1 = threading.Thread(target=checkout)
+        t1.start()
+        attached.wait(10)               # order attached, not yet committed
+        t2 = threading.Thread(target=merge)
+        t2.start()
+        t2.join(1)                      # the merge waits on the pair lock
+        go.set()
+        t1.join(30)
+        t2.join(30)
+        self.assertEqual(out['pending'].status_code, 201, out['pending'].content)
+        self.assertEqual(out['merge'].status_code, 200)
+        oid = out['pending'].data['order_id']
+        row = CompleteSet.objects.get(pk=self.pid)
+        self.assertEqual((row.created_by, row.order_id), (self.a, oid))
+        self.assertEqual([i['id'] for i in out['merge'].data['eyeglasses_set']], [self.pid])

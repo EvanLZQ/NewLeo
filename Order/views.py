@@ -1542,6 +1542,12 @@ def createPendingOrderGuest(request):
 
         # Link complete sets
         CompleteSet.objects.filter(id__in=complete_set_ids).update(order=order)
+        # Durable, stable owner of this pending order: the guest cart this
+        # session names, written with the order (same transaction, pair rows
+        # locked). A sign-in merge of that cart reads it under the same locks.
+        guest_cart_ref = request.session.get('guest_cart_id')
+        if guest_cart_ref:
+            OrderInfo.objects.filter(pk=order.pk).update(guest_cart_ref=guest_cart_ref)
 
         refused = _reprice_linked_sets(complete_set_ids)
         if refused is not None:

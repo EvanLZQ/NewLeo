@@ -21,6 +21,12 @@ class OrderInfo(models.Model):
     order_status = models.CharField(max_length=50, db_index=True,
                                     choices=[('NULL', 'Null'), ('PROCESSING', 'Processing'), ('SHIPPED', 'Shipped'),
                                              ('DELIVERED', 'Delivered'), ('COMPLETE', 'Complete'), ('CANCELED', 'Canceled'), ('REFUND', 'Refund')], default='PROCESSING')
+    # A guest pending order remembers the guest cart its session named when
+    # it was created (written in the order's own transaction). The sign-in
+    # merge of that cart consumes it, so a merge that overlaps the checkout
+    # still finds the session's own order. A plain id (no FK): nothing locks
+    # the cart row, and the cart may be deleted after the merge.
+    guest_cart_ref = models.PositiveIntegerField(null=True, blank=True, db_index=True, editable=False)
     refound_status = models.CharField(max_length=20, blank=True)
     # max_digits 8 (was 5 = $999.99 cap): a refund or shipping charge above
     # that used to abort the save with a DataError.
