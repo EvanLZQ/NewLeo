@@ -244,6 +244,10 @@ class CompleteSetSerializer(serializers.ModelSerializer):
                 )
                 if coatings:
                     instance.coatings.set(coatings)
+                    # The m2m signal tolerates unpriceable sets; here the final
+                    # state must be valid or the whole write rolls back.
+                    from Order.service.order_service import OrderService
+                    OrderService.calculate_complete_set_sub_total(instance)
         except LensNotOffered as exc:
             raise serializers.ValidationError({'detail': str(exc)})
         if coatings:
@@ -300,9 +304,12 @@ class CompleteSetSerializer(serializers.ModelSerializer):
         from django.db import transaction
         try:
             with transaction.atomic():
+                if 'coatings' in validated_data:
+                    # Final coatings first, so save() reprices the final state
+                    # (not the old coatings against the new lens fields).
+                    instance.coatings.set(validated_data.get('coatings'))
                 instance.save()
                 if 'coatings' in validated_data:
-                    instance.coatings.set(validated_data.get('coatings'))
                     instance.refresh_from_db()
         except LensNotOffered as exc:
             raise serializers.ValidationError({'detail': str(exc)})

@@ -20,6 +20,19 @@ STATUS_SUBJECTS = {
 SKIP_STATUSES = {'NULL', 'UNPAID'}
 
 
+def _v2_email_details(item):
+    """Snapshot-backed v2 lens + add-on labels (None for legacy sets)."""
+    snap = item.price_snapshot if isinstance(item.price_snapshot, dict) else None
+    if not item.lens_selection or not snap:
+        return None
+    addons = snap.get('addon_coatings') or []
+    return {
+        'lens': next((i.get('label') for i in snap.get('items') or [] if i.get('component') == 'lens'), None),
+        'coatings': [a.get('label') for a in addons if a.get('kind') != 'accessory' and a.get('label')],
+        'accessories': [a.get('label') for a in addons if a.get('kind') == 'accessory' and a.get('label')],
+    }
+
+
 def send_order_confirmation(order) -> None:
     """
     Send an order confirmation email after successful payment.
@@ -36,6 +49,9 @@ def send_order_confirmation(order) -> None:
             'frame', 'lens_type', 'function_path', 'tint_type', 'index_option',
             'color_option', 'reader_strength', 'prescription'
         ).prefetch_related('coatings').all()
+        complete_sets = list(complete_sets)
+        for item in complete_sets:
+            item.v2 = _v2_email_details(item)
 
         context = {
             'order': order,

@@ -895,7 +895,14 @@ def catalog_index_available(req):
 def _coatings_of(complete_set):
     if not complete_set.pk:
         return ()
-    return tuple(complete_set.coatings.all())
+    coatings = tuple(complete_set.coatings.all())
+    order = getattr(complete_set, "order", None)
+    if order is not None and getattr(order, "payment_status", "UNPAID") != "UNPAID":
+        return coatings  # paid: keeps what was bought
+    for c in coatings:
+        if not c.is_active:
+            raise LensNotOffered(f"{c.label} is no longer available. Please remove it to continue.")
+    return coatings
 
 
 def quote_request_from_complete_set(complete_set):

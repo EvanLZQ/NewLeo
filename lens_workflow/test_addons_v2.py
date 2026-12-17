@@ -307,6 +307,34 @@ class AddonCartTests(_Api):
         with self.assertRaises(LensNotOffered):
             lens_total_for_complete_set(CompleteSet.objects.get(pk=open_id))
 
+    def test_confirmation_email_lists_v2_addons_and_keeps_legacy_rendering(self):
+        from django.core import mail
+        from Order.email_service import send_order_confirmation
+        from Order.models import CompleteSet, OrderInfo
+        sel = self.sel(addon_coatings=["SHIELDCOAT", "OLEOPHOBIC", "ANTIFOG_CLOTH"])
+        cid = self.create(sel, self.rx()).data["id"]
+        order = OrderInfo.objects.create(email="a@example.com", payment_status="PAID", refound_amount=0)
+        cs = CompleteSet.objects.get(pk=cid)
+        cs.order = order
+        cs.save()
+        LensCoating.objects.filter(code="SHIELDCOAT").update(addon_label="Renamed later")
+        send_order_confirmation(order)
+        html = mail.outbox[-1].alternatives[0][0]
+        self.assertIn("<strong>Coatings:</strong> ShieldCoat Protection Package, Oil-Resistant", html.replace("Oil Resistant", "Oil-Resistant"))
+        self.assertIn("<strong>Accessories:</strong> Anti-Fog Lens Cloth", html)
+        self.assertNotIn("Renamed later", html)
+        self.assertNotIn("Lens Type:", html)
+        # legacy order still renders the legacy lines
+        from Order.tests import _frame
+        legacy = OrderInfo.objects.create(email="b@example.com", payment_status="PAID", refound_amount=0)
+        from lens_workflow.models import LensReaderStrength
+        rs = LensReaderStrength.objects.create(strength_value=Decimal("1.50"), label="+1.50", price=0)
+        CompleteSet.objects.create(frame=self.frame, order=legacy, reader_strength=rs)
+        send_order_confirmation(legacy)
+        html = mail.outbox[-1].alternatives[0][0]
+        self.assertIn("<strong>Reader Strength:</strong> +1.50", html)
+        self.assertNotIn("Accessories:", html)
+
     def test_open_cart_reprices_with_new_addon_price(self):
         cid = self.create(self.sel(addon_coatings=["HYDROPHOBIC"]), self.rx()).data["id"]
         LensCoating.objects.filter(code="HYDROPHOBIC").update(addon_price=Decimal("6.00"))
@@ -521,6 +549,53 @@ class LegacyCartWriteTests(_Api):
         self.assertEqual(lens_total_for_complete_set(ok), Decimal("0.00"))
         plain = CompleteSet.objects.create(frame=self.frame, lens_type=lt)
         self.assertEqual(lens_total_for_complete_set(plain), Decimal("0.00"))
+
+    def test_invalid_legacy_create_is_rejected_and_rolled_back(self):
+        from Order.models import CompleteSet
+        from lens_workflow.models import LensType
+        lt = LensType.objects.create(code="SVW", label="SV", is_prescription_required=True,
+                                     index_recommendation_category="SINGLE_VISION", is_active=True)
+        body = {"frame": {"sku": self.frame.sku}, "lens_type": lt.pk, "coatings": self.ids("OLEOPHOBIC")}
+        r = self.c.post("/api/order/createcompleteset", body, format="json")
+        self.assertEqual(r.status_code, 400, r.content)
+        self.assertEqual(CompleteSet.objects.count(), 0)
+
+    def test_patch_removing_reader_strength_and_paid_coatings_together(self):
+        from Order.models import CompleteSet
+        r = self.post(self.ids("OLEOPHOBIC"))
+        self.assertEqual(r.status_code, 201, r.content)
+        cid = r.data["id"]
+        r = self.c.patch(f"/api/order/updatecompleteset/{cid}",
+                         {"reader_strength": None, "coatings": []}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        cs = CompleteSet.objects.get(pk=cid)
+        self.assertEqual(cs.sub_total, Decimal("20.00"))
+        self.assertEqual(cs.coatings.count(), 0)
+        self.assertIsNone(cs.reader_strength_id)
+
+    def test_invalid_patch_rolls_back_coatings_too(self):
+        from Order.models import CompleteSet
+        free = self.c.post("/api/order/createcompleteset",
+                           {"frame": {"sku": self.frame.sku}, "coatings": []}, format="json")
+        cid = free.data["id"]
+        r = self.c.patch(f"/api/order/updatecompleteset/{cid}", {"coatings": self.ids("OLEOPHOBIC")}, format="json")
+        self.assertEqual(r.status_code, 400)
+        self.assertEqual(CompleteSet.objects.get(pk=cid).coatings.count(), 0)
+
+    def test_unpaid_legacy_cart_refuses_deactivated_coating_paid_keeps_it(self):
+        from Order.models import CompleteSet, OrderInfo
+        from lens_workflow.pricing import LensNotOffered, lens_total_for_complete_set
+        ok = self.post(self.ids("OLEOPHOBIC"))
+        cs = CompleteSet.objects.get(pk=ok.data["id"])
+        self.assertEqual(lens_total_for_complete_set(cs), Decimal("4.95"))
+        LensCoating.objects.filter(code="OLEOPHOBIC").update(is_active=False)
+        cs = CompleteSet.objects.get(pk=cs.pk)
+        with self.assertRaises(LensNotOffered):
+            lens_total_for_complete_set(cs)
+        order = OrderInfo.objects.create(email="a@example.com", payment_status="PAID", refound_amount=0)
+        CompleteSet.objects.filter(pk=cs.pk).update(order=order)
+        cs = CompleteSet.objects.get(pk=cs.pk)
+        lens_total_for_complete_set(cs)   # paid: no refusal
 
     def test_water_oil_exclusive_by_code_even_with_blank_or_different_groups(self):
         for water, oil in (("", ""), ("A", "B"), ("", "OLEO_HYDRO")):
