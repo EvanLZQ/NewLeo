@@ -556,7 +556,11 @@ class ProductInfoAdmin(
             return redirect("..")
         problems = pi.blockers(batch)
         if request.method == "POST" and not problems:
-            pi.rollback_batch(batch, user=request.user)
+            try:
+                pi.rollback_batch(batch, user=request.user)
+            except pi.RollbackRefused as exc:
+                messages.error(request, f"无法回滚：{exc}")
+                return redirect(reverse("admin:Product_productinfo_import"))
             messages.success(request, f"批次 #{batch.pk} 已回滚")
             return redirect(reverse("admin:Product_productinfo_import"))
         items = batch.items.all()

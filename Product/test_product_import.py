@@ -484,3 +484,35 @@ class SortOrderTests(ImportTestBase):
         second = ProductImage.objects.create(productInstance=inst, image='b.png', alt='b', sort_order=2)
         first = ProductImage.objects.create(productInstance=inst, image='a.png', alt='a', sort_order=1)
         self.assertEqual(list(inst.productImage.all()), [first, second])
+
+
+class ConcurrencyLockTests(ImportTestBase):
+    def test_excel_apply_and_rollback_acquire_shared_import_lock_and_revalidate(self):
+        import importlib
+        apply_mod = importlib.import_module('Product.services.product_import.apply')
+        rollback_mod = importlib.import_module('Product.services.product_import.rollback')
+
+        result = run([row('3206', '3206-BLK-001')])
+        self.assertTrue(result.ok)
+
+        # 1. pi.apply() and pi.rollback_batch() acquire the shared advisory lock
+        with mock.patch.object(pi, 'acquire_import_lock', wraps=rollback_mod.acquire_import_lock) as lock_init, \
+             mock.patch.object(apply_mod, 'acquire_import_lock', wraps=rollback_mod.acquire_import_lock) as lock_apply, \
+             mock.patch.object(rollback_mod, 'acquire_import_lock', wraps=rollback_mod.acquire_import_lock) as lock_rb:
+            batch = pi.apply(result)
+            self.assertGreaterEqual(lock_init.call_count, 1)
+            self.assertGreaterEqual(lock_apply.call_count, 1)
+            pi.rollback_batch(batch)
+            self.assertGreaterEqual(lock_rb.call_count, 1)
+
+        # 2. Direct apply_plan() revalidates stale plan inside the locked transaction
+        stale = run([row('3206', '3206-BLK-001')])
+        self.assertTrue(stale.ok)
+        # Concurrent write creates the same SKU after planning
+        p = self.old_product('3206', skus=('3206-BLK-001',), tryon=False)
+        with self.assertRaises(ValueError) as ctx:
+            apply_mod.apply_plan(stale.plan, None)
+        self.assertIn('已', str(ctx.exception))
+        # Ensure original DB state untouched (no extra batch or model created)
+        self.assertEqual(ProductInfo.objects.filter(pk=p.pk).count(), 1)
+        self.assertEqual(ProductImportBatch.objects.filter(status='applied').count(), 0)

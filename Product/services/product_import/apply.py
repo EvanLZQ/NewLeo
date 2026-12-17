@@ -14,6 +14,7 @@ from Product.models import (ProductColorImg, ProductImage, ProductImportBatch,
                             ProductImportBatchItem as Item, ProductInfo, ProductInstance)
 
 from .plan import Plan
+from .rollback import acquire_import_lock
 
 # Fields whose old value is stored for rollback (JSON-friendly).
 INFO_FIELDS = [f.attname for f in ProductInfo._meta.concrete_fields
@@ -56,11 +57,80 @@ class _Writer:
                 pass
 
 
+def _lock_and_revalidate_plan(plan: Plan) -> None:
+    """Lock affected existing records in deterministic order and verify plan freshness."""
+    product_ids = sorted({
+        *(rp.product.pk for rp in plan.retire if rp.product is not None),
+        *(mp.product.pk for mp in plan.models if mp.action != 'create' and mp.product is not None),
+    })
+    locked_products = {
+        p.pk: p
+        for p in ProductInfo.objects.select_for_update()
+        .filter(pk__in=product_ids)
+        .order_by('pk')
+    } if product_ids else {}
+
+    instance_ids = sorted({
+        *(rn.instance.pk for rp in plan.retire for rn in rp.renames if rn.instance is not None),
+        *(sp.instance.pk for mp in plan.models for sp in mp.skus
+          if sp.action != 'create' and sp.instance is not None),
+    })
+    locked_instances = {
+        inst.pk: inst
+        for inst in ProductInstance.objects.select_for_update()
+        .filter(pk__in=instance_ids)
+        .order_by('pk')
+    } if instance_ids else {}
+
+    retiring_inst_ids = set()
+    for rp in plan.retire:
+        if rp.product is None or rp.product.pk not in locked_products:
+            raise ValueError(f'待下架型号（#{rp.product.pk if rp.product else "-"}）已不存在，请重新检查')
+        rp.product = locked_products[rp.product.pk]
+        for rn in rp.renames:
+            locked = locked_instances.get(rn.instance.pk)
+            if locked is None or locked.product_id != rp.product.pk:
+                raise ValueError(f'待下架 SKU "{rn.instance.sku}" 已不存在或归属变化，请重新检查')
+            if locked.sku != rn.instance.sku:
+                raise ValueError(f'待下架 SKU "{rn.instance.sku}" 已被修改为 "{locked.sku}"，请重新检查')
+            rn.instance = locked
+            retiring_inst_ids.add(locked.pk)
+
+    for rp in plan.retire:
+        for rn in rp.renames:
+            if ProductInstance.objects.exclude(pk__in=retiring_inst_ids).filter(sku=rn.new_sku).exists():
+                raise ValueError(f'下架重命名目标 SKU "{rn.new_sku}" 已被占用，请重新检查')
+            if ProductInstance.objects.exclude(pk__in=retiring_inst_ids).filter(slug=rn.new_slug).exists():
+                raise ValueError(f'下架重命名目标 slug "{rn.new_slug}" 已被占用，请重新检查')
+
+    for mp in plan.models:
+        if mp.action != 'create':
+            if mp.product is None or mp.product.pk not in locked_products:
+                raise ValueError(f'待更新型号 "{mp.group.model_number}" 已不存在，请重新检查')
+            mp.product = locked_products[mp.product.pk]
+        for sp in mp.skus:
+            if sp.action == 'create':
+                if ProductInstance.objects.exclude(pk__in=retiring_inst_ids).filter(sku=sp.row.sku).exists():
+                    raise ValueError(f'待新建 SKU "{sp.row.sku}" 已在数据库中存在，请重新检查')
+                if sp.slug and ProductInstance.objects.exclude(pk__in=retiring_inst_ids).filter(slug=sp.slug).exists():
+                    raise ValueError(f'待新建 SKU "{sp.row.sku}" 的 slug "{sp.slug}" 已被占用，请重新检查')
+            else:
+                locked = locked_instances.get(sp.instance.pk) if sp.instance is not None else None
+                if locked is None or (mp.product is not None and locked.product_id != mp.product.pk):
+                    raise ValueError(f'待更新 SKU "{sp.row.sku}" 已不存在或归属变化，请重新检查')
+                sp.instance = locked
+            for ip in sp.images:
+                if ip.copy_from is not None and not ProductImage.objects.filter(pk=ip.copy_from.pk).exists():
+                    raise ValueError(f'SKU "{sp.row.sku}" 需要复制的试戴图已不存在，请重新检查')
+
+
 def apply_plan(plan: Plan, zindex, *, user=None, excel_name='', excel_bytes=b'',
                zip_name='', zip_sha256='', warning_count=0) -> ProductImportBatch:
     writer = None
     try:
         with transaction.atomic():
+            acquire_import_lock()
+            _lock_and_revalidate_plan(plan)
             batch = ProductImportBatch.objects.create(
                 created_by=user if user and user.is_authenticated else None,
                 original_filename=excel_name[:255], zip_filename=zip_name[:255],
@@ -113,7 +183,7 @@ def _apply(plan, zindex, batch, writer):
         else:
             product = mp.product
             if mp.changes or mp.tag_changes:
-                before = {f: _json(old) for f, (old, _) in mp.changes.items()}
+                before = {f: _json(getattr(product, f)) for f in mp.changes}
                 before['_tags'] = {cat: [t.pk for t in product.productTag.all()
                                          if (t.category == cat) or
                                          (cat == 'other' and t.category not in ('Shape', 'Material'))]
