@@ -109,16 +109,17 @@ def _sku(v):
 
 
 def _letter_size(data):
-    """Size label (letter_size) of the optional frame (`product_id` = ProductInfo id,
-    or `model_number`, resolved like the storefront), or None when absent /
-    unknown / malformed / unlabelled."""
+    """Size label (letter_size) of the optional frame, or None when absent /
+    unknown / malformed / unlabelled. Resolved like the cart: the frame of `sku`
+    when it resolves, else `product_id` (ProductInfo id), else `model_number`
+    (as the storefront does). A value that finds nothing is skipped."""
     from Product.models import ProductInfo
     pid, sku, model = _product_id(data.get("product_id")), _sku(data.get("sku")), data.get("model_number")
     p = None
-    if pid is not None:
-        p = ProductInfo.objects.filter(pk=pid).first()
-    if p is None and sku:
+    if sku:
         p = ProductInfo.objects.filter(productInstance__sku=sku).first()
+    if p is None and pid is not None:
+        p = ProductInfo.objects.filter(pk=pid).first()
     if p is None and model not in (None, "") and isinstance(model, (str, int)) and not isinstance(model, bool):
         p = ProductInfo.objects.current(str(model))
     return p.letter_size if p else None

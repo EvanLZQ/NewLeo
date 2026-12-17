@@ -27,6 +27,9 @@ TRANSMISSION = {"recommendation_strategy": "transmission"}
 PRICE = {"recommendation_strategy": "price"}
 
 
+from django.db import migrations  # noqa: E402
+
+
 class _Base(SimpleTestCase):
     @classmethod
     def setUpClass(cls):
@@ -503,6 +506,22 @@ class NamingAndApiTests(_Imported):
         self.assertEqual(idx(self.post("quote", dict(body, sku="NOPE", model_number="PD-STALE-M"))), "1.60")
         self.assertEqual(idx(self.post("quote", dict(body, product_id=99999999, sku="NOPE"))), "1.67")  # unknown
 
+    def test_conflicting_valid_product_id_and_sku_use_the_sku_frame(self):
+        from lens_workflow.models import LensPricingSettings
+        from Order.tests import _frame
+        s = LensPricingSettings.load()
+        s.overrides = {"pd_bump": {"enabled": True}}
+        s.save()
+        body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
+                "selection": {"lens_type": "CLEAR"}, "pd": "52"}
+        idx = lambda r: r.data["cards"][1]["recommended"]["index"]                  # noqa: E731
+        m = _large(_frame("PD-CONF-M", "20.00"), "M")
+        l = _large(_frame("PD-CONF-L", "20.00"), "L")
+        self.assertEqual(idx(self.post("quote", dict(body, product_id=l.product_id, sku=m.sku))), "1.60")  # no bump
+        self.assertEqual(idx(self.post("quote", dict(body, product_id=m.product_id, sku=l.sku))), "1.67")  # bump
+        self.assertEqual(idx(self.post("quote", dict(body, product_id=l.product_id, sku="NOPE"))), "1.67")  # id used
+        self.assertEqual(idx(self.post("quote", dict(body, product_id=m.product_id, sku="NOPE"))), "1.60")
+
     def test_bump_rationale_names_the_frame_only_when_it_is_labelled_l(self):
         from lens_workflow.models import LensPricingSettings
         from Order.tests import _frame
@@ -814,12 +833,13 @@ class EliteDescriptionTests(_Imported):
         from lens_workflow.models import LensLine
         m = self._mig()
         LensLine.objects.filter(code="premium").update(description=self.OLD)
-        self._run(m._swap(m.OLD, ""))
+        self._run(m._clear)
         self.assertEqual(LensLine.objects.get(code="premium").description, "")
-        self._run(m._swap("", m.OLD))                       # reverse
-        self.assertEqual(LensLine.objects.get(code="premium").description, self.OLD)
+        # reverse is a no-op: a description cleared on purpose stays empty
+        self.assertIs(m.Migration.operations[0].reverse_code, migrations.RunPython.noop)
+        self.assertEqual(LensLine.objects.get(code="premium").description, "")
         LensLine.objects.filter(code="premium").update(description="Admin wrote this")
-        self._run(m._swap(m.OLD, ""))
+        self._run(m._clear)
         self.assertEqual(LensLine.objects.get(code="premium").description, "Admin wrote this")
 
     def test_migration_invalidates_a_warm_catalog_cache(self):
@@ -829,10 +849,8 @@ class EliteDescriptionTests(_Imported):
         LensLine.objects.filter(code="premium").update(description=self.OLD)
         v = store.active_version()
         self.assertEqual(next(x for x in store.catalog_for(v).lines if x.code == "premium").description, self.OLD)
-        self._run(m._swap(m.OLD, ""))                       # cache is warm
+        self._run(m._clear)                                 # cache is warm
         self.assertEqual(next(x for x in store.catalog_for(v).lines if x.code == "premium").description, "")
-        self._run(m._swap("", m.OLD))                       # reverse invalidates too
-        self.assertEqual(next(x for x in store.catalog_for(v).lines if x.code == "premium").description, self.OLD)
 
     def test_core_description_untouched_and_api_shows_empty_elite(self):
         from lens_workflow.models import LensLine
