@@ -118,6 +118,8 @@ def _lock_and_revalidate_plan(plan: Plan) -> None:
                 locked = locked_instances.get(sp.instance.pk) if sp.instance is not None else None
                 if locked is None or (mp.product is not None and locked.product_id != mp.product.pk):
                     raise ValueError(f'待更新 SKU "{sp.row.sku}" 已不存在或归属变化，请重新检查')
+                if locked.sku != sp.row.sku:
+                    raise ValueError(f'待更新 SKU "{sp.row.sku}" 已被修改为 "{locked.sku}"，请重新检查')
                 sp.instance = locked
             for ip in sp.images:
                 if ip.copy_from is not None and not ProductImage.objects.filter(pk=ip.copy_from.pk).exists():

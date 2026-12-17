@@ -516,3 +516,31 @@ class ConcurrencyLockTests(ImportTestBase):
         # Ensure original DB state untouched (no extra batch or model created)
         self.assertEqual(ProductInfo.objects.filter(pk=p.pk).count(), 1)
         self.assertEqual(ProductImportBatch.objects.filter(status='applied').count(), 0)
+
+    def test_direct_apply_plan_rejects_renamed_sku_on_stale_update(self):
+        import importlib
+        apply_mod = importlib.import_module('Product.services.product_import.apply')
+
+        self.apply([row('3206', '3206-BLK-001', 'Black', price='24.95')])
+        inst = ProductInstance.objects.get(sku='3206-BLK-001')
+
+        # Build a plan that updates 3206-BLK-001
+        stale = run([row('3206', '3206-BLK-001', 'Matte Black', price='29.95')])
+        self.assertTrue(stale.ok)
+        self.assertEqual(stale.plan.summary()['skus_update'], 1)
+
+        # Concurrently retire/rename the instance before direct apply_plan() runs
+        ProductInstance.objects.filter(pk=inst.pk).update(
+            sku='3206-BLK-001-V1', slug='3206-blk-001-v1', online=False,
+        )
+
+        with self.assertRaises(ValueError) as ctx:
+            apply_mod.apply_plan(stale.plan, None)
+        self.assertIn('3206-BLK-001', str(ctx.exception))
+        self.assertIn('3206-BLK-001-V1', str(ctx.exception))
+
+        # Renamed instance must remain untouched
+        inst.refresh_from_db()
+        self.assertEqual(inst.sku, '3206-BLK-001-V1')
+        self.assertEqual(inst.color_display_name, 'Black')
+        self.assertEqual(inst.product.price, Decimal('24.95'))
