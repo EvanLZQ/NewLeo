@@ -20,7 +20,25 @@ from rest_framework.views import APIView
 from . import config as C
 from . import engine as E
 from . import store
-from .cart import check_add
+from .cart import REASON_SUNGLASSES_SUN_ONLY, check_add
+
+
+def _resolve_product_category(data):
+    """Resolve product category from optional sku (authoritative DB lookup) or
+    product_category. Missing/unknown values default to 'optical'."""
+    sku = (data.get("sku") or "").strip() if isinstance(data.get("sku"), str) else ""
+    if sku:
+        from Product.models import ProductInstance
+        inst = ProductInstance.objects.select_related("product").filter(sku=sku).first()
+        if inst is not None and inst.product_id:
+            raw = (inst.product.category or "").strip().lower()
+            return raw if raw in ("optical", "sunglasses", "clipon") else "optical"
+    raw = (
+        (data.get("product_category") or "").strip().lower()
+        if isinstance(data.get("product_category"), str)
+        else ""
+    )
+    return raw if raw in ("optical", "sunglasses", "clipon") else "optical"
 
 
 def _err(msg, code=status.HTTP_400_BAD_REQUEST):
@@ -132,6 +150,8 @@ class SelectionsView(APIView):
         eyes = E.make_eyes(cat, od, os_)
         blocked = cat != E.NON_RX and E.over_max_cyl(cfg, od, os_)
         found = {} if blocked else E.available_selections(catalog, cfg, cat, od, os_)
+        if _resolve_product_category(request.data) == "sunglasses":
+            found = {sel: lines for sel, lines in found.items() if sel.lens_type == "SUN"}
         rows = []
         for sel, lines in sorted(found.items(), key=lambda kv: (
                 kv[0].lens_type, kv[0].tint, kv[0].color, kv[0].depth or 0, kv[0].coating)):
@@ -168,6 +188,8 @@ class QuoteView(APIView):
                               color=s.get("color") or "",
                               depth=int(depth) if depth not in (None, "") else None,
                               coating=s.get("coating") or "N")
+            if _resolve_product_category(request.data) == "sunglasses" and sel.lens_type != "SUN":
+                return _err(REASON_SUNGLASSES_SUN_ONLY)
             q = E.quote(catalog, cfg, cat, od, os_, sel)
         except (E.SelectionError, ValueError) as exc:
             return _err(str(exc))
@@ -185,6 +207,8 @@ class ReaderQuoteView(APIView):
         catalog, v = _catalog()
         if catalog is None:
             return _err("Lens prices are being updated. Please try again in a few minutes.", 503)
+        if _resolve_product_category(request.data) == "sunglasses":
+            return _err(REASON_SUNGLASSES_SUN_ONLY)
         try:
             opts = E.quote_reader(catalog, cfg, _num(request.data.get("power"), "power"))
         except E.SelectionError as exc:

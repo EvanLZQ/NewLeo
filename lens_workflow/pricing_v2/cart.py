@@ -28,6 +28,21 @@ REASON_NO_TABLE = "Lens prices are being updated. Please try again in a few minu
 REASON_NEED_RX = "A prescription is required to price this lens"
 REASON_ADD = "ADD must be between +{lo} and +{hi} for {kind} lenses"
 REASON_GONE = "This lens option is no longer available for this prescription. Please choose your lenses again."
+REASON_SUNGLASSES_SUN_ONLY = (
+    "Only sun lenses (tinted, polarized, or mirrored) are available for sunglasses frames."
+)
+REASON_NON_RX_SUNGLASSES_ONLY = (
+    "Non-prescription ready-made sun lenses are only available for sunglasses frames."
+)
+REASON_FRAME_UNAVAILABLE = "This frame is currently unavailable or out of stock."
+
+
+def _product_category_of(complete_set):
+    """Return the frame's ProductInfo.category, defaulting missing/unknown to 'optical'."""
+    frame = getattr(complete_set, "frame", None)
+    product = getattr(frame, "product", None) if frame is not None else None
+    raw = (getattr(product, "category", None) or "").strip().lower()
+    return raw if raw in ("optical", "sunglasses", "clipon") else "optical"
 
 
 def is_v2(complete_set):
@@ -53,6 +68,11 @@ def selection_from_json(data):
         # Items saved before every line quoted Readers carry no line.
         return cat, None, {"power": E.Q(data["power"]), "coating": data["coating"],
                            "line": data.get("line") or ""}
+    if cat == E.NON_RX and data.get("non_rx_sunglasses") is True:
+        lens_type = data.get("lens_type") or "SUN"
+        if lens_type != "SUN":
+            raise E.SelectionError(REASON_SUNGLASSES_SUN_ONLY)
+        return cat, None, {"non_rx_sunglasses": True}
     depth = data.get("depth")
     sel = E.Selection(
         lens_type=data.get("lens_type") or "", tint=data.get("tint") or "",
@@ -103,6 +123,41 @@ def price(complete_set):
         category, sel, extra = selection_from_json(complete_set.lens_selection)
     except (E.SelectionError, ValueError, TypeError) as exc:
         raise LensUnavailable(f"Invalid lens selection: {exc}")
+
+    product_category = _product_category_of(complete_set)
+    if extra.get("non_rx_sunglasses"):
+        if product_category != "sunglasses":
+            raise LensUnavailable(REASON_NON_RX_SUNGLASSES_ONLY)
+        frame = getattr(complete_set, "frame", None)
+        if frame is None or not getattr(frame, "online", False) or (getattr(frame, "stock", 0) or 0) <= 0:
+            raise LensUnavailable(REASON_FRAME_UNAVAILABLE)
+        version = store.active_version()
+        unit = Decimal("0.00")
+        label = "Non-prescription Sun Lenses"
+        items = [{"component": "lens", "label": label, "price": 0.0, "tier": "included",
+                  "lens_index": "", "free_upgrade": False}]
+        snapshot = {
+            "category": category,
+            "non_rx_sunglasses": True,
+            "line": "",
+            "index": "",
+            "charged_index": "",
+            "free_upgrade": False,
+            "unit_price": "0.00",
+            "blocks": [],
+            "selection": {"lens_type": "SUN", "tint": None, "color": None, "depth": None, "coating": "N"},
+            "version_id": version.pk if version else None,
+            "version_label": version.label if version else "",
+            "computed_at": timezone.now().isoformat(),
+            "items": items,
+        }
+        return {"lens_price": unit, "frozen": False, "snapshot": snapshot, "items": items,
+                "version": version, "line": "", "pricing_rx": {}}
+
+    if product_category == "sunglasses":
+        if category == E.READERS or (sel is not None and sel.lens_type != "SUN"):
+            raise LensUnavailable(REASON_SUNGLASSES_SUN_ONLY)
+
     version = store.active_version()
     if version is None:
         raise LensUnavailable(REASON_NO_TABLE)

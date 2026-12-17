@@ -16,6 +16,11 @@ def selection_labels(sel, cfg=None):
         "index_option": None, "reader_strength": None, "coatings": [],
     }
     bits = [out["lens_type"]]
+    if sel.get("category") == "NON_RX" and sel.get("non_rx_sunglasses") is True:
+        out["function_path"] = "Sun Lenses (Included)"
+        bits.append(out["function_path"])
+        out["summary"] = " / ".join(str(b) for b in bits if b)
+        return out
     if sel.get("category") == "READERS":
         out["reader_strength"] = f"+{sel.get('power')}"
         coat = next((c["label"] for c in cfg["reader_coatings"] if c["code"] == sel.get("coating")),

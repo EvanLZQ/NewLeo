@@ -656,6 +656,47 @@ class ApiTests(_Imported):
                                      "os": {"sph": "-1"}})
         self.assertEqual(r.data["unavailable_reason"], "Max CYL is 6.00D")
 
+    def test_sunglasses_api_only_allows_sun_lenses(self):
+        from Order.tests import _frame
+        sun_frame = _frame("API-SUN-1", "24.95")
+        sun_frame.product.category = "sunglasses"
+        sun_frame.product.save(update_fields=["category"])
+
+        # Optical / missing category returns CLEAR, PHOTOCHROMIC, SUN
+        base_rx = {"category": "SINGLE_VISION", "od": {"sph": "-1.00"}, "os": {"sph": "-1.00"}}
+        r_opt = self.post("selections", base_rx)
+        self.assertEqual(r_opt.status_code, 200)
+        self.assertEqual({s["lens_type"] for s in r_opt.data["selections"]}, {"CLEAR", "PHOTOCHROMIC", "SUN"})
+
+        # Sunglasses by product_category or sku returns ONLY SUN
+        for extra in ({"product_category": "sunglasses"}, {"sku": sun_frame.sku}):
+            r_sun = self.post("selections", {**base_rx, **extra})
+            self.assertEqual(r_sun.status_code, 200)
+            self.assertTrue(r_sun.data["selections"])
+            self.assertEqual({s["lens_type"] for s in r_sun.data["selections"]}, {"SUN"})
+
+            # Quote rejects CLEAR and PHOTOCHROMIC
+            r_clear = self.post("quote", {**base_rx, **extra, "selection": {"lens_type": "CLEAR", "coating": "N"}})
+            self.assertEqual(r_clear.status_code, 400)
+            self.assertIn("sun lenses", r_clear.data["detail"].lower())
+
+            r_photo = self.post("quote", {
+                **base_rx, **extra, "selection": {"lens_type": "PHOTOCHROMIC", "color": "gray", "coating": "N"},
+            })
+            self.assertEqual(r_photo.status_code, 400)
+
+            # Quote allows SUN
+            r_ok = self.post("quote", {
+                **base_rx, **extra,
+                "selection": {"lens_type": "SUN", "tint": "SOLID", "color": "gray", "depth": 80, "coating": "N"},
+            })
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertTrue(r_ok.data["cards"])
+
+            # Reader quote rejected for sunglasses
+            r_reader = self.post("reader-quote", {"power": "1.50", **extra})
+            self.assertEqual(r_reader.status_code, 400)
+
 
 # ── database: cart / order ───────────────────────────────────────────────────
 
@@ -772,3 +813,101 @@ class CartTests(_Imported):
         r = self.c.post("/api/order/createcompleteset", {"frame": {"sku": self.frame.sku}}, format="json")
         self.assertEqual(r.status_code, 201, r.content)
         self.assertEqual(r.data["sub_total"], "20.00")
+
+    def test_sunglasses_cart_rejects_clear_photochromic_readers_and_allows_sun(self):
+        from Order.tests import _frame
+        sun_frame = _frame("CART-SUN-1", "24.95")
+        sun_frame.product.category = "sunglasses"
+        sun_frame.product.save(update_fields=["category"])
+        sun_frame.online = True
+        sun_frame.stock = 5
+        sun_frame.save(update_fields=["online", "stock"])
+        rx = self._rx(sphere_r=-1.5, sphere_l=-1.5)
+
+        for bad_sel in (
+            {"category": "SINGLE_VISION", "lens_type": "CLEAR", "coating": "N", "line": "economic", "index": "1.56"},
+            {"category": "SINGLE_VISION", "lens_type": "PHOTOCHROMIC", "color": "gray", "coating": "N",
+             "line": "economic", "index": "1.56"},
+            {"category": "READERS", "power": "1.50", "coating": "N", "line": "economic"},
+        ):
+            body = {"frame": {"sku": sun_frame.sku}, "lens_selection": bad_sel}
+            if bad_sel["category"] != "READERS":
+                body["prescription"] = {"id": rx.id}
+            res = self.c.post("/api/order/createcompleteset", body, format="json")
+            self.assertEqual(res.status_code, 400, (bad_sel, res.content))
+            self.assertIn("sun lenses", str(res.content).lower())
+
+        # Prescription SUN lens succeeds on sunglasses frame
+        ok_sel = {
+            "category": "SINGLE_VISION", "lens_type": "SUN", "tint": "SOLID",
+            "color": "gray", "depth": 80, "coating": "N", "line": "economic", "index": "1.56",
+        }
+        res_ok = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": sun_frame.sku}, "lens_selection": ok_sel, "prescription": {"id": rx.id}},
+            format="json",
+        )
+        self.assertEqual(res_ok.status_code, 201, res_ok.content)
+        self.assertEqual(res_ok.data["sub_total"], "49.90")  # 24.95 + 24.95
+
+    def test_sunglasses_non_rx_direct_add_server_priced_and_enforces_stock_and_category(self):
+        from Order.tests import _frame
+        sun_frame = _frame("CART-SUN-NONRX", "24.95")
+        sun_frame.product.category = "sunglasses"
+        sun_frame.product.save(update_fields=["category"])
+        sun_frame.online = True
+        sun_frame.stock = 3
+        sun_frame.save(update_fields=["online", "stock"])
+
+        sel = {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True}
+
+        # Client tampered price ($0.01) is ignored; server prices at frame price + $0.00
+        res = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": sun_frame.sku},
+                "lens_selection": sel,
+                "sub_total": 0.01,
+                "frontend_price_snapshot": {"frame": 0.01, "lens": 0, "coatings": {}},
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201, res.content)
+        self.assertEqual(res.data["sub_total"], "24.95")
+        self.assertFalse(res.data["price_check"]["match"])
+        self.assertEqual(res.data["price_check"]["backend_sub_total"], 24.95)
+        self.assertIs(res.data["is_prescription_required"], False)
+        self.assertEqual(res.data["lens_type"], "Non-prescription")
+        self.assertIn("Sun Lenses (Included)", res.data["lens_summary"])
+
+        # Rejects optical frame attempting to use $0 non_rx_sunglasses
+        self.frame.online = True
+        self.frame.stock = 5
+        self.frame.save(update_fields=["online", "stock"])
+        res_opt = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": self.frame.sku}, "lens_selection": sel},
+            format="json",
+        )
+        self.assertEqual(res_opt.status_code, 400)
+
+        # Rejects offline sunglasses frame
+        sun_frame.online = False
+        sun_frame.save(update_fields=["online"])
+        res_offline = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": sun_frame.sku}, "lens_selection": sel},
+            format="json",
+        )
+        self.assertEqual(res_offline.status_code, 400)
+
+        # Rejects zero-stock sunglasses frame
+        sun_frame.online = True
+        sun_frame.stock = 0
+        sun_frame.save(update_fields=["online", "stock"])
+        res_oos = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": sun_frame.sku}, "lens_selection": sel},
+            format="json",
+        )
+        self.assertEqual(res_oos.status_code, 400)
