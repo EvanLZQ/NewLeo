@@ -175,8 +175,10 @@ def _apply(plan, zindex, batch, writer):
                         filename = f'{ip.image_type}_{inst.sku}{ext}'
                 path = writer.save('product_images', filename, data)
                 alt = f'{inst.sku} try-on' if ip.image_type == 'tryon' else f'{inst.sku}-img'
+                wb = bool(ip.white_background) if ip.image_type in ('carousel', 'detail') else False
                 img = ProductImage(productInstance=inst, image_type=ip.image_type,
-                                   sort_order=ip.sort_order, alt=alt[:100])
+                                   sort_order=ip.sort_order, alt=alt[:100],
+                                   white_background=wb)
                 img.image.name = path
                 img.save()
                 _record(batch, 'productimage', img, Item.ACTION_CREATE,

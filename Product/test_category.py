@@ -2,7 +2,9 @@ import json
 from decimal import Decimal
 
 from django.contrib.auth import get_user_model
-from django.test import TestCase
+from django.db import connection
+from django.db.migrations.executor import MigrationExecutor
+from django.test import TestCase, TransactionTestCase
 from django.urls import reverse
 from rest_framework.test import APIClient
 
@@ -122,3 +124,89 @@ class ProductCategoryTests(TestCase):
         res_clip = api.get('/api/products/paged_product', {'category': 'clipon'})
         self.assertEqual(res_clip.status_code, 200)
         self.assertEqual([p['model_number'] for p in res_clip.data['results']], ['CAT-CLIP'])
+
+
+class ProductMigration0017To0019Tests(TransactionTestCase):
+    """Verify migrating existing rows from 0017 -> 0019 preserves data and applies defaults."""
+
+    def test_migrate_0017_to_0019_defaults_and_relationships(self):
+        executor = MigrationExecutor(connection)
+        latest_targets = executor.loader.graph.leaf_nodes('Product')
+        migrate_from = [('Product', '0017_protect_productreview')]
+        migrate_to = [('Product', '0019_productinfo_category')]
+
+        try:
+            executor.migrate(migrate_from)
+            old_apps = executor.loader.project_state(migrate_from).apps
+            OldProductInfo = old_apps.get_model('Product', 'ProductInfo')
+            OldProductInstance = old_apps.get_model('Product', 'ProductInstance')
+            OldProductImage = old_apps.get_model('Product', 'ProductImage')
+            OldProductTag = old_apps.get_model('Product', 'ProductTag')
+
+            product = OldProductInfo.objects.create(
+                model_number='MIG0017',
+                name='Legacy Optical Frame',
+                price=Decimal('29.95'),
+                letter_size='M',
+                string_size='52-18-140',
+                frame_weight=20,
+                frame_width=136,
+                lens_width=52,
+                bridge=18,
+                temple_length=140,
+                lens_height=40,
+                upper_wearable_width=140,
+                lower_wearable_width=132,
+                nose_pad='Standard',
+                frame_style='Full-Rim',
+            )
+            tag = OldProductTag.objects.create(category='Material', name='Acetate', slug='mig-acetate')
+            tag.product.add(product)
+            inst = OldProductInstance.objects.create(
+                product=product,
+                sku='MIG0017-BLK-001',
+                slug='mig0017-blk-001',
+                price=Decimal('29.95'),
+                color_base_name='black',
+                color_display_name='Black',
+                stock=8,
+                online=True,
+            )
+            img = OldProductImage.objects.create(
+                productInstance=inst,
+                image='product_images/legacy_01.jpg',
+                alt='legacy',
+                image_type='carousel',
+                sort_order=0,
+            )
+
+            # Migrate forward through 0018 (white_background) and 0019 (category)
+            executor = MigrationExecutor(connection)
+            executor.loader.build_graph()
+            executor.migrate(migrate_to)
+            new_apps = executor.loader.project_state(migrate_to).apps
+
+            NewProductInfo = new_apps.get_model('Product', 'ProductInfo')
+            NewProductInstance = new_apps.get_model('Product', 'ProductInstance')
+            NewProductImage = new_apps.get_model('Product', 'ProductImage')
+
+            migrated_product = NewProductInfo.objects.get(pk=product.pk)
+            self.assertEqual(migrated_product.model_number, 'MIG0017')
+            self.assertEqual(migrated_product.category, 'optical')
+            self.assertEqual(
+                list(migrated_product.productTag.values_list('name', flat=True)),
+                ['Acetate'],
+            )
+
+            migrated_inst = NewProductInstance.objects.get(pk=inst.pk)
+            self.assertEqual(migrated_inst.sku, 'MIG0017-BLK-001')
+            self.assertEqual(migrated_inst.product_id, product.pk)
+
+            migrated_img = NewProductImage.objects.get(pk=img.pk)
+            self.assertEqual(migrated_img.productInstance_id, inst.pk)
+            self.assertEqual(migrated_img.image.name, 'product_images/legacy_01.jpg')
+            self.assertFalse(migrated_img.white_background)
+        finally:
+            executor = MigrationExecutor(connection)
+            executor.loader.build_graph()
+            executor.migrate(latest_targets)

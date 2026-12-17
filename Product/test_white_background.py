@@ -1,16 +1,21 @@
 import io
 import shutil
 import tempfile
+import zipfile
 from decimal import Decimal
 
+from openpyxl import Workbook
 from PIL import Image
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase, override_settings
 
 from Product.admin import CarouselDetailImageInline, TryonMaskImageInline
-from Product.models import ProductImage, ProductInfo, ProductInstance
+from Product.models import ProductImage, ProductInfo, ProductInstance, ProductTag
 from Product.serializer import ProductInstanceSerializer, ProductSerializer, storefront_prefetches
+from Product.services import product_import as pi
 from Product.services.product_import.images import detect_white_background, inspect
+from Product.services.product_import.schema import COLUMNS
+from Supplier.models import SupplierInfo
 
 
 def _make_image_bytes(size=(200, 100), bg=(255, 255, 255), fmt='JPEG', center_rect=True):
@@ -183,3 +188,68 @@ class ProductImageWhiteBackgroundSerializerTests(TestCase):
         inst_data = serialized['productInstance'][0]
         self.assertEqual(inst_data['carousel_img_white_bg'], [False, True, True])
         self.assertEqual(inst_data['detail_img_white_bg'], [False, True])
+
+        # Verify non-prefetched ProductInstanceSerializer queries ProductImage only once
+        fresh = ProductInstance.objects.select_related('product', 'color_img').prefetch_related('productPromotion').get(pk=self.inst.pk)
+        with self.assertNumQueries(1):
+            non_prefetched = ProductInstanceSerializer(fresh).data
+        self.assertEqual(non_prefetched['carousel_img_white_bg'], [False, True, True])
+        self.assertEqual(non_prefetched['detail_img_white_bg'], [False, True])
+
+    def test_excel_importer_persists_white_background_to_serializer(self):
+        priv_dir = tempfile.mkdtemp(prefix='elw_whitebg_priv_')
+        self.addCleanup(lambda: shutil.rmtree(priv_dir, ignore_errors=True))
+        SupplierInfo.objects.get_or_create(name='WhiteBg Factory')
+        ProductTag.objects.get_or_create(name='Rectangle', category='Shape', defaults={'slug': 'wb-rect'})
+        ProductTag.objects.get_or_create(name='Acetate', category='Material', defaults={'slug': 'wb-ace'})
+
+        keys = [c.key for c in COLUMNS]
+        wb = Workbook()
+        ws = wb.active
+        ws.title = 'Products'
+        ws.append(keys)
+        ws.append([c.zh for c in COLUMNS])
+        row = {
+            'model_number': 'WB-XL-01', 'sku': 'WB-XL-01-BLK-001',
+            'color_display_name': 'Black', 'name': 'WhiteBg Excel Frame',
+            'supplier': 'WhiteBg Factory', 'description': 'Desc',
+            'price': '29.95', 'rmb_price': '25', 'letter_size': 'M',
+            'lens_width': '52', 'bridge': '18', 'temple_length': '140',
+            'lens_height': '40', 'frame_width': '138',
+            'upper_wearable_width': '142', 'lower_wearable_width': '132',
+            'frame_weight': '20', 'pd_lower_range': '58', 'pd_upper_range': '72',
+            'gender': 'Unisex', 'nose_pad': 'Standard', 'frame_style': 'Full-Rim',
+            'bifocal': 'FALSE', 'shapes': 'Rectangle', 'materials': 'Acetate',
+            'color_base': 'black', 'stock': '10',
+        }
+        ws.append([row.get(k) for k in keys])
+        xlsx_buf = io.BytesIO()
+        wb.save(xlsx_buf)
+        xlsx_buf.seek(0)
+        xlsx_buf.name = 'Products.xlsx'
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, 'w') as zf:
+            zf.writestr('WB-XL-01-BLK-001/01.jpg', _make_image_bytes(size=(1200, 600), bg=(255, 255, 255), fmt='JPEG'))
+            zf.writestr('WB-XL-01-BLK-001/02.jpg', _make_image_bytes(size=(1200, 600), bg=(245, 245, 245), fmt='JPEG'))
+            zf.writestr('WB-XL-01-BLK-001/detail_01.jpg', _make_image_bytes(size=(1200, 600), bg=(255, 255, 255), fmt='JPEG'))
+            zf.writestr('WB-XL-01-BLK-001/tryon.png', _make_alpha_png_bytes(size=(740, 320)))
+            zf.writestr('WB-XL-01-BLK-001/mask.png', _make_image_bytes(size=(1200, 600), bg=(255, 255, 255), fmt='PNG'))
+        zip_buf.seek(0)
+        zip_buf.name = 'images.zip'
+
+        with override_settings(MEDIA_ROOT=self.tmpdir, PRIVATE_MEDIA_ROOT=priv_dir):
+            check_res = pi.check(xlsx_buf, zip_buf, pi.Options())
+            self.assertTrue(check_res.ok, [i.message for i in check_res.issues.errors])
+            pi.apply(check_res)
+
+        inst = ProductInstance.objects.get(sku='WB-XL-01-BLK-001')
+        # Try-on and mask must always have white_background=False
+        self.assertFalse(inst.productImage.get(image_type='tryon').white_background)
+        self.assertFalse(inst.productImage.get(image_type='mask').white_background)
+
+        data = ProductInstanceSerializer(inst).data
+        self.assertEqual(len(data['carousel_img']), 2)
+        self.assertEqual(data['carousel_img_white_bg'], [True, False])
+        self.assertEqual(len(data['detail_img']), 1)
+        self.assertEqual(data['detail_img_white_bg'], [True])

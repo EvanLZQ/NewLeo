@@ -10,14 +10,15 @@ __all__ = ['ProductSerializer', 'ProductInstanceSerializer',
            'TryOnFrameSerializer', 'first_tryon_url', 'storefront_prefetches']
 
 
-def first_tryon_url(instance):
+def first_tryon_url(instance, *, images=None):
     """URL of the colour's try-on cut-out, or None if it has none.
 
     Same tolerance as mask_img: several rows -> the lowest id wins. Reads
     the (usually prefetched) productImage relation, so no extra queries.
     """
+    source = images if images is not None else instance.productImage.all()
     rows = sorted(
-        (img for img in instance.productImage.all()
+        (img for img in source
          if img.image_type == 'tryon' and img.image),
         key=lambda img: img.id,
     )
@@ -151,11 +152,22 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
         # Needed to build the /products/:model/:sku link (e.g. from the cart).
         return obj.product.model_number if obj.product else ''
 
+    def _all_images(self, obj):
+        # Cache ordered image rows per serialized instance so URL lists,
+        # white_background flags, mask_img and tryon_img all read one
+        # consistent snapshot (and non-prefetched endpoints do one query).
+        cache = getattr(self, '_instance_images_cache', None)
+        key = id(obj)
+        if cache is not None and key in cache:
+            return cache[key]
+        rows = list(obj.productImage.all())
+        if cache is not None:
+            cache[key] = rows
+        return rows
+
     def _images_of_type(self, obj, image_type):
-        # Uses prefetched productImage relation — no extra DB queries, and
-        # guarantees URL and white_bg lists stay aligned in the exact same order.
         return [
-            img for img in obj.productImage.all()
+            img for img in self._all_images(obj)
             if img.image_type == image_type and img.image
         ]
 
@@ -192,7 +204,7 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
         # mask rows returns None so the frontend can skip the overlay
         # entirely instead of crashing on a missing image.
         masks = sorted(
-            (img for img in obj.productImage.all()
+            (img for img in self._all_images(obj)
              if img.image_type == 'mask' and img.image),
             key=lambda img: img.id,
         )
@@ -203,14 +215,25 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
     def get_tryon_img(self, obj):
         # Transparent frame cut-out for the photo try-on. None means "this
         # colour has no try-on image" and the storefront hides the button.
-        return first_tryon_url(obj)
+        return first_tryon_url(obj, images=self._all_images(obj))
 
     def get_color_img_url(self, obj):
         img_url = obj.color_img.color_img.url if obj.color_img else ''
         return f'{settings.MEDIA_BASE_URL}{img_url}'
 
     def to_representation(self, obj):
-        rep = super().to_representation(obj)
+        cache = getattr(self, '_instance_images_cache', None)
+        created_cache = cache is None
+        if created_cache:
+            cache = {}
+            self._instance_images_cache = cache
+        key = id(obj)
+        try:
+            rep = super().to_representation(obj)
+        finally:
+            cache.pop(key, None)
+            if created_cache:
+                delattr(self, '_instance_images_cache')
         rep.pop('created_at', None)
         rep.pop('updated_at', None)
         rep.pop('id', None)
