@@ -42,7 +42,7 @@ def _frame(sku, price):
         nose_pad='Standard',
         frame_style='Full-Rim',
     )
-    return ProductInstance.objects.create(
+    return ProductInstance.objects.create(online=True, stock=10, 
         product=product,
         sku=sku,
         price=price,

@@ -341,6 +341,10 @@ def _rate(scope, default):
     return None if value.lower() in ('off', 'none', '0') else value
 
 
+# Round 5 (#5): frames with stock <= 0 cannot be added/checked out. Set to
+# False to enforce only `online` (see Product/availability.py).
+FRAME_STOCK_ENFORCED = os.environ.get('FRAME_STOCK_ENFORCED', 'True').lower() not in ('0', 'false', 'no')
+
 # Why production showed DEFAULT_THROTTLE_RATES = None: DRF's default is
 # {'user': None, 'anon': None} and the only throttle in use (avatar upload)
 # carried its own rate, so no scoped rate was ever configured. These are

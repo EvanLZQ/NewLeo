@@ -21,6 +21,12 @@ class OrderInfo(models.Model):
     order_status = models.CharField(max_length=50, db_index=True,
                                     choices=[('NULL', 'Null'), ('PROCESSING', 'Processing'), ('SHIPPED', 'Shipped'),
                                              ('DELIVERED', 'Delivered'), ('COMPLETE', 'Complete'), ('CANCELED', 'Canceled'), ('REFUND', 'Refund')], default='PROCESSING')
+    # A guest pending order remembers the guest cart its session named when
+    # it was created (written in the order's own transaction). The sign-in
+    # merge of that cart consumes it, so a merge that overlaps the checkout
+    # still finds the session's own order. A plain id (no FK): nothing locks
+    # the cart row, and the cart may be deleted after the merge.
+    guest_cart_ref = models.PositiveBigIntegerField(null=True, blank=True, db_index=True, editable=False)
     refound_status = models.CharField(max_length=20, blank=True)
     # max_digits 8 (was 5 = $999.99 cap): a refund or shipping charge above
     # that used to abort the save with a DataError.
@@ -327,6 +333,13 @@ class CompleteSet(models.Model):
     sub_color = models.CharField(max_length=50, blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    # #8: one "Add to Cart" press and its retries. Set only by the storefront's
+    # keyed create; NULL for legacy creates, admin and seed rows. Never
+    # returned by the API. Cleared when the pair is edited.
+    add_key = models.UUIDField(null=True, blank=True, editable=False)
+    # sha256 of the canonical pair config the key was first used with.
+    # Nullable on purpose so a rolled-back codebase can still INSERT.
+    add_fingerprint = models.CharField(max_length=64, null=True, blank=True, editable=False)
 
     def save(self, *args, **kwargs):
         self.sub_total = OrderService.calculate_complete_set_sub_total(self)
@@ -334,6 +347,11 @@ class CompleteSet(models.Model):
 
     class Meta:
         db_table = 'CompleteSet'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['add_key'], condition=models.Q(add_key__isnull=False),
+                name='completeset_add_key_uniq'),
+        ]
         verbose_name = 'Complete Set'
         verbose_name_plural = 'Complete Sets'
 

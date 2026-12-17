@@ -13,7 +13,8 @@ Signed-in customer U owns CompleteSet S when
     before it was added to a cart).
 
 A guest (signed-out) session owns S when
-  * S is in this session's guest cart (``session['guest_cart_id']``), or
+  * S is in this session's guest cart (``session['guest_cart_id']``) and no
+    account has claimed it (``created_by`` empty), or
   * S is not on an order, has no ``created_by``, and carries this session's
     guest token (``session['cart_owner_token']``).
 
@@ -121,7 +122,10 @@ def owned_complete_sets_q(request):
     q = None
     guest_cart_id = request.session.get('guest_cart_id') if hasattr(request, 'session') else None
     if guest_cart_id:
-        q = Q(shoppingcart__id=guest_cart_id)
+        # Membership alone is not ownership: once an account has claimed the
+        # pair (created_by set) a guest session that still lists it in its
+        # cart (two sessions sharing one browser token) loses all access.
+        q = Q(shoppingcart__id=guest_cart_id, created_by__isnull=True)
     if session_q is not None:
         q = session_q if q is None else (q | session_q)
     return q
@@ -147,6 +151,23 @@ def get_owned_complete_set(request, set_id):
     return CompleteSet.objects.get(pk=pk)
 
 
+def lock_owned_complete_set(request, set_id):
+    """The CompleteSet, row-locked, if this request STILL owns it once the lock
+    is held, else None. Call inside ``transaction.atomic``: ownership is judged
+    on the committed state after any competing claim (attach_for_account locks
+    the same row), and the returned instance is fresh, so saving it cannot
+    write back stale ownership fields."""
+    from .models import CompleteSet
+    try:
+        set_id = int(set_id)
+    except (TypeError, ValueError):
+        return None
+    locked = CompleteSet.objects.select_for_update().filter(pk=set_id).first()
+    if locked is None:
+        return None
+    return get_owned_complete_set(request, set_id)
+
+
 def caller_owns_complete_set(request, set_id):
     return owned_complete_sets(request).filter(id=set_id).exists()
 
@@ -161,6 +182,122 @@ def stamp_new_complete_set(request, complete_set):
     CompleteSet.objects.filter(pk=complete_set.pk).update(**fields)
     for key, value in fields.items():
         setattr(complete_set, key, value)
+
+
+def attach_for_account(user, complete_set_ids, request=None, require_owned=False,
+                       recover_order_id=None, recover_cart_id=None):
+    """The ids among ``complete_set_ids`` that ``user`` may hold in an account
+    cart, claiming unclaimed guest-made pairs on the way.
+
+    The candidate rows are locked (pk order, so concurrent attachers cannot
+    deadlock) and judged AFTER the lock, so two accounts holding the same
+    guest token cannot both attach one pair: the second sees it claimed.
+    Allowed: pairs nobody has claimed (guest-made; claimed now unless already
+    on an order) and pairs the account already owns. Refused: a pair claimed
+    by another account, or placed on another account's order. With
+    ``require_owned`` the request's own ownership rule is applied as well
+    (pairs from a client-supplied id list). Call inside ``transaction.atomic``.
+
+    ``recover_order_id`` is the signed-out session's own pending guest order
+    (``session['guest_pending_order_id']``): a guest who signs in mid-checkout
+    keeps the pairs of THAT order, which are then claimed like any other
+    (exclusive ownership, every other guest hold revoked) and stay on the
+    order. Pairs on any other guest order (completed, cancelled, someone
+    else's) are refused. ``recover_cart_id`` is the guest cart being merged:
+    the pending order the checkout tied to that cart (``guest_cart_ref``,
+    written in the order's own transaction) is the session's own order even
+    when the session has not learned its id yet. Those order rows are locked
+    before the pair rows (the cleanup's order) and read again after them.
+    """
+    from .models import CompleteSet
+    ids = sorted({int(i) for i in complete_set_ids})
+    if not ids:
+        return []
+    # Lock order: order rows FIRST, then pair rows (each in pk order), the
+    # order the checkout cleanup (_cancel_orders) takes them in; taking the
+    # pairs first deadlocked against it. Which orders are recoverable does not
+    # depend on the pairs, so the known ones are read (and locked) first.
+    # A pending order whose transaction was still open when we started holds
+    # the pair locks and only becomes visible once we have waited for them, so
+    # the orders are read once more after the pair locks (plain read: no lock
+    # is taken after the pairs; the pair locks already serialise us with
+    # anything that would free or re-attach those pairs).
+    recoverable = set()
+    own = None
+    if recover_order_id is not None or recover_cart_id is not None:
+        from .models import OrderInfo
+        own = Q()
+        if recover_order_id is not None:
+            own |= Q(pk=recover_order_id)
+        if recover_cart_id is not None:
+            own |= Q(guest_cart_ref=recover_cart_id)
+
+        def _recoverable(locked):
+            qs = OrderInfo.objects.filter(
+                own, customer__isnull=True, payment_status='UNPAID').exclude(order_status='CANCELED')
+            if locked:
+                qs = qs.select_for_update().order_by('pk')
+            return set(qs.values_list('pk', flat=True))
+        recoverable = _recoverable(locked=True)
+    list(CompleteSet.objects.select_for_update().filter(pk__in=ids).order_by('pk').values_list('pk', flat=True))
+    if own is not None:
+        recoverable |= _recoverable(locked=False)
+    rows = list(CompleteSet.objects.filter(pk__in=ids).values(
+        'pk', 'created_by_id', 'order_id', 'order__customer_id'))
+    allowed_by_request = None
+    if require_owned and request is not None:
+        allowed_by_request = set(owned_complete_sets(request).filter(
+            pk__in=ids).values_list('pk', flat=True))
+    ok, to_claim = [], []
+    for r in rows:
+        if allowed_by_request is not None and r['pk'] not in allowed_by_request:
+            continue
+        if r['created_by_id'] not in (None, user.pk):
+            continue
+        on_recovered_order = False
+        if r['order_id'] is not None:
+            if r['order__customer_id'] is None:
+                # A guest order's pair: only this session's pending order.
+                if r['order_id'] not in recoverable:
+                    continue
+                on_recovered_order = True
+            elif r['order__customer_id'] != user.pk:
+                continue
+        ok.append(r['pk'])
+        if r['created_by_id'] is None and (r['order_id'] is None or on_recovered_order):
+            to_claim.append(r['pk'])
+    if to_claim:
+        claim_for_account(user, to_claim, order_ids=recoverable)
+    return ok
+
+
+def claim_for_account(user, complete_set_ids, order_ids=()):
+    """Pairs a signed-out browser made, once they are in ``user``'s cart, belong
+    to that account (not to whoever later holds the browser token). Only rows
+    nobody has claimed and that are not on an order (or are on one of ``order_ids``,
+    the session's own pending guest order) are touched."""
+    from .models import CompleteSet
+    ids = list(complete_set_ids)
+    if not ids:
+        return 0
+    on_order = Q(order__isnull=True)
+    if order_ids:
+        on_order |= Q(order_id__in=list(order_ids))
+    claimed = list(CompleteSet.objects.filter(
+        on_order, pk__in=ids, created_by__isnull=True,
+    ).values_list('pk', flat=True))
+    if not claimed:
+        return 0
+    updated = CompleteSet.objects.filter(pk__in=claimed).update(created_by=user, guest_token='')
+    # Revoke every other guest session's hold: a signed-out cart (no account
+    # attached) that lists the pair loses it (e.g. a second session that
+    # shares the browser guest token and added the same pair).
+    from Customer.models import ShoppingCart
+    through = ShoppingCart.eyeglasses_set.through
+    through.objects.filter(
+        completeset_id__in=claimed, shoppingcart__customer__isnull=True,
+    ).delete()
+    return updated
 
 
 # ── Prescription uploads ─────────────────────────────────────────────────────

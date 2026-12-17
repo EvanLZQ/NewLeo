@@ -164,13 +164,25 @@ def _merge_session_guest_cart(request, shopping_cart):
     guest_cart_id = request.session.get("guest_cart_id")
     if not guest_cart_id:
         return
-    if guest_cart_id != shopping_cart.id:
+    if guest_cart_id == shopping_cart.id:
+        del request.session["guest_cart_id"]
+        return
+    # The merge and the session's release of the guest cart commit together:
+    # a guest add that waited on the cart lock re-reads the stored session
+    # once the lock is free, and finds the cart is no longer this session's
+    # (guest_cart_closed) -- also for a cart kept because it still holds a
+    # refused pair.
+    from django.db import transaction
+    with transaction.atomic():
         try:
             guest_cart = ShoppingCart.objects.get(id=guest_cart_id)
-            shopping_cart.merge_with(guest_cart)
+            shopping_cart.merge_with(
+                guest_cart, pending_order_id=request.session.get("guest_pending_order_id"))
         except ShoppingCart.DoesNotExist:
             pass
-    del request.session["guest_cart_id"]
+        del request.session["guest_cart_id"]
+        if request.session.session_key:
+            request.session.save()
 
 
 @api_view(['POST'])
@@ -238,10 +250,26 @@ def updateShoppingCart(request, cart_id):
         with transaction.atomic():
             ShoppingCart.objects.select_for_update().get(pk=shopping_cart.pk)
             if add_ids:
-                # Only items this caller owns that are not on an order.
-                allowed = owned_complete_sets(request).filter(
-                    id__in=add_ids, order__isnull=True).values_list('id', flat=True)
-                shopping_cart.eyeglasses_set.add(*CompleteSet.objects.filter(id__in=list(allowed)))
+                # Only items this caller owns that are not on an order, judged
+                # after the rows are locked (two accounts holding one guest
+                # token cannot both attach the same pair).
+                from Order.ownership import attach_for_account
+                wanted = list(owned_complete_sets(request).filter(
+                    id__in=add_ids, order__isnull=True).values_list('id', flat=True))
+                allowed = attach_for_account(
+                    request.user, wanted, request=request, require_owned=True)
+                to_add = list(CompleteSet.objects.filter(id__in=allowed).select_related('frame'))
+                # #5: a frame that cannot be sold cannot be NEWLY added. Pairs
+                # already in the cart are not re-checked (the cart shows a
+                # notice), so removing something else never breaks.
+                already = set(shopping_cart.eyeglasses_set.filter(
+                    id__in=[c.id for c in to_add]).values_list('id', flat=True))
+                from Product.availability import blocked_items, blocked_items_body
+                blocked = blocked_items([c for c in to_add if c.id not in already])
+                if blocked:
+                    transaction.set_rollback(True)
+                    return Response(blocked_items_body(blocked), status=status.HTTP_409_CONFLICT)
+                shopping_cart.eyeglasses_set.add(*to_add)
             if remove_ids:
                 shopping_cart.eyeglasses_set.remove(*remove_ids)
         return Response(ShoppingCartSerializer(shopping_cart).data, status=status.HTTP_200_OK)

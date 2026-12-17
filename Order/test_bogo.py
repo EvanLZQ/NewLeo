@@ -46,7 +46,7 @@ def _frame(sku, price):
         lens_height=40, upper_wearable_width=130, lower_wearable_width=125,
         nose_pad='Standard', frame_style='Full-Rim',
     )
-    return ProductInstance.objects.create(
+    return ProductInstance.objects.create(online=True, stock=10, 
         product=product, sku=sku, price=price,
         color_base_name='black', color_display_name='Black',
     )

@@ -288,7 +288,7 @@ class AdminZhFixesTest(TestCase):
             upper_wearable_width=140,
             lower_wearable_width=130,
         )
-        cls.sku = ProductInstance.objects.create(
+        cls.sku = ProductInstance.objects.create(online=True, stock=10, 
             product=cls.product,
             sku='ZHTEST01-BLK',
             color_display_name='Black',
@@ -526,7 +526,7 @@ class AdminChoicesZhTest(TestCase):
             upper_wearable_width=140,
             lower_wearable_width=130,
         )
-        cls.sku = ProductInstance.objects.create(
+        cls.sku = ProductInstance.objects.create(online=True, stock=10, 
             product=cls.product,
             sku='CHOICESREG01-BLK',
             color_display_name='Black',
