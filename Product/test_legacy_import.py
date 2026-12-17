@@ -351,8 +351,13 @@ class LegacyImportFlowAndRollbackTests(TestCase):
         self.assertEqual(spr_m['upper_wearable_width'], 0)
         self.assertTrue(any('请确认' in w for w in spr_m['warnings']))
         spr_r = spr_m['rows'][0]
-        self.assertEqual(spr_r['reduced_price'], '0')  # default NOT applied
-        self.assertEqual(spr_r['discount_suggestion'], '19.95')
+        self.assertEqual(spr_r['price'], '24.95')
+        self.assertEqual(spr_r['reduced_price'], '0')  # sunglasses ignore sku_discount
+        self.assertEqual(spr_r['discount_suggestion'], '')  # hidden for sunglasses
+        self.assertEqual(
+            spr_r['sunglasses_discount_notice'],
+            '太阳镜按旧站原价 24.95 导入，忽略减价 5.00',
+        )
 
         # Clip-on set checks (2 colours grouped under 1 model)
         self.assertEqual(cg_m['category'], ProductInfo.CATEGORY_CLIPON)
@@ -1765,3 +1770,51 @@ class LegacyImportFlowAndRollbackTests(TestCase):
         self.assertTrue(spr_m['requires_model_fields'])
         self.assertTrue(any('旧站鼻托' in w for w in spr_m['warnings']))
         self.assertTrue(any('旧站供应商' in w for w in spr_m['warnings']))
+
+    def test_sunglasses_import_uses_sale_price_ignores_discount_and_hides_suggestion(self):
+        """SPR-S660001 sunglasses: import at sku_sale_price 24.95, reduced_price=0, hide 19.95 suggestion."""
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        self.client.force_login(self.superuser)
+        url = reverse('admin:Product_productinfo_import_legacy')
+
+        with patch.object(legacy, 'download_legacy_image', side_effect=fetcher):
+            res_parse = self.client.post(url, {'step': 'parse', 'links_text': SPR_LINK})
+        self.assertEqual(res_parse.status_code, 200)
+        html = res_parse.content.decode('utf-8')
+        self.assertIn('太阳镜按旧站原价 24.95 导入，忽略减价 5.00', html)
+        self.assertNotIn('参考折后价', html)
+        self.assertNotIn('19.95', html)
+
+        token = res_parse.context['token']
+        spr_row = res_parse.context['preview']['models'][0]['rows'][0]
+        self.assertEqual(spr_row['price'], '24.95')
+        self.assertEqual(spr_row['reduced_price'], '0')
+        self.assertEqual(spr_row['discount_suggestion'], '')
+
+        res_apply = self.client.post(url, {
+            'step': 'apply',
+            'token': token,
+            'm_0_supplier_id': str(self.supplier.pk),
+            'm_0_nose_pad': 'Standard',
+            'r_0_0_sku': 'SPR-S660001-CLR-001',
+            'r_0_0_color_base_name': 'white',
+            'r_0_0_color_img_id': str(self.swatch_grey.pk),
+        })
+        self.assertEqual(res_apply.status_code, 200)
+        spr_obj = ProductInfo.objects.get(model_number='SPR-S660001')
+        spr_inst = spr_obj.productInstance.get()
+        self.assertEqual(spr_obj.category, ProductInfo.CATEGORY_SUNGLASSES)
+        self.assertEqual(spr_obj.price, Decimal('24.95'))
+        self.assertEqual(spr_inst.price, Decimal('24.95'))
+        self.assertEqual(spr_inst.reduced_price, Decimal('0'))
+
+        # Non-sunglasses (optical) with sku_discount still shows discount suggestion as before
+        opt_link = (
+            'sku_name=OPT-DISC+Black&sku_code=OPT-DISC&c_id=1&p_id=1'
+            '&original_price=10&sku_sale_price=24.95&sku_discount=5.00'
+            '&nosepad_type=1&gender=1&size=M'
+        )
+        _, opt_meta = legacy.stage_legacy_batch(opt_link, user_id=self.superuser.pk, fetcher=fetcher)
+        opt_row = opt_meta['models'][0]['rows'][0]
+        self.assertEqual(opt_row['discount_suggestion'], '19.95')
+        self.assertEqual(opt_row['sunglasses_discount_notice'], '')

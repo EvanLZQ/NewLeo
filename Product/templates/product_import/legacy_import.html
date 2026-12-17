@@ -366,8 +366,12 @@
             <input type="text" name="r_{{ r.row_key }}_reduced_price" class="lg-reduced-price" data-row-key="{{ r.row_key }}" value="{{ r.reduced_price }}">
             <input type="hidden" name="r_{{ r.row_key }}_reduced_price_edited" class="lg-reduced-price-edited" data-row-key="{{ r.row_key }}" value="{% if r.reduced_price_edited %}1{% else %}0{% endif %}">
             <div class="lg-old">
-              旧 sku_discount={{ r.sku_discount_raw|default:"0" }}
-              {% if r.discount_suggestion %}（参考折后价 {{ r.discount_suggestion }}，默认未导入，请确认）{% else %}（未导入）{% endif %}
+              {% if r.sunglasses_discount_notice %}
+                {{ r.sunglasses_discount_notice }}
+              {% else %}
+                旧 sku_discount={{ r.sku_discount_raw|default:"0" }}
+                {% if r.discount_suggestion %}（参考折后价 {{ r.discount_suggestion }}，默认未导入，请确认）{% else %}（未导入）{% endif %}
+              {% endif %}
             </div>
           </div>
           <div class="lg-field">

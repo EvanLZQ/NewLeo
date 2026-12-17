@@ -1284,12 +1284,15 @@ def stage_legacy_batch(
                 else:
                     stock = raw_stock
 
-                # Sale price & discount (Update 2 rule)
+                # Sale price & discount (Edward 2026-12-16 22:57: sunglasses ignore
+                # sku_discount and import at sku_sale_price as-is with reduced_price=0)
+                effective_category = existing_product.category if existing_product else mapped_cat
                 row_sale_price = _parse_decimal(row['sku_sale_price'])
                 if row_sale_price is None:
                     row_sale_price = sale_price or Decimal('0')
                 raw_discount = _parse_decimal(row['sku_discount']) or Decimal('0')
                 discount_suggestion = None
+                sunglasses_discount_notice = ''
                 if row_sale_price < Decimal('0') or row_sale_price > MAX_LEGACY_PRICE:
                     row_warnings.append(
                         f'旧站售价 sku_sale_price={row["sku_sale_price"]} 超出合理范围（0~{MAX_LEGACY_PRICE}），请确认修改'
@@ -1299,6 +1302,17 @@ def stage_legacy_batch(
                         row_warnings.append(
                             f'旧站减价 sku_discount={row["sku_discount"]} 超出合理范围（未导入，请确认）'
                         )
+                    elif effective_category == ProductInfo.CATEGORY_SUNGLASSES:
+                        try:
+                            sale_fmt = str(row_sale_price.quantize(Decimal('0.01')))
+                            disc_fmt = str(raw_discount.quantize(Decimal('0.01')))
+                        except (DecimalException, ValueError, OverflowError):
+                            sale_fmt = str(row_sale_price)
+                            disc_fmt = str(raw_discount)
+                        sunglasses_discount_notice = (
+                            f'太阳镜按旧站原价 {sale_fmt} 导入，忽略减价 {disc_fmt}'
+                        )
+                        row_warnings.append(sunglasses_discount_notice)
                     elif row_sale_price > raw_discount:
                         try:
                             discount_suggestion = str((row_sale_price - raw_discount).quantize(Decimal('0.01')))
@@ -1447,6 +1461,7 @@ def stage_legacy_batch(
                     'price': str(row_sale_price),
                     'sku_discount_raw': row['sku_discount'],
                     'discount_suggestion': discount_suggestion or '',
+                    'sunglasses_discount_notice': sunglasses_discount_notice,
                     'reduced_price': initial_reduced,
                     'initial_reduced_price': initial_reduced,
                     'reduced_price_edited': False,
