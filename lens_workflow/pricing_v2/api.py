@@ -108,10 +108,10 @@ def _sku(v):
     return v.strip() if isinstance(v, str) and 0 < len(v.strip()) <= 20 else None
 
 
-def _frame_mm(data):
-    """lens_width + bridge of the optional frame (`product_id` = ProductInfo id,
+def _letter_size(data):
+    """Size label (letter_size) of the optional frame (`product_id` = ProductInfo id,
     or `model_number`, resolved like the storefront), or None when absent /
-    unknown / malformed."""
+    unknown / malformed / unlabelled."""
     from Product.models import ProductInfo
     pid = _product_id(data.get("product_id"))
     if pid is not None:
@@ -122,14 +122,14 @@ def _frame_mm(data):
         p = ProductInfo.objects.current(str(data["model_number"]))
     else:
         return None
-    return Decimal(p.lens_width + p.bridge) if p else None
+    return p.letter_size if p else None
 
 
 def _frame_ctx(data, cfg):
     """FrameCtx for the PD bump; looked up only when the switch is on."""
     if not E.pd_bump_cfg(cfg).get("enabled"):
         return None
-    return E.FrameCtx(pd=_total_pd(data), frame_mm=_frame_mm(data))
+    return E.FrameCtx(pd=_total_pd(data), letter_size=_letter_size(data))
 
 
 def _catalog():

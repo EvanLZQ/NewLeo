@@ -366,6 +366,19 @@ RECOMMENDABLE = (C.LABEL_RECOMMENDED, C.LABEL_FREE_UPGRADE)
 _POSITIVE_LABELS = RECOMMENDABLE + (C.LABEL_RECOMMENDED_IF_UNAVAILABLE,)
 
 
+# The price file carries this sentence as the RECOMMENDED rationale of every
+# Premium row. Leon 2026-12-17 ("不写了"): Elite shows no such text, so it is
+# dropped from what the API returns (the stored sheet text is left as imported).
+_RETIRED_RATIONALES = {
+    "Conant® branded lenses feature premium hard multi-coating, strict quality checks "
+    "and more reliable optical performance for long-term use."}
+
+
+def public_rationale(text):
+    t = " ".join((text or "").split())
+    return "" if t in _RETIRED_RATIONALES else (text or "")
+
+
 def block_positive_rationale(block):
     """The block's own "why choose this index" text: that of its
     Recommended / Free-Upgrade row (the sheet gives each index one), or ""
@@ -489,7 +502,7 @@ class CardOption:
         return {"index": str(self.index), "price": str(self.price), "material": self.material,
                 "recommended": self.recommended, "free_upgrade": self.free_upgrade,
                 "charged_index": str(self.charged_index), "label": self.label,
-                "rationale": self.rationale, "custom_price": self.custom,
+                "rationale": public_rationale(self.rationale), "custom_price": self.custom,
                 "coating_deltas": {k: str(v) for k, v in self.coating_deltas.items()},
                 "blocks": self.blocks,
                 "eye_prices": {k: str(v) for k, v in self.eye_prices.items()}}
@@ -572,7 +585,7 @@ def _per_eye(catalog, cfg, line, eyes, sel):
 class FrameCtx:
     """Optional facts about the order for the PD bump (never needed to quote)."""
     pd: Decimal = None            # total PD: single PD as given, dual PD = pd_r + pd_l
-    frame_mm: Decimal = None      # frame lens_width + bridge
+    letter_size: str = None       # frame size label (ProductInfo.letter_size); None/blank = no label
 
 
 def pd_bump_cfg(cfg):
@@ -580,15 +593,18 @@ def pd_bump_cfg(cfg):
 
 
 def pd_bump_applies(cfg, category, ctx):
-    """Large frame + narrow PD (deck slide 42 principle 3). The request has no
-    adult flag, so the PD is treated as an adult PD. Missing PD / frame, an
-    undefined large-frame size (None) or a switch that is off: never."""
+    """Large frame + narrow PD (Leon 2026-12-17). Frame labelled L: bump when
+    total PD <= max_pd_mm; M/S/XS/XL: never; no label (or unknown frame): PD
+    alone. No PD, or a switch that is off: never."""
     b = pd_bump_cfg(cfg)
     if not b.get("enabled") or ctx is None or category not in (b.get("categories") or []):
         return False
-    if ctx.pd is None or ctx.frame_mm is None or b.get("large_frame_min_mm") in (None, ""):
+    if ctx.pd is None:
         return False
-    return ctx.pd < Decimal(str(b["max_pd_mm"])) and ctx.frame_mm >= Decimal(str(b["large_frame_min_mm"]))
+    label = (ctx.letter_size or "").strip().upper()
+    if label and label != "L":
+        return False
+    return ctx.pd <= Decimal(str(b["max_pd_mm"]))
 
 
 def _bump_target(cfg, target, common):
@@ -754,7 +770,7 @@ def quote_reader(catalog, cfg, power):
             o = opts[rec[0]]
             out.append({"coating": coat["code"], "label": coat["label"], "line": line.code,
                         "display_name": line.display_name, "price": o.price, "index": o.delivered,
-                        "charged_index": o.index, "rationale": recommended_rationale(o),
+                        "charged_index": o.index, "rationale": public_rationale(recommended_rationale(o)),
                         "block": o.block.ref()})
     return out
 

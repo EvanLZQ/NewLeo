@@ -95,18 +95,18 @@ def _frozen(complete_set):
 
 def _frame_ctx(complete_set, cfg, rx, category):
     """Same FrameCtx the quote API builds (total PD from the prescription,
-    lens_width + bridge of the frame); None when the PD bump is off."""
+    size label of the frame); None when the PD bump is off."""
     if category == E.NON_RX or not E.pd_bump_cfg(cfg).get("enabled"):
         return None
-    pd = frame_mm = None
+    pd = letter_size = None
     if rx is not None:
         r, l = _d(getattr(rx, "pd_r", None)), _d(getattr(rx, "pd_l", None))
         if r > 0 and l > 0:
             pd = r + l
     product = getattr(getattr(complete_set, "frame", None), "product", None)
     if product is not None:
-        frame_mm = Decimal(product.lens_width + product.bridge)
-    return E.FrameCtx(pd=pd, frame_mm=frame_mm)
+        letter_size = product.letter_size
+    return E.FrameCtx(pd=pd, letter_size=letter_size)
 
 
 def price(complete_set):

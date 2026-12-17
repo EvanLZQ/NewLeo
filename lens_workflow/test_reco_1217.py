@@ -44,7 +44,7 @@ class RecommendationTests(_Base):
         self.assertEqual(self.cfg["transmission_order"], ["1.50", "1.60", "1.56", "1.67", "1.74"])
         self.assertEqual(self.cfg["pd_bump"]["enabled"], False)
         self.assertEqual(self.cfg["pd_bump"]["max_pd_mm"], "53")
-        self.assertIsNone(self.cfg["pd_bump"]["large_frame_min_mm"])
+        self.assertNotIn("large_frame_min_mm", self.cfg["pd_bump"])
 
     # 1-3: absolute steep meridian, not SE ─────────────────────────────────────
 
@@ -219,12 +219,18 @@ class RecommendationTests(_Base):
         self.assertEqual(str(card.recommended_index), "1.67")
 
 
-class PdBumpTests(_Base):
-    BUMP = {"enabled": True, "max_pd_mm": "53", "large_frame_min_mm": "65"}
+def _large(frame, size="L"):
+    """Give the frame's product a size label (Order.tests._frame makes it M)."""
+    type(frame.product).objects.filter(pk=frame.product_id).update(letter_size=size)
+    return frame
 
-    def qb(self, cat, od, os_=None, sel=CLEAR, pd="52.5", frame="70", bump=None, **kw):
+
+class PdBumpTests(_Base):
+    BUMP = {"enabled": True, "max_pd_mm": "53"}
+
+    def qb(self, cat, od, os_=None, sel=CLEAR, pd="52.5", size="L", bump=None, **kw):
         cfg = dict(self.cfg, pd_bump=dict(self.BUMP, **(bump or {})))
-        ctx = E.FrameCtx(pd=D(pd) if pd is not None else None, frame_mm=D(frame) if frame is not None else None)
+        ctx = E.FrameCtx(pd=D(pd) if pd is not None else None, letter_size=size)
         return E.quote(self.cat, cfg, cat, od, os_ if os_ is not None else od, sel, ctx=ctx, **kw)
 
     def idx(self, q, line="economic"):
@@ -233,14 +239,9 @@ class PdBumpTests(_Base):
     def test_switch_off_changes_nothing_whatever_the_pd(self):
         base = self.q(E.SV, eye("-3.00"))
         for pd in ("40", "52.5", "53", "70", None):
-            ctx = E.FrameCtx(pd=D(pd) if pd else None, frame_mm=D("90"))
+            ctx = E.FrameCtx(pd=D(pd) if pd else None, letter_size="L")
             got = E.quote(self.cat, self.cfg, E.SV, eye("-3.00"), eye("-3.00"), CLEAR, ctx=ctx)
             self.assertEqual(got.as_dict(), base.as_dict(), pd)
-        # enabled but the large-frame size undefined (None): never met
-        cfg = dict(self.cfg, pd_bump={"enabled": True})
-        ctx = E.FrameCtx(pd=D("45"), frame_mm=D("90"))
-        got = E.quote(self.cat, cfg, E.SV, eye("-3.00"), eye("-3.00"), CLEAR, ctx=ctx)
-        self.assertEqual(got.as_dict(), base.as_dict())
         self.assertNotIn("pd_bumped", base.card("economic").as_dict())
 
     def test_small_pd_and_large_frame_goes_one_index_up(self):
@@ -256,15 +257,27 @@ class PdBumpTests(_Base):
         self.assertEqual(self.idx(q, "premium"), "1.67")                             # Elite too: 1.60 -> 1.67
         self.assertNotIn("1.67", [str(o.index) for o in c.folded])                   # no duplicate card
 
-    def test_pd_53_is_not_a_bump(self):
-        self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), pd="53.0")), "1.60")
-        self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), pd="52.99")), "1.67")
+    def test_pd_boundary_53_is_inclusive(self):
+        for pd, want in (("52.99", "1.67"), ("53.00", "1.67"), ("53.01", "1.60")):
+            self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), pd=pd)), want, pd)
 
-    def test_no_pd_or_small_frame_no_bump(self):
-        self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), pd=None)), "1.60")
-        self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), frame=None)), "1.60")
-        self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), frame="64")), "1.60")   # below large_frame_min_mm
-        self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), frame="65")), "1.67")   # >= counts
+    def test_size_label_rule(self):
+        for size, want in (("L", "1.67"), (" l ", "1.67"), ("M", "1.60"), ("S", "1.60"), ("XS", "1.60"),
+                           ("XL", "1.60"), ("xl", "1.60"), ("", "1.67"), (None, "1.67"), ("  ", "1.67")):
+            self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), size=size)), want, repr(size))
+            # unlabelled follows the PD alone
+            if not (size or "").strip():
+                self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), size=size, pd="53.01")), "1.60")
+
+    def test_no_pd_no_bump(self):
+        for size in ("L", "", None):
+            self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), pd=None, size=size)), "1.60")
+
+    def test_old_large_frame_min_mm_override_is_harmless(self):
+        q = self.qb(E.SV, eye("-3.00"), bump={"large_frame_min_mm": "65"})
+        self.assertEqual(self.idx(q), "1.67")
+        q = self.qb(E.SV, eye("-3.00"), size="M", bump={"large_frame_min_mm": None})
+        self.assertEqual(self.idx(q), "1.60")
 
     def test_1_74_stays(self):
         q = self.qb(E.SV, eye("-8.00", "-1.00", 90))
@@ -294,14 +307,14 @@ class PdBumpTests(_Base):
             self.assertGreater(got.card("economic").recommended.index, base.card("economic").recommended.index, cat)
         base = E.quote(self.cat, self.cfg, E.NON_RX, E.EyeRx(), E.EyeRx(), CLEAR)
         cfg = dict(self.cfg, pd_bump=self.BUMP)
-        ctx = E.FrameCtx(pd=D("45"), frame_mm=D("90"))
+        ctx = E.FrameCtx(pd=D("45"), letter_size="L")
         got = E.quote(self.cat, cfg, E.NON_RX, E.EyeRx(), E.EyeRx(), CLEAR, ctx=ctx)
         self.assertEqual(got.as_dict(), base.as_dict())
         self.assertEqual(E.quote_reader(self.cat, cfg, "2.50"), E.quote_reader(self.cat, self.cfg, "2.50"))
 
     def test_partial_pd_bump_config_keeps_the_other_defaults(self):
         cfg = dict(self.cfg, pd_bump={"enabled": True, "large_frame_min_mm": "60"})
-        ctx = E.FrameCtx(pd=D("52"), frame_mm=D("70"))
+        ctx = E.FrameCtx(pd=D("52"), letter_size="L")
         q = E.quote(self.cat, cfg, E.SV, eye("-3.00"), eye("-3.00"), CLEAR, ctx=ctx)
         self.assertEqual(self.idx(q), "1.67")                                        # max_pd_mm 53 from DEFAULTS
 
@@ -381,9 +394,9 @@ class NamingAndApiTests(_Imported):
     def test_quote_api_pd_bump_when_switched_on(self):
         from lens_workflow.models import LensPricingSettings
         from Order.tests import _frame
-        frame = _frame("PD-BIG-1", "20.00")                                        # lens 52 + bridge 18 = 70 mm
+        frame = _large(_frame("PD-BIG-1", "20.00"))                                  # letter_size L
         s = LensPricingSettings.load()
-        s.overrides = {"pd_bump": {"enabled": True, "large_frame_min_mm": 65}}
+        s.overrides = {"pd_bump": {"enabled": True}}
         s.save()
         body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
                 "selection": {"lens_type": "CLEAR"}}
@@ -391,11 +404,12 @@ class NamingAndApiTests(_Imported):
         self.assertEqual(idx(self.post("quote", body)), "1.60")                     # no PD / frame: as before
         self.assertEqual(idx(self.post("quote", dict(body, pd="52.5", product_id=frame.product_id))), "1.67")
         self.assertEqual(idx(self.post("quote", dict(body, pd=52.5, model_number="PD-BIG-1"))), "1.67")
-        self.assertEqual(idx(self.post("quote", dict(body, pd="53", product_id=frame.product_id))), "1.60")
-        self.assertEqual(idx(self.post("quote", dict(body, pd="52.5"))), "1.60")    # no frame
+        self.assertEqual(idx(self.post("quote", dict(body, pd="53", product_id=frame.product_id))), "1.67")   # 53.00 is inclusive
+        self.assertEqual(idx(self.post("quote", dict(body, pd="53.01", product_id=frame.product_id))), "1.60")
+        self.assertEqual(idx(self.post("quote", dict(body, pd="52.5"))), "1.67")    # no frame = no size label: PD alone
         self.assertEqual(idx(self.post("quote", dict(body, product_id=frame.product_id))), "1.60")   # no PD
         self.assertEqual(idx(self.post("quote", dict(body, pd="abc", product_id=frame.product_id))), "1.60")
-        self.assertEqual(idx(self.post("quote", dict(body, pd="52.5", product_id="x"))), "1.60")
+        self.assertEqual(idx(self.post("quote", dict(body, pd="52.5", product_id="x"))), "1.67")   # bad id = no frame
         dual = dict(body, od={"sph": "-3.00", "pd": "26.0"}, os={"sph": "-3.00", "pd": "26.0"},
                     product_id=frame.product_id)
         self.assertEqual(idx(self.post("quote", dual)), "1.67")                     # 26.0 + 26.0 = 52.0
@@ -403,6 +417,30 @@ class NamingAndApiTests(_Imported):
         self.assertEqual(idx(self.post("quote", wide)), "1.60")                     # 54.0
         self.assertTrue(self.post("quote", dict(body, pd="52.5", product_id=frame.product_id)).data["cards"][1]
                         .get("pd_bumped"))
+
+    def test_quote_api_size_labels_and_boundary(self):
+        from lens_workflow.models import LensPricingSettings
+        from Order.tests import _frame
+        s = LensPricingSettings.load()
+        s.overrides = {"pd_bump": {"enabled": True, "large_frame_min_mm": 65}}   # old key: harmless
+        s.save()
+        body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
+                "selection": {"lens_type": "CLEAR"}}
+        idx = lambda r: r.data["cards"][1]["recommended"]["index"]                  # noqa: E731
+        for size, want in (("L", "1.67"), ("M", "1.60"), ("S", "1.60"), ("XL", "1.60"), ("XS", "1.60"),
+                           ("", "1.67")):
+            f = _large(_frame("PD-SZ-" + (size or "NONE"), "20.00"), size)
+            self.assertEqual(idx(self.post("quote", dict(body, pd="52", product_id=f.product_id))), want, size)
+            self.assertEqual(idx(self.post("quote", dict(body, pd="52", sku=f.sku))), want, size)
+            self.assertEqual(idx(self.post("quote", dict(body, pd="52", model_number=f.product.model_number))),
+                             want, size)
+            self.assertEqual(idx(self.post("quote", dict(body, product_id=f.product_id))), "1.60", size)   # no PD
+        f = _large(_frame("PD-SZ-B", "20.00"))
+        for pd, want in (("52.99", "1.67"), ("53.00", "1.67"), ("53.01", "1.60")):
+            self.assertEqual(idx(self.post("quote", dict(body, pd=pd, product_id=f.product_id))), want, pd)
+        # unknown frame = no label: PD alone
+        self.assertEqual(idx(self.post("quote", dict(body, pd="53", product_id=999999))), "1.67")
+        self.assertEqual(idx(self.post("quote", dict(body, pd="53.01", product_id=999999))), "1.60")
 
     def test_incomplete_dual_pd_is_no_pd(self):
         from lens_workflow.pricing_v2 import api
@@ -420,7 +458,7 @@ class NamingAndApiTests(_Imported):
         self.assertIsNone(api._total_pd({"od": {"pd": "1e1000000"}, "os": {"pd": "30"}}))
         self.assertIsNone(api._pd_value("201"))
         s = LensPricingSettings.load()
-        s.overrides = {"pd_bump": {"enabled": True, "large_frame_min_mm": 65}}
+        s.overrides = {"pd_bump": {"enabled": True}}
         s.save()
         body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00", "pd": "1e1000000"},
                 "os": {"sph": "-3.00", "pd": "30"}, "selection": {"lens_type": "CLEAR"}}
@@ -433,19 +471,19 @@ class NamingAndApiTests(_Imported):
     def test_sku_resolves_the_same_frame_as_the_cart(self):
         from lens_workflow.models import LensPricingSettings
         from Order.tests import _frame
-        old = _frame("PD-SKU-1", "20.00")                       # 70 mm, later reused model number
-        new = _frame("PD-SKU-2", "20.00")
-        new.product.__class__.objects.filter(pk=new.product_id).update(model_number="PD-SKU-1", lens_width=40, bridge=10)
+        old = _large(_frame("PD-SKU-1", "20.00"))                       # L, later reused model number
+        new = _large(_frame("PD-SKU-2", "20.00"), "M")
+        new.product.__class__.objects.filter(pk=new.product_id).update(model_number="PD-SKU-1")
         old.product.__class__.objects.filter(pk=old.product_id).update(model_number="PD-SKU-1")
         type(old).objects.filter(pk=old.pk).update(online=False)
         s = LensPricingSettings.load()
-        s.overrides = {"pd_bump": {"enabled": True, "large_frame_min_mm": 65}}
+        s.overrides = {"pd_bump": {"enabled": True}}
         s.save()
         body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
                 "selection": {"lens_type": "CLEAR"}, "pd": "52", "model_number": "PD-SKU-1"}
         idx = lambda r: r.data["cards"][1]["recommended"]["index"]                  # noqa: E731
-        self.assertEqual(idx(self.post("quote", body)), "1.60")                     # current product: 50 mm
-        self.assertEqual(idx(self.post("quote", dict(body, sku=old.sku))), "1.67")  # the SKU's own product: 70 mm
+        self.assertEqual(idx(self.post("quote", body)), "1.60")                     # current product: M
+        self.assertEqual(idx(self.post("quote", dict(body, sku=old.sku))), "1.67")  # the SKU's own product: L
 
     def test_product_id_must_be_a_positive_whole_number(self):
         from lens_workflow.pricing_v2 import api
@@ -457,28 +495,27 @@ class NamingAndApiTests(_Imported):
     def test_bad_product_id_is_ignored_not_an_error(self):
         from lens_workflow.models import LensPricingSettings
         from Order.tests import _frame
-        frame = _frame("PD-BIG-2", "20.00")
+        frame = _large(_frame("PD-BIG-2", "20.00"))
         s = LensPricingSettings.load()
-        s.overrides = {"pd_bump": {"enabled": True, "large_frame_min_mm": 65}}
+        s.overrides = {"pd_bump": {"enabled": True}}
         s.save()
         body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
                 "selection": {"lens_type": "CLEAR"}, "pd": "52"}
         for bad in (True, float(frame.product_id) + 0.9, 0, -1):
             r = self.post("quote", dict(body, product_id=bad))
             self.assertEqual(r.status_code, 200)
-            self.assertEqual(r.data["cards"][1]["recommended"]["index"], "1.60", bad)
+            self.assertEqual(r.data["cards"][1]["recommended"]["index"], "1.67", bad)   # no frame: PD alone
 
     def test_model_number_uses_the_current_product(self):
         from lens_workflow.models import LensPricingSettings
         from Order.tests import _frame
-        old = _frame("PD-DUP-1", "20.00")            # current one is the newer, online record
+        old = _large(_frame("PD-DUP-1", "20.00"), "M")       # current one is the newer, online record
         ProductInstance = type(old)
         ProductInstance.objects.filter(pk=old.pk).update(online=False)
-        old.product.__class__.objects.filter(pk=old.product_id).update(lens_width=40, bridge=10)   # 50 mm: small
-        new = _frame("PD-DUP-1-B", "20.00")
-        new.product.__class__.objects.filter(pk=new.product_id).update(model_number="PD-DUP-1")   # 70 mm: large
+        new = _large(_frame("PD-DUP-1-B", "20.00"))
+        new.product.__class__.objects.filter(pk=new.product_id).update(model_number="PD-DUP-1")   # L
         s = LensPricingSettings.load()
-        s.overrides = {"pd_bump": {"enabled": True, "large_frame_min_mm": 65}}
+        s.overrides = {"pd_bump": {"enabled": True}}
         s.save()
         body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
                 "selection": {"lens_type": "CLEAR"}, "pd": "52", "model_number": "PD-DUP-1"}
@@ -488,9 +525,9 @@ class NamingAndApiTests(_Imported):
         from lens_workflow.models import LensPricingSettings
         from Order.models import CompleteSet
         from Order.tests import _frame
-        frame = _frame("PD-CART-1", "20.00")
+        frame = _large(_frame("PD-CART-1", "20.00"))
         s = LensPricingSettings.load()
-        s.overrides = {"pd_bump": {"enabled": True, "large_frame_min_mm": 65}}
+        s.overrides = {"pd_bump": {"enabled": True}}
         s.save()
         body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
                 "selection": {"lens_type": "CLEAR"}, "pd": "52", "product_id": frame.product_id}
@@ -509,13 +546,39 @@ class NamingAndApiTests(_Imported):
         self.assertEqual(snap["index"], rec["index"])
         self.assertEqual(Decimal(snap["unit_price"]), D(str(rec["price"])))
 
+    def test_cart_uses_the_same_size_rule(self):
+        from lens_workflow.models import LensPricingSettings
+        from Order.models import CompleteSet
+        from Order.tests import _frame
+        s = LensPricingSettings.load()
+        s.overrides = {"pd_bump": {"enabled": True}}
+        s.save()
+        from Prescription.testing import rx_via_api
+        for size, pd_half, want in (("M", 26, "1.60"), ("L", 26, "1.67"), ("L", 26.5, "1.67"),
+                                    ("L", 26.51, "1.60"), ("", 26.5, "1.67"), ("XL", 26, "1.60")):
+            frame = _large(_frame("PD-CS-%s-%s" % (size or "N", pd_half), "20.00"), size)
+            c = APIClient(enforce_csrf_checks=False)
+            c.defaults["HTTP_X_FORWARDED_PROTO"] = "https"
+            rx = rx_via_api(c, sphere_r=-3.0, sphere_l=-3.0, cylinder_r=0, cylinder_l=0,
+                            pd_l=pd_half, pd_r=pd_half)
+            sel = {"category": "SINGLE_VISION", "lens_type": "CLEAR", "coating": "N", "line": "economic",
+                   "index": want}
+            r = c.post("/api/order/createcompleteset", {"frame": {"sku": frame.sku}, "lens_selection": sel,
+                                                        "prescription": {"id": rx.id}}, format="json")
+            snap = CompleteSet.objects.get(pk=r.data["id"]).price_snapshot
+            self.assertEqual(snap["recommended_index"], want, (size, pd_half))
+            body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
+                    "selection": {"lens_type": "CLEAR"}, "pd": str(Decimal(str(pd_half)) * 2),
+                    "product_id": frame.product_id}
+            self.assertEqual(self.post("quote", body).data["cards"][1]["recommended"]["index"], want)
+
     def test_cart_keeps_the_customers_pick_when_the_recommendation_is_bumped(self):
         from lens_workflow.models import LensPricingSettings
         from Order.models import CompleteSet
         from Order.tests import _frame
-        frame = _frame("PD-CART-2", "20.00")
+        frame = _large(_frame("PD-CART-2", "20.00"))
         s = LensPricingSettings.load()
-        s.overrides = {"pd_bump": {"enabled": True, "large_frame_min_mm": 65}}
+        s.overrides = {"pd_bump": {"enabled": True}}
         s.save()
         body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
                 "selection": {"lens_type": "CLEAR"}, "pd": "52", "product_id": frame.product_id}
@@ -660,8 +723,8 @@ class OneRecommendedPerLineGridTests(_Base):
         self.run_grid(recommendation_strategy="price")
 
     def test_grid_with_the_pd_bump_switched_on(self):
-        cfg = dict(self.cfg, pd_bump={"enabled": True, "max_pd_mm": "53", "large_frame_min_mm": "65"})
-        ctx = E.FrameCtx(pd=D("50"), frame_mm=D("70"))
+        cfg = dict(self.cfg, pd_bump={"enabled": True, "max_pd_mm": "53"})
+        ctx = E.FrameCtx(pd=D("50"), letter_size="L")
         bumped = 0
         for cat in (E.SV, E.BIFOCAL, E.PROGRESSIVE):
             for sel in sorted(E.selections_for(self.cat, cfg, cat), key=repr)[::3]:
@@ -687,3 +750,57 @@ class OneRecommendedPerLineGridTests(_Base):
             seen = [(o["line"], o["coating"]) for o in E.quote_reader(self.cat, self.cfg, power)]
             self.assertEqual(len(seen), len(set(seen)), power)
             self.assertLessEqual({l for l, _ in seen}, {"premium", "economic"})
+
+
+class EliteDescriptionTests(_Imported):
+    """Leon 2026-12-17 ("不写了"): the Elite card has no description."""
+    OLD = ("Conant® branded lenses feature premium hard multi-coating, strict quality checks "
+           "and more reliable optical performance for long-term use.")
+
+    def setUp(self):
+        super().setUp()
+        self.c = APIClient()
+        self.c.defaults["HTTP_X_FORWARDED_PROTO"] = "https"
+
+    def post(self, url, body):
+        return self.c.post(f"/api/lens-workflow/v2/{url}/", body, format="json")
+
+    def get(self, url):
+        return self.c.get(f"/api/lens-workflow/v2/{url}/")
+
+    def _mig(self):
+        import importlib
+        return importlib.import_module("lens_workflow.migrations.0021_premium_line_description_empty")
+
+    def _run(self, fn):
+        from django.apps import apps
+        fn(apps, None)
+
+    def test_migration_clears_only_the_old_text_and_reverses(self):
+        from lens_workflow.models import LensLine
+        m = self._mig()
+        LensLine.objects.filter(code="premium").update(description=self.OLD)
+        self._run(m._swap(m.OLD, ""))
+        self.assertEqual(LensLine.objects.get(code="premium").description, "")
+        self._run(m._swap("", m.OLD))                       # reverse
+        self.assertEqual(LensLine.objects.get(code="premium").description, self.OLD)
+        LensLine.objects.filter(code="premium").update(description="Admin wrote this")
+        self._run(m._swap(m.OLD, ""))
+        self.assertEqual(LensLine.objects.get(code="premium").description, "Admin wrote this")
+
+    def test_core_description_untouched_and_api_shows_empty_elite(self):
+        from lens_workflow.models import LensLine
+        self.assertEqual(LensLine.objects.get(code="premium").description, "")        # after the migrations
+        core = LensLine.objects.get(code="economic").description
+        self.assertTrue(core)
+        cfg = self.get("config").data
+        self.assertEqual({x["code"]: x["description"] for x in cfg["lines"]},
+                         {"premium": "", "economic": core})
+        body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
+                "selection": {"lens_type": "CLEAR"}}
+        cards = {c["line"]: c for c in self.post("quote", body).data["cards"]}
+        self.assertEqual(cards["premium"]["description"], "")
+        self.assertEqual(cards["economic"]["description"], core)
+        self.assertNotIn("Conant®", str(self.post("quote", body).data))
+        self.assertNotIn("Conant®", str(self.post("reader-quote", {"power": "1.50"}).data))
+        self.assertNotIn("Conant®", str(cfg))

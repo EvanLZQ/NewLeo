@@ -51,15 +51,18 @@ DEFAULTS = {
     # kept for comparison.
     "recommendation_strategy": "transmission",
     "transmission_order": ["1.50", "1.60", "1.56", "1.67", "1.74"],
-    # Large frame + narrow PD: one index up (slide 42 principle 3). OFF by
-    # default. Needs the optional pd / product_id of the quote request.
-    #   max_pd_mm           bump when total PD < this (single PD as given,
-    #                       dual PD = pd_r + pd_l). The request carries no
-    #                       adult flag: the PD is treated as an adult PD.
-    #   large_frame_min_mm  frame lens_width + bridge >= this counts as a
-    #                       large frame. None = not defined yet: never met.
-    #   index_order         "one index up" follows this size order.
-    "pd_bump": {"enabled": False, "max_pd_mm": "53", "large_frame_min_mm": None,
+    # Large frame + narrow PD: one index up (slide 42 principle 3; Leon
+    # 2026-12-17 11:04). OFF by default. Needs the optional pd and frame
+    # (product_id / sku / model_number) of the quote request.
+    #   max_pd_mm   bump when total PD <= this (inclusive; single PD as given,
+    #               dual PD = pd_r + pd_l). The request carries no adult flag:
+    #               the PD is treated as an adult PD.
+    # "Large frame" = the frame's size label ProductInfo.letter_size: "L"
+    # (case-insensitive, trimmed) bumps; M / S / XS / XL never; no label
+    # (blank, or frame unknown) bumps on PD alone. No PD: never.
+    #   index_order "one index up" follows this size order.
+    # (An old large_frame_min_mm key in admin overrides is ignored.)
+    "pd_bump": {"enabled": False, "max_pd_mm": "53",
                 "index_order": ["1.50", "1.56", "1.60", "1.67", "1.74"],
                 "categories": ["SINGLE_VISION", "BIFOCAL", "PROGRESSIVE"]},
 
