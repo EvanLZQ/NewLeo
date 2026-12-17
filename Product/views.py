@@ -41,11 +41,18 @@ def getProducts(request):
     return Response(serializer.data)
 
 
+def _parse_category_param(raw):
+    if not raw:
+        return []
+    return [part.strip() for part in str(raw).split(',') if part.strip()]
+
+
 @api_view(['GET'])
 def getPageProducts(request):
     # 从前端 query string 获取可选参数
     exclude = request.GET.get('exclude', None)   # 需要排除的型号
     tag = request.GET.get('tag', None)           # 标签筛选
+    categories = _parse_category_param(request.GET.get('category'))
 
     # 基础查询：只取有实例（productInstance）且实例标记为 online 的产品
     products = (
@@ -65,6 +72,10 @@ def getPageProducts(request):
     # 按需排除某个型号
     if exclude:
         products = products.exclude(model_number=exclude)
+
+    # 按需筛选商品分类（不传则默认返回全部，保持现有页面行为不变）
+    if categories:
+        products = products.filter(category__in=categories)
 
     # 获取分页大小（默认 8 个产品）
     number_of_page = _page_size(request.GET.get('number', 8), 8)
@@ -241,7 +252,15 @@ def filterProduct(request):
                 productInstance__productPromotion__is_active=True,
             )
 
+        filter_categories = filter_dict.get('Category', [])
+        if filter_categories:
+            products = products.filter(category__in=filter_categories)
+
         products = products.distinct()
+
+    query_categories = _parse_category_param(request.GET.get('category'))
+    if query_categories:
+        products = products.filter(category__in=query_categories)
 
     # Price range filter (applied after all facets, before sort and pagination)
     from decimal import Decimal, InvalidOperation

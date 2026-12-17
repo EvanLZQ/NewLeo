@@ -360,7 +360,8 @@ class ProductInfoAdmin(
     def online_skus(self, obj):
         return obj.productInstance.filter(online=True).count()
 
-    list_display = ["display_model_number", "name", "price", "supplier", "online_skus", "created_at"]
+    list_display = ["display_model_number", "name", "category", "price", "supplier", "online_skus", "created_at"]
+    list_filter = ["category"]
     search_fields = ["model_number", "name"]
 
     change_list_template = "product_import/productinfo_change_list.html"  # 关键：指向你当前模板真实路径

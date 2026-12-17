@@ -331,6 +331,7 @@ class ProductSerializer(serializers.ModelSerializer):
             'id',
             'model_number',
             'name',
+            'category',
             'price',
             'description',
             'frame_width',
@@ -386,6 +387,7 @@ class TargetInstanceSerializer(serializers.ModelSerializer):
             'id',
             'model_number',
             'name',
+            'category',
             'price',
             'description',
             'frame_width',
@@ -422,6 +424,7 @@ class SKUtoModelSerializer(serializers.ModelSerializer):
         fields = [
             'model_number',
             'name',
+            'category',
             'price',
         ]
 
@@ -462,5 +465,5 @@ class TryOnFrameSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ProductInfo
-        fields = ['model_number', 'name', 'price', 'frame_width', 'lens_width',
+        fields = ['model_number', 'name', 'category', 'price', 'frame_width', 'lens_width',
                   'bridge', 'lens_height', 'colors']
