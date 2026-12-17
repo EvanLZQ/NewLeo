@@ -25,6 +25,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import time
 from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 import urllib.error
@@ -50,13 +51,29 @@ from Product.utils import generate_unique_slug_batch
 from . import images as img_checks
 from . import staging
 from .apply import _json, _safe
+from .rollback import acquire_import_lock
 
 CDN_UPLOADS_PREFIX = 'https://cdn.leoptique.com/uploads/'
 MAX_LINES = 50
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_IMAGES_PER_ROW = 20
+MAX_BATCH_STAGE_BYTES = 100 * 1024 * 1024
+MAX_PAYLOAD_JSON_BYTES = 512 * 1024
 DOWNLOAD_TIMEOUT = 20
+DOWNLOAD_DEADLINE_SECONDS = 30.0
+BATCH_DOWNLOAD_DEADLINE_SECONDS = 180.0
 MODEL_MAX_LEN = ProductInfo._meta.get_field('model_number').max_length
 SKU_MAX_LEN = ProductInstance._meta.get_field('sku').max_length
+
+# Allowlisted Pillow image formats -> canonical extension & MIME type.
+# Extensions and preview MIME types are ALWAYS derived from verified Pillow
+# formats, never from untrusted URL paths.
+ALLOWED_IMAGE_FORMATS = {
+    'JPEG': ('.jpg', 'image/jpeg'),
+    'PNG': ('.png', 'image/png'),
+    'WEBP': ('.webp', 'image/webp'),
+}
+ALLOWED_EXT_MIME = {ext: mime for ext, mime in ALLOWED_IMAGE_FORMATS.values()}
 
 _SAFE_REL_PATH_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9/_.-]*$')
 
@@ -248,9 +265,9 @@ def _parse_int(raw: str) -> Optional[int]:
     except ValueError:
         try:
             d = Decimal(s)
-            if d == int(d):
+            if d.is_finite() and d == int(d):
                 return int(d)
-        except InvalidOperation:
+        except (InvalidOperation, ValueError, OverflowError):
             pass
     return None
 
@@ -260,9 +277,12 @@ def _parse_decimal(raw: str) -> Optional[Decimal]:
     if not s:
         return None
     try:
-        return Decimal(s)
-    except InvalidOperation:
+        d = Decimal(s)
+    except (InvalidOperation, ValueError):
         return None
+    if not d.is_finite():
+        return None
+    return d
 
 
 def _parse_bool(raw: str) -> bool:
@@ -326,7 +346,11 @@ def suggest_color_base(color_display_name: str) -> Tuple[str, bool]:
 
 
 def suggest_sku(model_number: str, color_base_name: str, taken_skus: set) -> str:
-    """Generate a unique <=20-char SKU suggestion using admin_create._COLOR_CODE_MAP."""
+    """Generate a unique <=20-char SKU suggestion using admin_create._COLOR_CODE_MAP.
+
+    Returns '' when all 001..999 suffixes are exhausted instead of proposing an
+    already-taken SKU.
+    """
     color_code = _COLOR_CODE_MAP.get(color_base_name, '')
     if not color_code:
         color_code = 'CLR'
@@ -338,9 +362,7 @@ def suggest_sku(model_number: str, color_base_name: str, taken_skus: set) -> str
         if candidate not in taken_skus:
             taken_skus.add(candidate)
             return candidate
-    fallback = f'{prefix}001'[:SKU_MAX_LEN]
-    taken_skus.add(fallback)
-    return fallback
+    return ''
 
 
 def parse_legacy_line(raw_line: str, line_no: int) -> dict:
@@ -492,13 +514,14 @@ def download_legacy_image(
     raw_path: str,
     *,
     timeout: int = DOWNLOAD_TIMEOUT,
+    deadline_seconds: float = DOWNLOAD_DEADLINE_SECONDS,
     max_bytes: int = MAX_IMAGE_BYTES,
     opener=None,
 ) -> bytes:
     """Download an image strictly from https://cdn.leoptique.com/uploads/<path>.
 
     Rejects non-allowlisted paths, traversal, redirects, oversize payloads (>10 MB),
-    and HTTP errors.
+    total download deadline exceedance, and HTTP errors.
     """
     url = build_legacy_image_url(raw_path)
     if not url.startswith(CDN_UPLOADS_PREFIX):
@@ -511,8 +534,11 @@ def download_legacy_image(
     if opener is None:
         opener = urllib.request.build_opener(_NoRedirectHandler)
 
+    deadline = time.monotonic() + float(deadline_seconds)
+    eff_timeout = min(float(timeout), max(0.5, float(deadline_seconds)))
+
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=eff_timeout) as resp:
             status = getattr(resp, 'status', 200)
             if status >= 300:
                 raise ValueError(f'图片下载被拒绝（HTTP {status}，不允许跳转）')
@@ -523,12 +549,16 @@ def download_legacy_image(
             chunks = []
             total = 0
             while True:
+                if time.monotonic() > deadline:
+                    raise ValueError(f'图片下载总耗时超时（>{deadline_seconds:.0f}s）：{raw_path}')
                 chunk = resp.read(65536)
                 if not chunk:
                     break
                 total += len(chunk)
                 if total > max_bytes:
                     raise ValueError(f'图片超过大小上限（{max_bytes // (1024 * 1024)} MB）：{raw_path}')
+                if time.monotonic() > deadline:
+                    raise ValueError(f'图片下载总耗时超时（>{deadline_seconds:.0f}s）：{raw_path}')
                 chunks.append(chunk)
             return b''.join(chunks)
     except urllib.error.HTTPError as exc:
@@ -599,11 +629,40 @@ def load_legacy_staging(token: str, user_id: int) -> Optional[Tuple[Path, dict]]
     return folder, meta
 
 
+def staged_preview_content_type(meta: dict, filename: str) -> Optional[str]:
+    """Return the allowlisted MIME type for a staged preview filename, or None."""
+    if not filename or os.path.basename(filename) != filename:
+        return None
+    ext = os.path.splitext(filename)[1].lower()
+    allowed_mime = ALLOWED_EXT_MIME.get(ext)
+    if not allowed_mime:
+        return None
+    for m in meta.get('models', []):
+        for r in m.get('rows', []):
+            for c_img in r.get('carousel_images', []):
+                if c_img.get('staged_file') == filename:
+                    return allowed_mime
+            t_img = r.get('tryon_image')
+            if t_img and t_img.get('staged_file') == filename:
+                return allowed_mime
+    return None
+
+
+def _validated_image_ext_and_mime(info: dict) -> Tuple[str, str]:
+    fmt = (info.get('format') or '').upper()
+    pair = ALLOWED_IMAGE_FORMATS.get(fmt)
+    if pair is None:
+        raise ValueError(f'不支持的图片格式：{fmt or "未知"}（仅支持 JPEG / PNG / WebP）')
+    return pair
+
+
 def stage_legacy_batch(
     raw_text: str,
     *,
     user_id: int,
     fetcher: Optional[Callable[[str], bytes]] = None,
+    max_batch_bytes: int = MAX_BATCH_STAGE_BYTES,
+    batch_deadline_seconds: float = BATCH_DOWNLOAD_DEADLINE_SECONDS,
 ) -> Tuple[Optional[str], dict]:
     """Parse links, inspect DB matches, download/verify images, and stage preview."""
     rows, parse_errors = parse_legacy_text(raw_text)
@@ -611,6 +670,8 @@ def stage_legacy_batch(
         raise LegacyImportError(parse_errors)
 
     fetch_fn = fetcher or download_legacy_image
+    batch_deadline = time.monotonic() + float(batch_deadline_seconds)
+    total_staged_bytes = 0
 
     # Tag lookup
     tag_lookup = {}
@@ -626,6 +687,7 @@ def stage_legacy_batch(
     # Detect duplicates inside the batch
     seen_ids = {}
     seen_model_color = {}
+    seen_proposed_models = {}
     taken_skus = set(ProductInstance.objects.values_list('sku', flat=True))
 
     # Group rows by raw sku_code preserving appearance order
@@ -659,6 +721,15 @@ def stage_legacy_batch(
                 model_warnings.append(
                     f'旧型号 "{raw_code}" 含空格或超长，建议新型号编号为 "{proposed_mn}"（可修改），保留原名作英文款名'
                 )
+            final_preview_mn = (existing_product.model_number if existing_product else proposed_mn).lower()
+            if final_preview_mn:
+                if final_preview_mn in seen_proposed_models:
+                    model_warnings.append(
+                        f'清理后的型号编号 "{existing_product.model_number if existing_product else proposed_mn}" '
+                        f'与同批次型号 "{seen_proposed_models[final_preview_mn]}" 重复，请修改后再导入'
+                    )
+                else:
+                    seen_proposed_models[final_preview_mn] = raw_code
 
             # Category mapping (Update 2: all 3 categories imported!)
             mapped_cat = LEGACY_CATEGORY_MAP.get(lead['c_id'], '')
@@ -806,6 +877,7 @@ def stage_legacy_batch(
 
                 # Match existing colour under existing_product
                 matched_inst = None
+                ambiguous_match = False
                 if existing_skus:
                     exact = [
                         inst for inst in existing_skus
@@ -814,15 +886,16 @@ def stage_legacy_batch(
                     if len(exact) == 1:
                         matched_inst = exact[0]
                     elif len(exact) > 1:
+                        ambiguous_match = True
                         row_warnings.append(
-                            f'颜色 "{color_display}" 匹配到多个已有 SKU（{", ".join(i.sku for i in exact)}），请手动选择'
+                            f'颜色 "{color_display}" 匹配到多个已有 SKU（{", ".join(i.sku for i in exact)}），已默认跳过，请手动选择目标 SKU 和操作'
                         )
 
-                # Determine default action
+                # Determine default action (ambiguous matches always default to skip)
                 if dup_reason:
                     default_action = 'skip'
                     row_warnings.append(dup_reason)
-                elif matched_inst is not None:
+                elif matched_inst is not None or ambiguous_match:
                     default_action = 'skip'
                 elif existing_product is not None:
                     default_action = 'add_color'
@@ -842,6 +915,8 @@ def stage_legacy_batch(
                         row_warnings.append(f'颜色 "{color_display}" 未自动匹配基础色，请手动选择')
                     color_img_id = ''
                     suggested_sku = suggest_sku(proposed_mn, color_base, taken_skus)
+                    if not suggested_sku:
+                        row_warnings.append('该型号+颜色的 SKU 序号（001~999）已用尽，请手动填写唯一 SKU')
 
                 # Stock (clamp 0..100 and flag)
                 raw_stock = _parse_int(row['cur_stock_num'])
@@ -875,51 +950,85 @@ def stage_legacy_batch(
 
                 # Download & inspect carousel images (in order) + try_img
                 staged_carousel = []
-                for c_idx, rel_path in enumerate(row['carousel_paths']):
+                carousel_paths = row['carousel_paths']
+                if len(carousel_paths) > MAX_IMAGES_PER_ROW:
+                    row_errors.append(
+                        f'轮播图数量（{len(carousel_paths)}）超过单行上限 {MAX_IMAGES_PER_ROW} 张，已拒绝下载'
+                    )
+                    carousel_paths = []
+
+                for c_idx, rel_path in enumerate(carousel_paths):
+                    if time.monotonic() > batch_deadline:
+                        raise LegacyImportError([f'本次批量下载图片总耗时超过上限（{batch_deadline_seconds:.0f}s），请分批导入'])
                     try:
                         img_bytes = fetch_fn(rel_path)
+                        if len(img_bytes) > MAX_IMAGE_BYTES:
+                            raise ValueError(f'图片超过单张上限（{MAX_IMAGE_BYTES // (1024 * 1024)} MB）')
+                        if total_staged_bytes + len(img_bytes) > max_batch_bytes:
+                            raise LegacyImportError([
+                                f'本次导入图片总大小超过上限（{max_batch_bytes // (1024 * 1024)} MB），请分批导入'
+                            ])
                         info, err = img_checks.inspect(img_bytes)
                         if err or info is None:
                             raise ValueError(err or '图片无法解析')
-                        ext = os.path.splitext(rel_path)[1].lower() or '.jpg'
+                        ext, mime_type = _validated_image_ext_and_mime(info)
                         staged_name = _save_staged_file(
                             folder, f'row{row_key}_carousel_{c_idx:02d}{ext}', img_bytes,
                         )
+                        total_staged_bytes += len(img_bytes)
                         staged_carousel.append({
                             'rel_path': rel_path,
                             'staged_file': staged_name,
                             'width': info['width'],
                             'height': info['height'],
                             'format': info['format'],
+                            'mime_type': mime_type,
                             'white_background': bool(info.get('white_background', False)),
                             'sort_order': c_idx,
                         })
+                    except LegacyImportError:
+                        raise
                     except Exception as exc:  # noqa: BLE001
                         row_errors.append(f'轮播图 #{c_idx + 1}（{rel_path}）下载/校验失败：{exc}')
 
                 staged_tryon = None
                 if row['try_path']:
+                    if time.monotonic() > batch_deadline:
+                        raise LegacyImportError([f'本次批量下载图片总耗时超过上限（{batch_deadline_seconds:.0f}s），请分批导入'])
                     try:
                         t_bytes = fetch_fn(row['try_path'])
+                        if len(t_bytes) > MAX_IMAGE_BYTES:
+                            raise ValueError(f'试戴图超过单张上限（{MAX_IMAGE_BYTES // (1024 * 1024)} MB）')
+                        if total_staged_bytes + len(t_bytes) > max_batch_bytes:
+                            raise LegacyImportError([
+                                f'本次导入图片总大小超过上限（{max_batch_bytes // (1024 * 1024)} MB），请分批导入'
+                            ])
                         info, err = img_checks.inspect(t_bytes)
                         if err or info is None:
                             raise ValueError(err or '试戴图无法解析')
                         if not info.get('alpha'):
                             raise ValueError('试戴图没有透明通道（alpha），已拒绝')
-                        ext = os.path.splitext(row['try_path'])[1].lower() or '.png'
+                        ext, mime_type = _validated_image_ext_and_mime(info)
                         staged_name = _save_staged_file(
                             folder, f'row{row_key}_tryon{ext}', t_bytes,
                         )
+                        total_staged_bytes += len(t_bytes)
                         staged_tryon = {
                             'rel_path': row['try_path'],
                             'staged_file': staged_name,
                             'width': info['width'],
                             'height': info['height'],
                             'format': info['format'],
+                            'mime_type': mime_type,
                             'alpha': True,
                         }
+                    except LegacyImportError:
+                        raise
                     except Exception as exc:  # noqa: BLE001
                         row_errors.append(f'试戴图（{row["try_path"]}）下载/校验失败：{exc}')
+
+                # Preserve existing reduced_price on matched SKUs unless explicitly changed
+                initial_reduced = str(matched_inst.reduced_price) if matched_inst else '0'
 
                 all_warnings.extend(row_warnings)
                 sku_entries.append({
@@ -933,10 +1042,12 @@ def stage_legacy_batch(
                     'color_id_legacy': row['color_id'],
                     'duplicate_reason': dup_reason or '',
                     'matched_instance_id': matched_inst.pk if matched_inst else None,
+                    'initial_matched_instance_id': matched_inst.pk if matched_inst else None,
                     'matched_sku': matched_inst.sku if matched_inst else '',
                     'matched_color_display': matched_inst.color_display_name if matched_inst else '',
                     'matched_online': bool(matched_inst.online) if matched_inst else False,
                     'matched_price': str(matched_inst.price) if matched_inst else '',
+                    'matched_reduced_price': str(matched_inst.reduced_price) if matched_inst else '',
                     'matched_stock': matched_inst.stock if matched_inst else None,
                     'action': default_action,
                     'sku': suggested_sku,
@@ -946,7 +1057,8 @@ def stage_legacy_batch(
                     'price': str(row_sale_price),
                     'sku_discount_raw': row['sku_discount'],
                     'discount_suggestion': discount_suggestion or '',
-                    'reduced_price': '0',
+                    'reduced_price': initial_reduced,
+                    'initial_reduced_price': initial_reduced,
                     'stock': stock,
                     'stock_raw': row['cur_stock_num'],
                     'carousel_images': staged_carousel,
@@ -965,7 +1077,13 @@ def stage_legacy_batch(
                 'existing_product_id': existing_product.pk if existing_product else None,
                 'existing_product_name': existing_product.name if existing_product else '',
                 'existing_skus': [
-                    {'id': i.pk, 'sku': i.sku, 'color_display_name': i.color_display_name, 'online': i.online}
+                    {
+                        'id': i.pk,
+                        'sku': i.sku,
+                        'color_display_name': i.color_display_name,
+                        'online': bool(i.online),
+                        'reduced_price': str(i.reduced_price),
+                    }
                     for i in existing_skus
                 ],
                 'c_id_raw': lead['c_id'],
@@ -1027,32 +1145,96 @@ def stage_legacy_batch(
 # ------------------------------------------------------------------ Apply & rollback recording
 
 
+def _extract_payload_override(post_data, meta: dict) -> Optional[dict]:
+    """Parse bounded JSON payload from confirm form when present."""
+    raw = post_data.get('payload_json', '') if hasattr(post_data, 'get') else ''
+    if not raw or not str(raw).strip():
+        return None
+    raw_str = str(raw)
+    if len(raw_str.encode('utf-8')) > MAX_PAYLOAD_JSON_BYTES:
+        raise LegacyImportError(['提交的表单数据过大，请减少条数后重试'], preview=meta)
+    try:
+        parsed = json.loads(raw_str)
+    except (ValueError, TypeError) as exc:
+        raise LegacyImportError(['提交的表单数据格式无效，请刷新页面后重试'], preview=meta) from exc
+    if not isinstance(parsed, dict):
+        raise LegacyImportError(['提交的表单数据格式无效，请刷新页面后重试'], preview=meta)
+    return parsed
+
+
 def _merge_post_overrides(meta: dict, post_data) -> dict:
-    """Apply admin edits from POST onto a deep copy of staged meta."""
+    """Apply admin edits from POST (either payload_json or flat fields) onto a deep copy of staged meta."""
     merged = json.loads(json.dumps(meta))
+    payload = _extract_payload_override(post_data, merged)
+
+    if payload is not None:
+        models_map = payload.get('models') if isinstance(payload.get('models'), dict) else {}
+        rows_map = payload.get('rows') if isinstance(payload.get('rows'), dict) else {}
+        for m in merged['models']:
+            mk = str(m['model_key'])
+            md = models_map.get(mk)
+            if isinstance(md, dict):
+                for str_field in (
+                    'model_number', 'name', 'category', 'supplier_id', 'price',
+                    'rmb_price', 'letter_size', 'gender', 'nose_pad', 'frame_style',
+                ):
+                    if str_field in md:
+                        m[str_field] = str(md.get(str_field, '') or '').strip()
+                if 'description' in md:
+                    m['description'] = str(md.get('description', '') or '')
+                if 'bifocal' in md:
+                    val = md.get('bifocal')
+                    m['bifocal'] = val is True or str(val).lower() in ('1', 'on', 'true')
+                for int_field in (
+                    'lens_width', 'bridge', 'temple_length', 'frame_width',
+                    'lens_height', 'frame_weight', 'pd_lower_range', 'pd_upper_range',
+                    'upper_wearable_width', 'lower_wearable_width',
+                ):
+                    if int_field in md:
+                        m[int_field] = str(md.get(int_field, '') or '').strip()
+                if 'material_tags' in md:
+                    raw_mat = md.get('material_tags') if isinstance(md.get('material_tags'), list) else [md.get('material_tags')]
+                    m['_raw_material_tag_ids'] = [str(x).strip() for x in raw_mat if x is not None and str(x).strip() != '']
+                    m['material_tag_ids'] = [int(x) for x in m['_raw_material_tag_ids'] if x.isdigit()]
+                if 'shape_tags' in md:
+                    raw_shp = md.get('shape_tags') if isinstance(md.get('shape_tags'), list) else [md.get('shape_tags')]
+                    m['_raw_shape_tag_ids'] = [str(x).strip() for x in raw_shp if x is not None and str(x).strip() != '']
+                    m['shape_tag_ids'] = [int(x) for x in m['_raw_shape_tag_ids'] if x.isdigit()]
+
+            for r in m['rows']:
+                rk = str(r['row_key'])
+                rd = rows_map.get(rk)
+                if not isinstance(rd, dict):
+                    continue
+                if 'action' in rd:
+                    r['action'] = str(rd.get('action', 'skip') or 'skip').strip()
+                if 'target_instance_id' in rd:
+                    tid = str(rd.get('target_instance_id', '') or '').strip()
+                    if not tid:
+                        r['matched_instance_id'] = None
+                    elif tid.isdigit():
+                        r['matched_instance_id'] = int(tid)
+                    else:
+                        r['matched_instance_id'] = None
+                        r['_invalid_target_instance_id'] = tid
+                for r_str in ('sku', 'color_display_name', 'color_base_name', 'color_img_id', 'price', 'stock'):
+                    if r_str in rd:
+                        r[r_str] = str(rd.get(r_str, '') or '').strip()
+                if 'reduced_price' in rd:
+                    r['reduced_price'] = str(rd.get('reduced_price', '') or '').strip()
+                    r['_reduced_price_submitted'] = True
+        return merged
+
+    # Flat POST fields fallback (smaller batches & direct POST calls)
     for m in merged['models']:
         mk = m['model_key']
         p = f'm_{mk}_'
-        if f'{p}model_number' in post_data:
-            m['model_number'] = post_data.get(f'{p}model_number', '').strip()
-        if f'{p}name' in post_data:
-            m['name'] = post_data.get(f'{p}name', '').strip()
-        if f'{p}category' in post_data:
-            m['category'] = post_data.get(f'{p}category', '').strip()
-        if f'{p}supplier_id' in post_data:
-            m['supplier_id'] = post_data.get(f'{p}supplier_id', '').strip()
-        if f'{p}price' in post_data:
-            m['price'] = post_data.get(f'{p}price', '').strip()
-        if f'{p}rmb_price' in post_data:
-            m['rmb_price'] = post_data.get(f'{p}rmb_price', '').strip()
-        if f'{p}letter_size' in post_data:
-            m['letter_size'] = post_data.get(f'{p}letter_size', '').strip()
-        if f'{p}gender' in post_data:
-            m['gender'] = post_data.get(f'{p}gender', '').strip()
-        if f'{p}nose_pad' in post_data:
-            m['nose_pad'] = post_data.get(f'{p}nose_pad', '').strip()
-        if f'{p}frame_style' in post_data:
-            m['frame_style'] = post_data.get(f'{p}frame_style', '').strip()
+        for str_field in (
+            'model_number', 'name', 'category', 'supplier_id', 'price',
+            'rmb_price', 'letter_size', 'gender', 'nose_pad', 'frame_style',
+        ):
+            if f'{p}{str_field}' in post_data:
+                m[str_field] = post_data.get(f'{p}{str_field}', '').strip()
         if f'{p}description' in post_data:
             m['description'] = post_data.get(f'{p}description', '')
         if f'{p}bifocal_present' in post_data:
@@ -1064,11 +1246,17 @@ def _merge_post_overrides(meta: dict, post_data) -> dict:
         ):
             if f'{p}{int_field}' in post_data:
                 m[int_field] = post_data.get(f'{p}{int_field}', '').strip()
-        if f'{p}tags_present' in post_data:
+        if f'{p}tags_present' in post_data or f'{p}material_tags' in post_data or f'{p}shape_tags' in post_data:
             getlist = getattr(post_data, 'getlist', None)
             if getlist:
-                m['material_tag_ids'] = [int(x) for x in getlist(f'{p}material_tags') if str(x).isdigit()]
-                m['shape_tag_ids'] = [int(x) for x in getlist(f'{p}shape_tags') if str(x).isdigit()]
+                if f'{p}tags_present' in post_data or f'{p}material_tags' in post_data:
+                    raw_mat = [str(x).strip() for x in getlist(f'{p}material_tags') if str(x).strip() != '']
+                    m['_raw_material_tag_ids'] = raw_mat
+                    m['material_tag_ids'] = [int(x) for x in raw_mat if x.isdigit()]
+                if f'{p}tags_present' in post_data or f'{p}shape_tags' in post_data:
+                    raw_shp = [str(x).strip() for x in getlist(f'{p}shape_tags') if str(x).strip() != '']
+                    m['_raw_shape_tag_ids'] = raw_shp
+                    m['shape_tag_ids'] = [int(x) for x in raw_shp if x.isdigit()]
 
         for r in m['rows']:
             rk = r['row_key']
@@ -1077,21 +1265,19 @@ def _merge_post_overrides(meta: dict, post_data) -> dict:
                 r['action'] = post_data.get(f'{rp}action', 'skip').strip()
             if f'{rp}target_instance_id' in post_data:
                 tid = post_data.get(f'{rp}target_instance_id', '').strip()
-                r['matched_instance_id'] = int(tid) if tid.isdigit() else None
-            if f'{rp}sku' in post_data:
-                r['sku'] = post_data.get(f'{rp}sku', '').strip()
-            if f'{rp}color_display_name' in post_data:
-                r['color_display_name'] = post_data.get(f'{rp}color_display_name', '').strip()
-            if f'{rp}color_base_name' in post_data:
-                r['color_base_name'] = post_data.get(f'{rp}color_base_name', '').strip()
-            if f'{rp}color_img_id' in post_data:
-                r['color_img_id'] = post_data.get(f'{rp}color_img_id', '').strip()
-            if f'{rp}price' in post_data:
-                r['price'] = post_data.get(f'{rp}price', '').strip()
+                if not tid:
+                    r['matched_instance_id'] = None
+                elif tid.isdigit():
+                    r['matched_instance_id'] = int(tid)
+                else:
+                    r['matched_instance_id'] = None
+                    r['_invalid_target_instance_id'] = tid
+            for r_str in ('sku', 'color_display_name', 'color_base_name', 'color_img_id', 'price', 'stock'):
+                if f'{rp}{r_str}' in post_data:
+                    r[r_str] = post_data.get(f'{rp}{r_str}', '').strip()
             if f'{rp}reduced_price' in post_data:
                 r['reduced_price'] = post_data.get(f'{rp}reduced_price', '').strip()
-            if f'{rp}stock' in post_data:
-                r['stock'] = post_data.get(f'{rp}stock', '').strip()
+                r['_reduced_price_submitted'] = True
     return merged
 
 
@@ -1114,7 +1300,30 @@ def _validate_decimal_field(val, label, errors, *, min_val=Decimal('0'), max_val
     if parsed < min_val or parsed > max_val:
         errors.append(f'{label} 必须在 {min_val}~{max_val} 之间（当前 {parsed}）')
         return None
-    return parsed.quantize(Decimal('0.01'))
+    try:
+        return parsed.quantize(Decimal('0.01'))
+    except (InvalidOperation, ValueError):
+        errors.append(f'{label} 数值无效')
+        return None
+
+
+def _validate_tag_ids(raw_ids, expected_category: str, label: str, valid_tags: dict, errors: List[str]) -> List[int]:
+    out = []
+    seen = set()
+    for raw in raw_ids:
+        s = str(raw).strip()
+        if not s.isdigit():
+            errors.append(f'{label}包含无效标签 ID（{raw}）')
+            continue
+        tid = int(s)
+        tag = valid_tags.get(tid)
+        if tag is None or tag.category != expected_category:
+            errors.append(f'{label}包含不属于 {expected_category} 分类的标签（id={tid}）')
+            continue
+        if tid not in seen:
+            seen.add(tid)
+            out.append(tid)
+    return out
 
 
 class _LegacyFileWriter:
@@ -1151,7 +1360,7 @@ def _record_item(batch, kind, obj, action, label='', before=None, file=''):
 
 
 def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBatch, dict]:
-    """Validate admin choices and apply legacy import in a single atomic transaction."""
+    """Validate admin choices and apply legacy import in a single locked atomic transaction."""
     found = load_legacy_staging(token, user.pk)
     if found is None:
         raise LegacyImportError(['暂存数据已过期或不存在，请重新粘贴链接检查'])
@@ -1159,225 +1368,7 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
     merged = _merge_post_overrides(raw_meta, post_data)
 
     SupplierInfo = apps.get_model('Supplier', 'SupplierInfo')
-    valid_suppliers = {str(s.pk): s for s in SupplierInfo.objects.all()}
-    valid_swatches = {str(c.pk): c for c in ProductColorImg.objects.all()}
-    valid_tags = {t.pk: t for t in ProductTag.objects.all()}
 
-    errors: List[str] = []
-    batch_new_skus = set()
-    prepared_models = []
-
-    for m in merged['models']:
-        active_rows = [r for r in m['rows'] if r['action'] != 'skip']
-        if not active_rows:
-            continue
-
-        # Does this model need model-level creation or update?
-        creating_model = any(r['action'] == 'create' for r in active_rows)
-        updating_model = any(r['action'] == 'update' for r in active_rows)
-        existing_product = (
-            ProductInfo.objects.filter(pk=m['existing_product_id']).first()
-            if m['existing_product_id']
-            else None
-        )
-        if creating_model and existing_product is not None:
-            # Guard against race or mismatched action
-            creating_model = False
-
-        model_label = f'型号 {m["model_number"] or m["raw_sku_code"]}'
-        m_vals = {}
-        tag_ids = []
-
-        if creating_model or updating_model:
-            mn = m['model_number']
-            if not mn:
-                errors.append(f'{model_label}：型号编号不能为空')
-            elif len(mn) > MODEL_MAX_LEN:
-                errors.append(f'{model_label}：型号编号 "{mn}" 超过 {MODEL_MAX_LEN} 字符')
-            elif ' ' in mn:
-                errors.append(f'{model_label}：型号编号 "{mn}" 不能包含空格')
-
-            if creating_model and mn and ProductInfo.objects.filter(model_number=mn).exists():
-                errors.append(f'{model_label}：型号编号 "{mn}" 已存在，请修改型号编号或重新检查')
-
-            if m['category'] not in VALID_CATEGORIES:
-                errors.append(f'{model_label}：请选择商品分类（光学眼镜 / 太阳镜 / 夹片套镜）')
-
-            supplier = valid_suppliers.get(m['supplier_id'])
-            if creating_model and supplier is None:
-                errors.append(f'{model_label}：必须选择新站供应商')
-
-            if m['nose_pad'] not in VALID_NOSEPADS:
-                errors.append(f'{model_label}：必须选择鼻托类型')
-
-            if m['gender'] not in VALID_GENDERS:
-                errors.append(f'{model_label}：必须选择性别')
-
-            if m['letter_size'] not in VALID_LETTER_SIZES:
-                errors.append(f'{model_label}：必须选择尺码')
-
-            if m['frame_style'] not in VALID_FRAME_STYLES:
-                errors.append(f'{model_label}：必须选择框型')
-
-            price = _validate_decimal_field(m['price'], f'{model_label} 销售价', errors, min_val=Decimal('0.01'))
-            rmb_price = _validate_decimal_field(m['rmb_price'] or '0', f'{model_label} 成本价', errors, min_val=Decimal('0'))
-
-            lens_w = _validate_int_field(m['lens_width'], f'{model_label} 镜片宽', errors, min_val=1)
-            bridge = _validate_int_field(m['bridge'], f'{model_label} 鼻梁宽', errors, min_val=1)
-            temple = _validate_int_field(m['temple_length'], f'{model_label} 镜腿长', errors, min_val=1)
-            frame_w = _validate_int_field(m['frame_width'], f'{model_label} 镜框宽', errors, min_val=1)
-            lens_h = _validate_int_field(m['lens_height'], f'{model_label} 镜片高', errors, min_val=1)
-            weight = _validate_int_field(m['frame_weight'], f'{model_label} 框重', errors, min_val=0)
-            pd_lo = _validate_int_field(m['pd_lower_range'], f'{model_label} 瞳距下限', errors, min_val=0)
-            pd_hi = _validate_int_field(m['pd_upper_range'], f'{model_label} 瞳距上限', errors, min_val=0)
-            upper_w = _validate_int_field(m['upper_wearable_width'], f'{model_label} 适合脸宽上限', errors, min_val=0)
-            lower_w = _validate_int_field(m['lower_wearable_width'], f'{model_label} 适合脸宽下限', errors, min_val=0)
-
-            string_size = f'{lens_w}-{bridge}-{temple}'[:10] if all(v is not None for v in (lens_w, bridge, temple)) else ''
-
-            m_vals = {
-                'model_number': mn,
-                'name': (m['name'] or mn)[:100],
-                'category': m['category'],
-                'supplier_id': supplier.pk if supplier else (existing_product.supplier_id if existing_product else None),
-                'price': price,
-                'rmb_price': rmb_price,
-                'description': m['description'],
-                'letter_size': m['letter_size'],
-                'string_size': string_size,
-                'lens_width': lens_w,
-                'bridge': bridge,
-                'temple_length': temple,
-                'frame_width': frame_w,
-                'lens_height': lens_h,
-                'frame_weight': weight,
-                'pd_lower_range': pd_lo,
-                'pd_upper_range': pd_hi,
-                'upper_wearable_width': upper_w,
-                'lower_wearable_width': lower_w,
-                'gender': m['gender'],
-                'nose_pad': m['nose_pad'],
-                'frame_style': m['frame_style'],
-                'bifocal': bool(m['bifocal']),
-            }
-            tag_ids = [
-                tid for tid in (list(m.get('material_tag_ids', [])) + list(m.get('shape_tag_ids', [])))
-                if tid in valid_tags
-            ]
-
-        prepared_rows = []
-        for r in active_rows:
-            r_label = f'第 {r["line_no"]} 行（{r["sku_name"] or r["sku"]}）'
-            act = r['action']
-            if act not in ('create', 'add_color', 'replace_images', 'update'):
-                errors.append(f'{r_label}：不支持的操作 "{act}"')
-                continue
-
-            if r.get('errors'):
-                errors.append(f'{r_label}：存在图片下载/校验错误，无法导入（{"；".join(r["errors"])}）')
-                continue
-
-            if act in ('replace_images', 'update'):
-                target_inst = (
-                    ProductInstance.objects.filter(pk=r['matched_instance_id']).first()
-                    if r.get('matched_instance_id')
-                    else None
-                )
-                if target_inst is None:
-                    errors.append(f'{r_label}：未匹配到已有颜色 SKU，不能执行 "{act}"')
-                    continue
-                if act == 'replace_images':
-                    if not r['carousel_images'] and not r['tryon_image']:
-                        errors.append(f'{r_label}：没有可替换的轮播图或试戴图')
-                        continue
-                    prepared_rows.append({
-                        'action': 'replace_images',
-                        'row': r,
-                        'target_instance': target_inst,
-                    })
-                else:
-                    stock = _validate_int_field(r['stock'], f'{r_label} 库存', errors, min_val=0, max_val=100)
-                    r_price = _validate_decimal_field(r['price'], f'{r_label} 售价', errors, min_val=Decimal('0.01'))
-                    r_red = _validate_decimal_field(r['reduced_price'] or '0', f'{r_label} 折后价', errors, min_val=Decimal('0'))
-                    if r['color_base_name'] not in VALID_COLOR_BASES:
-                        errors.append(f'{r_label}：必须选择基础色')
-                    if not r['color_display_name']:
-                        errors.append(f'{r_label}：颜色英文名不能为空')
-                    swatch = valid_swatches.get(r['color_img_id']) if r['color_img_id'] else None
-                    prepared_rows.append({
-                        'action': 'update',
-                        'row': r,
-                        'target_instance': target_inst,
-                        'values': {
-                            'color_display_name': r['color_display_name'][:100],
-                            'color_base_name': r['color_base_name'],
-                            'color_img_id': swatch.pk if swatch else target_inst.color_img_id,
-                            'price': r_price,
-                            'reduced_price': r_red,
-                            'stock': stock,
-                        },
-                    })
-            else:
-                # create or add_color
-                if act == 'add_color' and existing_product is None:
-                    errors.append(f'{r_label}：找不到对应的已有型号')
-                    continue
-                sku = r['sku']
-                if not sku:
-                    errors.append(f'{r_label}：SKU 不能为空')
-                elif len(sku) > SKU_MAX_LEN:
-                    errors.append(f'{r_label}：SKU "{sku}" 超过 {SKU_MAX_LEN} 字符')
-                elif ' ' in sku:
-                    errors.append(f'{r_label}：SKU "{sku}" 不能包含空格')
-                elif sku in batch_new_skus:
-                    errors.append(f'{r_label}：SKU "{sku}" 在本次导入中重复')
-                elif ProductInstance.objects.filter(sku=sku).exists():
-                    errors.append(f'{r_label}：SKU "{sku}" 已在数据库中存在')
-                batch_new_skus.add(sku)
-
-                if r['color_base_name'] not in VALID_COLOR_BASES:
-                    errors.append(f'{r_label}：必须选择基础色')
-                if not r['color_display_name']:
-                    errors.append(f'{r_label}：颜色英文名不能为空')
-
-                stock = _validate_int_field(r['stock'], f'{r_label} 库存', errors, min_val=0, max_val=100)
-                r_price = _validate_decimal_field(r['price'], f'{r_label} 售价', errors, min_val=Decimal('0.01'))
-                r_red = _validate_decimal_field(r['reduced_price'] or '0', f'{r_label} 折后价', errors, min_val=Decimal('0'))
-                swatch = valid_swatches.get(r['color_img_id']) if r['color_img_id'] else None
-
-                prepared_rows.append({
-                    'action': act,
-                    'row': r,
-                    'values': {
-                        'sku': sku,
-                        'color_display_name': r['color_display_name'][:100],
-                        'color_base_name': r['color_base_name'],
-                        'color_img': swatch,
-                        'price': r_price,
-                        'reduced_price': r_red,
-                        'stock': stock,
-                        # Owner rule: ALL newly imported SKUs stay OFFLINE for review.
-                        'online': False,
-                    },
-                })
-
-        prepared_models.append({
-            'meta': m,
-            'creating_model': creating_model,
-            'updating_model': updating_model,
-            'existing_product': existing_product,
-            'model_values': m_vals,
-            'tag_ids': tag_ids,
-            'rows': prepared_rows,
-        })
-
-    if not prepared_models and not errors:
-        errors.append('所有行均选择了跳过，没有需要执行的操作')
-
-    if errors:
-        raise LegacyImportError(errors, preview=merged)
-
-    # Execute in one atomic transaction
     summary = {
         'models_create': 0,
         'models_update': 0,
@@ -1399,6 +1390,317 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
 
     try:
         with transaction.atomic():
+            acquire_import_lock()
+
+            # Lock affected existing ProductInfo and ProductInstance rows in deterministic PK order
+            staged_product_ids = sorted({
+                m['existing_product_id'] for m in merged['models']
+                if m.get('existing_product_id')
+            })
+            locked_products = {
+                p.pk: p
+                for p in ProductInfo.objects.select_for_update()
+                .filter(pk__in=staged_product_ids)
+                .order_by('pk')
+            }
+            locked_instances_by_product: Dict[int, Dict[int, ProductInstance]] = {}
+            if staged_product_ids:
+                for inst in (
+                    ProductInstance.objects.select_for_update()
+                    .filter(product_id__in=staged_product_ids)
+                    .order_by('pk')
+                ):
+                    locked_instances_by_product.setdefault(inst.product_id, {})[inst.pk] = inst
+
+            valid_suppliers = {str(s.pk): s for s in SupplierInfo.objects.all()}
+            valid_swatches = {str(c.pk): c for c in ProductColorImg.objects.all()}
+            valid_tags = {t.pk: t for t in ProductTag.objects.all()}
+
+            errors: List[str] = []
+            batch_new_skus = set()
+            batch_create_models = set()
+            batch_model_colors = set()
+            batch_mutated_instances = set()
+            prepared_models = []
+
+            for m in merged['models']:
+                active_rows = [r for r in m['rows'] if r['action'] != 'skip']
+                if not active_rows:
+                    continue
+
+                staged_pid = m.get('existing_product_id')
+                existing_product = locked_products.get(staged_pid) if staged_pid else None
+                if staged_pid and existing_product is None:
+                    errors.append(f'型号 {m["model_number"] or m["raw_sku_code"]}：对应的已有型号（#{staged_pid}）已不存在，请重新检查')
+                    continue
+
+                creating_model = any(r['action'] == 'create' for r in active_rows)
+                updating_model = any(r['action'] == 'update' for r in active_rows)
+                model_label = f'型号 {m["model_number"] or m["raw_sku_code"]}'
+
+                if existing_product is not None and creating_model:
+                    errors.append(f'{model_label}：已匹配已有型号，不能执行新建型号操作')
+                    continue
+                if existing_product is None and any(r['action'] in ('add_color', 'replace_images', 'update') for r in active_rows):
+                    errors.append(f'{model_label}：新型号仅支持新建型号或跳过操作')
+                    continue
+
+                m_vals = {}
+                mat_tag_ids: List[int] = []
+                shape_tag_ids: List[int] = []
+
+                if creating_model or updating_model:
+                    mn = m['model_number']
+                    if not mn:
+                        errors.append(f'{model_label}：型号编号不能为空')
+                    elif len(mn) > MODEL_MAX_LEN:
+                        errors.append(f'{model_label}：型号编号 "{mn}" 超过 {MODEL_MAX_LEN} 字符')
+                    elif ' ' in mn:
+                        errors.append(f'{model_label}：型号编号 "{mn}" 不能包含空格')
+
+                    if creating_model and mn:
+                        mn_key = mn.lower()
+                        if mn_key in batch_create_models:
+                            errors.append(f'{model_label}：型号编号 "{mn}" 与本次导入中的其他型号重复，请修改')
+                        elif ProductInfo.objects.filter(model_number__iexact=mn).exists():
+                            errors.append(f'{model_label}：型号编号 "{mn}" 已存在，请修改型号编号或重新检查')
+                        batch_create_models.add(mn_key)
+
+                    if m['category'] not in VALID_CATEGORIES:
+                        errors.append(f'{model_label}：请选择商品分类（光学眼镜 / 太阳镜 / 夹片套镜）')
+
+                    supplier_raw = str(m.get('supplier_id', '') or '').strip()
+                    supplier = valid_suppliers.get(supplier_raw) if supplier_raw else None
+                    if not supplier_raw:
+                        errors.append(f'{model_label}：必须选择新站供应商')
+                    elif supplier is None:
+                        errors.append(f'{model_label}：所选供应商无效（id={supplier_raw}）')
+
+                    if m['nose_pad'] not in VALID_NOSEPADS:
+                        errors.append(f'{model_label}：必须选择鼻托类型')
+
+                    if m['gender'] not in VALID_GENDERS:
+                        errors.append(f'{model_label}：必须选择性别')
+
+                    if m['letter_size'] not in VALID_LETTER_SIZES:
+                        errors.append(f'{model_label}：必须选择尺码')
+
+                    if m['frame_style'] not in VALID_FRAME_STYLES:
+                        errors.append(f'{model_label}：必须选择框型')
+
+                    price = _validate_decimal_field(m['price'], f'{model_label} 销售价', errors, min_val=Decimal('0.01'))
+                    rmb_price = _validate_decimal_field(m['rmb_price'] or '0', f'{model_label} 成本价', errors, min_val=Decimal('0'))
+
+                    lens_w = _validate_int_field(m['lens_width'], f'{model_label} 镜片宽', errors, min_val=1)
+                    bridge = _validate_int_field(m['bridge'], f'{model_label} 鼻梁宽', errors, min_val=1)
+                    temple = _validate_int_field(m['temple_length'], f'{model_label} 镜腿长', errors, min_val=1)
+                    frame_w = _validate_int_field(m['frame_width'], f'{model_label} 镜框宽', errors, min_val=1)
+                    lens_h = _validate_int_field(m['lens_height'], f'{model_label} 镜片高', errors, min_val=1)
+                    weight = _validate_int_field(m['frame_weight'], f'{model_label} 框重', errors, min_val=0)
+                    pd_lo = _validate_int_field(m['pd_lower_range'], f'{model_label} 瞳距下限', errors, min_val=0)
+                    pd_hi = _validate_int_field(m['pd_upper_range'], f'{model_label} 瞳距上限', errors, min_val=0)
+                    upper_w = _validate_int_field(m['upper_wearable_width'], f'{model_label} 适合脸宽上限', errors, min_val=0)
+                    lower_w = _validate_int_field(m['lower_wearable_width'], f'{model_label} 适合脸宽下限', errors, min_val=0)
+
+                    string_size = f'{lens_w}-{bridge}-{temple}'[:10] if all(v is not None for v in (lens_w, bridge, temple)) else ''
+
+                    m_vals = {
+                        'model_number': mn,
+                        'name': (m['name'] or mn)[:100],
+                        'category': m['category'],
+                        'supplier_id': supplier.pk if supplier else None,
+                        'price': price,
+                        'rmb_price': rmb_price,
+                        'description': m['description'],
+                        'letter_size': m['letter_size'],
+                        'string_size': string_size,
+                        'lens_width': lens_w,
+                        'bridge': bridge,
+                        'temple_length': temple,
+                        'frame_width': frame_w,
+                        'lens_height': lens_h,
+                        'frame_weight': weight,
+                        'pd_lower_range': pd_lo,
+                        'pd_upper_range': pd_hi,
+                        'upper_wearable_width': upper_w,
+                        'lower_wearable_width': lower_w,
+                        'gender': m['gender'],
+                        'nose_pad': m['nose_pad'],
+                        'frame_style': m['frame_style'],
+                        'bifocal': bool(m['bifocal']),
+                    }
+                    raw_mat_ids = m.get('_raw_material_tag_ids', m.get('material_tag_ids', []))
+                    raw_shp_ids = m.get('_raw_shape_tag_ids', m.get('shape_tag_ids', []))
+                    mat_tag_ids = _validate_tag_ids(raw_mat_ids, 'Material', f'{model_label} 材质标签', valid_tags, errors)
+                    shape_tag_ids = _validate_tag_ids(raw_shp_ids, 'Shape', f'{model_label} 形状标签', valid_tags, errors)
+
+                model_existing_instances = (
+                    locked_instances_by_product.get(existing_product.pk, {})
+                    if existing_product is not None
+                    else {}
+                )
+                model_color_scope = (
+                    f'existing:{existing_product.pk}'
+                    if existing_product is not None
+                    else f'new:{m["model_number"].lower()}'
+                )
+
+                prepared_rows = []
+                for r in active_rows:
+                    r_label = f'第 {r["line_no"]} 行（{r["sku_name"] or r["sku"]}）'
+                    act = r['action']
+                    if act not in ('create', 'add_color', 'replace_images', 'update'):
+                        errors.append(f'{r_label}：不支持的操作 "{act}"')
+                        continue
+
+                    if r.get('errors'):
+                        errors.append(f'{r_label}：存在图片下载/校验错误，无法导入（{"；".join(r["errors"])}）')
+                        continue
+
+                    if act in ('replace_images', 'update'):
+                        if r.get('_invalid_target_instance_id'):
+                            errors.append(f'{r_label}：目标 SKU ID 无效（{r["_invalid_target_instance_id"]}）')
+                            continue
+                        tid = r.get('matched_instance_id')
+                        if not tid:
+                            errors.append(f'{r_label}：未选择目标已有 SKU，不能执行 "{act}"')
+                            continue
+                        # Strict membership check: target SKU MUST belong to this staged model!
+                        target_inst = model_existing_instances.get(tid)
+                        if target_inst is None:
+                            errors.append(f'{r_label}：目标 SKU（#{tid}）不属于当前型号，已拒绝跨型号修改')
+                            continue
+                        if target_inst.pk in batch_mutated_instances:
+                            errors.append(f'{r_label}：已有 SKU "{target_inst.sku}" 在本次导入中被多行重复修改')
+                            continue
+                        batch_mutated_instances.add(target_inst.pk)
+
+                        if act == 'replace_images':
+                            if not r['carousel_images'] and not r['tryon_image']:
+                                errors.append(f'{r_label}：没有可替换的轮播图或试戴图')
+                                continue
+                            prepared_rows.append({
+                                'action': 'replace_images',
+                                'row': r,
+                                'target_instance': target_inst,
+                            })
+                        else:
+                            stock = _validate_int_field(r['stock'], f'{r_label} 库存', errors, min_val=0, max_val=100)
+                            r_price = _validate_decimal_field(r['price'], f'{r_label} 售价', errors, min_val=Decimal('0.01'))
+
+                            # Preserve existing reduced_price unless admin explicitly changes it
+                            rp_submitted = bool(r.get('_reduced_price_submitted'))
+                            switched_target_unchanged = (
+                                r.get('initial_matched_instance_id') != target_inst.pk
+                                and str(r.get('reduced_price', '')).strip() == str(r.get('initial_reduced_price', '0')).strip()
+                            )
+                            if (not rp_submitted) or (str(r.get('reduced_price', '')).strip() == '') or switched_target_unchanged:
+                                r_red = target_inst.reduced_price
+                            else:
+                                r_red = _validate_decimal_field(r['reduced_price'], f'{r_label} 折后价', errors, min_val=Decimal('0'))
+
+                            if r_red is not None and r_price is not None and r_red > Decimal('0') and r_red >= r_price:
+                                errors.append(f'{r_label}：折后价（{r_red}）必须小于售价（{r_price}），或设为 0 表示不打折')
+
+                            if r['color_base_name'] not in VALID_COLOR_BASES:
+                                errors.append(f'{r_label}：必须选择基础色')
+                            if not r['color_display_name']:
+                                errors.append(f'{r_label}：颜色英文名不能为空')
+
+                            swatch_raw = str(r.get('color_img_id', '') or '').strip()
+                            swatch = valid_swatches.get(swatch_raw) if swatch_raw else None
+                            if not swatch_raw:
+                                errors.append(f'{r_label}：必须选择颜色色块')
+                            elif swatch is None:
+                                errors.append(f'{r_label}：所选颜色色块无效（id={swatch_raw}）')
+
+                            prepared_rows.append({
+                                'action': 'update',
+                                'row': r,
+                                'target_instance': target_inst,
+                                'values': {
+                                    'color_display_name': r['color_display_name'][:100],
+                                    'color_base_name': r['color_base_name'],
+                                    'color_img_id': swatch.pk if swatch else None,
+                                    'price': r_price,
+                                    'reduced_price': r_red,
+                                    'stock': stock,
+                                },
+                            })
+                    else:
+                        # create or add_color
+                        if act == 'add_color' and existing_product is None:
+                            errors.append(f'{r_label}：找不到对应的已有型号')
+                            continue
+                        sku = r['sku']
+                        if not sku:
+                            errors.append(f'{r_label}：SKU 不能为空')
+                        elif len(sku) > SKU_MAX_LEN:
+                            errors.append(f'{r_label}：SKU "{sku}" 超过 {SKU_MAX_LEN} 字符')
+                        elif ' ' in sku:
+                            errors.append(f'{r_label}：SKU "{sku}" 不能包含空格')
+                        elif sku in batch_new_skus:
+                            errors.append(f'{r_label}：SKU "{sku}" 在本次导入中重复')
+                        elif ProductInstance.objects.filter(sku=sku).exists():
+                            errors.append(f'{r_label}：SKU "{sku}" 已在数据库中存在')
+                        batch_new_skus.add(sku)
+
+                        if r['color_base_name'] not in VALID_COLOR_BASES:
+                            errors.append(f'{r_label}：必须选择基础色')
+                        if not r['color_display_name']:
+                            errors.append(f'{r_label}：颜色英文名不能为空')
+                        else:
+                            mc_key = (model_color_scope, _norm_key(r['color_display_name']))
+                            if mc_key in batch_model_colors:
+                                errors.append(f'{r_label}：同一型号下颜色 "{r["color_display_name"]}" 在本次导入中重复')
+                            batch_model_colors.add(mc_key)
+
+                        stock = _validate_int_field(r['stock'], f'{r_label} 库存', errors, min_val=0, max_val=100)
+                        r_price = _validate_decimal_field(r['price'], f'{r_label} 售价', errors, min_val=Decimal('0.01'))
+                        r_red = _validate_decimal_field(r['reduced_price'] or '0', f'{r_label} 折后价', errors, min_val=Decimal('0'))
+                        if r_red is not None and r_price is not None and r_red > Decimal('0') and r_red >= r_price:
+                            errors.append(f'{r_label}：折后价（{r_red}）必须小于售价（{r_price}），或设为 0 表示不打折')
+
+                        swatch_raw = str(r.get('color_img_id', '') or '').strip()
+                        swatch = valid_swatches.get(swatch_raw) if swatch_raw else None
+                        if not swatch_raw:
+                            errors.append(f'{r_label}：必须选择颜色色块')
+                        elif swatch is None:
+                            errors.append(f'{r_label}：所选颜色色块无效（id={swatch_raw}）')
+
+                        prepared_rows.append({
+                            'action': act,
+                            'row': r,
+                            'values': {
+                                'sku': sku,
+                                'color_display_name': r['color_display_name'][:100],
+                                'color_base_name': r['color_base_name'],
+                                'color_img': swatch,
+                                'price': r_price,
+                                'reduced_price': r_red,
+                                'stock': stock,
+                                # Owner rule: ALL newly imported SKUs stay OFFLINE for review.
+                                'online': False,
+                            },
+                        })
+
+                prepared_models.append({
+                    'meta': m,
+                    'creating_model': creating_model,
+                    'updating_model': updating_model,
+                    'existing_product': existing_product,
+                    'model_values': m_vals,
+                    'material_tag_ids': mat_tag_ids,
+                    'shape_tag_ids': shape_tag_ids,
+                    'rows': prepared_rows,
+                })
+
+            if not prepared_models and not errors:
+                errors.append('所有行均选择了跳过，没有需要执行的操作')
+
+            if errors:
+                raise LegacyImportError(errors, preview=merged)
+
             batch = ProductImportBatch.objects.create(
                 created_by=user if user and user.is_authenticated else None,
                 original_filename=f'legacy-links ({raw_meta.get("line_count", 0)} lines)',
@@ -1412,13 +1714,13 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
                 if pm['creating_model']:
                     product = ProductInfo.objects.create(**pm['model_values'])
                     _record_item(batch, 'productinfo', product, Item.ACTION_CREATE, product.model_number)
-                    for tid in pm['tag_ids']:
+                    for tid in pm['material_tag_ids'] + pm['shape_tag_ids']:
                         valid_tags[tid].product.add(product)
                     summary['models_create'] += 1
                 else:
                     product = pm['existing_product']
                     if pm['updating_model'] and product is not None:
-                        # Update model fields (preserve existing name)
+                        # Update model fields (preserve existing model_number and name)
                         update_vals = dict(pm['model_values'])
                         update_vals.pop('model_number', None)
                         update_vals.pop('name', None)
@@ -1428,8 +1730,29 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
                             if old_v != new_v:
                                 before[f] = _json(old_v)
                                 setattr(product, f, new_v)
+
+                        # Update Material & Shape tags and snapshot prior memberships for rollback
+                        tag_before = {}
+                        for cat, wanted_ids in (
+                            ('Material', sorted(pm['material_tag_ids'])),
+                            ('Shape', sorted(pm['shape_tag_ids'])),
+                        ):
+                            old_tags = list(product.productTag.filter(category=cat))
+                            old_ids = sorted(t.pk for t in old_tags)
+                            if old_ids != wanted_ids:
+                                tag_before[cat] = old_ids
+                                wanted_set = set(wanted_ids)
+                                for t in old_tags:
+                                    if t.pk not in wanted_set:
+                                        t.product.remove(product)
+                                for tid in wanted_ids:
+                                    valid_tags[tid].product.add(product)
+
                         if before:
                             product.save()
+                        if tag_before:
+                            before['_tags'] = tag_before
+                        if before:
                             _record_item(
                                 batch, 'productinfo', product, Item.ACTION_UPDATE,
                                 product.model_number, before,
@@ -1468,7 +1791,7 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
                     elif act == 'replace_images':
                         inst = pr['target_instance']
                         # Record old carousel / tryon rows with ACTION_RETIRE (keeping files on disk!)
-                        # so rollback_batch() can restore them cleanly.
+                        # so rollback_batch() can restore them cleanly with their original PKs.
                         if r['carousel_images']:
                             for old_img in list(inst.productImage.filter(image_type='carousel')):
                                 _record_item(
@@ -1517,6 +1840,8 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
                         })
 
                     elif act == 'update':
+                        # Owner decision: keep inst.online unchanged; snapshot all changed fields
+                        # (including reduced_price) for rollback.
                         inst = pr['target_instance']
                         before = {}
                         for f, new_v in pr['values'].items():

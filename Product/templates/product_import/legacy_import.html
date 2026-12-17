@@ -100,10 +100,11 @@
 
   {% if preview and token %}
   <h2>第二步：确认字段映射并选择操作</h2>
-  <form method="post">
+  <form method="post" id="legacy-apply-form">
     {% csrf_token %}
     <input type="hidden" name="step" value="apply">
     <input type="hidden" name="token" value="{{ token }}">
+    <input type="hidden" name="payload_json" id="id_legacy_payload_json" value="">
 
     {% for m in preview.models %}
     <div class="lg-card">
@@ -305,14 +306,18 @@
               {% endif %}
             </select>
             {% if m.existing_skus %}
-            <select name="r_{{ r.row_key }}_target_instance_id" style="font-size:12px; padding:4px;" title="目标已有 SKU">
+            <select name="r_{{ r.row_key }}_target_instance_id" class="lg-target-select" data-row-key="{{ r.row_key }}" style="font-size:12px; padding:4px;" title="目标已有 SKU">
               <option value="">-- 目标已有 SKU --</option>
               {% for es in m.existing_skus %}
-              <option value="{{ es.id }}" {% if r.matched_instance_id == es.id %}selected{% endif %}>{{ es.sku }} ({{ es.color_display_name }})</option>
+              <option value="{{ es.id }}" data-online="{% if es.online %}1{% else %}0{% endif %}" data-reduced-price="{{ es.reduced_price }}" {% if r.matched_instance_id == es.id %}selected{% endif %}>{{ es.sku }} ({{ es.color_display_name }}{% if es.online %} / 在线{% endif %})</option>
               {% endfor %}
             </select>
             {% endif %}
           </div>
+        </div>
+
+        <div class="lg-box lg-bad lg-online-warn" data-row-key="{{ r.row_key }}" style="margin:6px 0; padding:6px 10px; font-weight:600; color:#b71c1c;{% if not r.matched_online %} display:none;{% endif %}">
+          ⚠ 该颜色正在销售，更新会立即生效（执行“更新资料”不会下架该 SKU）
         </div>
 
         {% if r.errors %}
@@ -364,11 +369,8 @@
         </div>
 
         <div class="lg-field" style="margin-top:6px;">
-          <label>色块 color_img（旧 color_id={{ r.color_id_legacy|default:"空" }}，可从新站色块选择）</label>
+          <label>色块 color_img *（必选，旧 color_id={{ r.color_id_legacy|default:"空" }}，请从新站色块选择）</label>
           <div class="lg-swatch-list">
-            <label class="lg-swatch-opt">
-              <input type="radio" name="r_{{ r.row_key }}_color_img_id" value="" {% if not r.color_img_id %}checked{% endif %}> 暂不选
-            </label>
             {% for ci in color_imgs %}
             <label class="lg-swatch-opt">
               <input type="radio" name="r_{{ r.row_key }}_color_img_id" value="{{ ci.pk }}" {% if r.color_img_id == ci.pk|stringformat:"s" %}checked{% endif %}>
@@ -418,10 +420,91 @@
     {% endfor %}
 
     <div class="submit-row">
-      <input type="submit" value="确认写入数据库" class="default" data-testid="legacy-import-apply"
-             onclick="return confirm('确认执行所选操作？会在一个事务内写入，并可从历史回滚。');">
+      <input type="submit" value="确认写入数据库" class="default" data-testid="legacy-import-apply">
     </div>
   </form>
+  <script>
+  (function () {
+    var form = document.getElementById('legacy-apply-form');
+    if (!form) return;
+
+    // Dynamically toggle red online warning when admin changes target SKU dropdown
+    var selects = form.querySelectorAll('select.lg-target-select');
+    for (var i = 0; i < selects.length; i++) {
+      selects[i].addEventListener('change', function (ev) {
+        var sel = ev.target;
+        var rk = sel.getAttribute('data-row-key');
+        var opt = sel.options[sel.selectedIndex];
+        var isOnline = opt && opt.getAttribute('data-online') === '1';
+        var banner = form.querySelector('.lg-online-warn[data-row-key="' + rk + '"]');
+        if (banner) {
+          banner.style.display = isOnline ? '' : 'none';
+        }
+      });
+    }
+
+    // Pack all m_* and r_* fields into a single JSON payload so 50-model
+    // submissions stay well under Django's DATA_UPLOAD_MAX_NUMBER_FIELDS limit.
+    form.addEventListener('submit', function (ev) {
+      if (!window.confirm('确认执行所选操作？会在一个事务内写入，并可从历史回滚。')) {
+        ev.preventDefault();
+        return;
+      }
+      var payload = { models: {}, rows: {} };
+      var controls = form.querySelectorAll('input, select, textarea');
+      var toDisable = [];
+      for (var i = 0; i < controls.length; i++) {
+        var el = controls[i];
+        var name = el.name || '';
+        if (!name || name === 'csrfmiddlewaretoken' || name === 'step' || name === 'token' || name === 'payload_json') {
+          continue;
+        }
+        var mMatch = name.match(/^m_(\d+)_(.+)$/);
+        if (mMatch) {
+          var mk = mMatch[1];
+          var field = mMatch[2];
+          if (!payload.models[mk]) payload.models[mk] = {};
+          if (field === 'bifocal_present') {
+            if (typeof payload.models[mk].bifocal === 'undefined') payload.models[mk].bifocal = false;
+          } else if (field === 'bifocal') {
+            payload.models[mk].bifocal = !!el.checked;
+          } else if (field === 'tags_present') {
+            if (!payload.models[mk].material_tags) payload.models[mk].material_tags = [];
+            if (!payload.models[mk].shape_tags) payload.models[mk].shape_tags = [];
+          } else if (field === 'material_tags' || field === 'shape_tags') {
+            if (!payload.models[mk][field]) payload.models[mk][field] = [];
+            if (el.checked) payload.models[mk][field].push(el.value);
+          } else {
+            payload.models[mk][field] = el.value;
+          }
+          toDisable.push(el);
+          continue;
+        }
+        var rMatch = name.match(/^r_(\d+_\d+)_(.+)$/);
+        if (rMatch) {
+          var rk = rMatch[1];
+          var rField = rMatch[2];
+          if (!payload.rows[rk]) payload.rows[rk] = {};
+          if (el.type === 'radio') {
+            if (el.checked) payload.rows[rk][rField] = el.value;
+          } else if (el.type === 'checkbox') {
+            payload.rows[rk][rField] = !!el.checked;
+          } else {
+            payload.rows[rk][rField] = el.value;
+          }
+          toDisable.push(el);
+        }
+      }
+      var hidden = document.getElementById('id_legacy_payload_json');
+      if (hidden) {
+        hidden.value = JSON.stringify(payload);
+        for (var j = 0; j < toDisable.length; j++) {
+          toDisable[j].disabled = true;
+        }
+      }
+    });
+  })();
+  </script>
   <hr>
   {% endif %}
 

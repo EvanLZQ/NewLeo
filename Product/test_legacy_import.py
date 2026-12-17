@@ -1,5 +1,6 @@
 import io
 from decimal import Decimal
+import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -12,7 +13,7 @@ from django.contrib.auth import get_user_model
 from django.core.files.storage import default_storage
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.http import QueryDict
-from django.test import TestCase, override_settings
+from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
 from Product.models import (
@@ -165,6 +166,29 @@ class LegacyLinkParserAndSecurityTests(TestCase):
         with self.assertRaises(ValueError) as ctx2:
             legacy.download_legacy_image('carousel/big.jpg', max_bytes=1024, opener=_HugeOpener())
         self.assertIn('上限', str(ctx2.exception))
+
+        # Total download deadline exceeded is rejected even if each chunk is small
+        class _SlowResp:
+            status = 200
+            def geturl(self):
+                return 'https://cdn.leoptique.com/uploads/carousel/slow.jpg'
+            def read(self, n):
+                return b'x' * 16
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+
+        class _SlowOpener:
+            def open(self, req, timeout=None):
+                return _SlowResp()
+
+        with patch.object(legacy.time, 'monotonic', side_effect=[100.0, 100.5, 105.0]):
+            with self.assertRaises(ValueError) as ctx3:
+                legacy.download_legacy_image(
+                    'carousel/slow.jpg', deadline_seconds=2.0, opener=_SlowOpener(),
+                )
+        self.assertIn('超时', str(ctx3.exception))
 
 
 class LegacyImportFlowAndRollbackTests(TestCase):
@@ -350,14 +374,17 @@ class LegacyImportFlowAndRollbackTests(TestCase):
         self.assertIn('鼻托', err_text)
         self.assertIn('基础色', err_text)
 
-        # Now supply required admin selections and apply
+        # Now supply required admin selections (including required swatch) and apply
         post = QueryDict(mutable=True)
         post['m_0_supplier_id'] = str(self.supplier.pk)
         post['m_0_nose_pad'] = 'Standard'
         post['r_0_0_color_base_name'] = 'white'
+        post['r_0_0_color_img_id'] = str(self.swatch_grey.pk)
         post['r_0_0_sku'] = 'SPR-S660001-CLR-001'
         post['m_1_supplier_id'] = str(self.supplier.pk)
         post['m_1_nose_pad'] = 'Adjustable'
+        post['r_1_0_color_img_id'] = str(self.swatch_grey.pk)
+        post['r_1_1_color_img_id'] = str(self.swatch_grey.pk)
         batch, result = legacy.apply_legacy_batch(token, post, user=self.superuser)
 
         self.assertEqual(batch.summary['models_create'], 2)
@@ -453,13 +480,14 @@ class LegacyImportFlowAndRollbackTests(TestCase):
         self.assertContains(res_parse, '未导入的旧站字段')
         self.assertContains(res_parse, '白底 ✓')
 
-        # Preview thumbnail URL works for owning superuser, 403 for non-superuser
+        # Preview thumbnail URL works for owning superuser with nosniff, 403 for non-superuser
         token = res_parse.context['token']
         staged_file = res_parse.context['preview']['models'][0]['rows'][0]['carousel_images'][0]['staged_file']
         prev_url = reverse('admin:Product_productinfo_import_legacy_preview', args=[token, staged_file])
         res_img = self.client.get(prev_url)
         self.assertEqual(res_img.status_code, 200)
         self.assertEqual(res_img['Content-Type'], 'image/jpeg')
+        self.assertEqual(res_img['X-Content-Type-Options'], 'nosniff')
 
         self.client.force_login(self.staff)
         self.assertEqual(self.client.get(prev_url).status_code, 403)
@@ -472,9 +500,379 @@ class LegacyImportFlowAndRollbackTests(TestCase):
             'm_0_supplier_id': str(self.supplier.pk),
             'm_0_nose_pad': 'Standard',
             'r_0_0_color_base_name': 'white',
+            'r_0_0_color_img_id': str(self.swatch_grey.pk),
             'r_0_0_sku': 'SPR-S660001-CLR-001',
         })
         self.assertEqual(res_apply.status_code, 200)
         self.assertContains(res_apply, '导入成功')
         self.assertContains(res_apply, 'SPR-S660001-CLR-001')
         self.assertContains(res_apply, '回滚本批次')
+
+    def test_update_data_preserves_online_and_reduced_price_updates_tags_and_rolls_back(self):
+        # Give existing JQ1015 an active reduced_price and initial tags
+        self.jq_gry.reduced_price = Decimal('19.95')
+        self.jq_gry.save()
+        mat_metal = ProductTag.objects.get(category='Material', name='Metal(Alloy)')
+        mat_ace = ProductTag.objects.get(category='Material', name='Acetate')
+        shp_sq = ProductTag.objects.get(category='Shape', name='Square')
+        shp_rect = ProductTag.objects.get(category='Shape', name='Rectangle')
+        mat_metal.product.add(self.jq_model)
+        shp_sq.product.add(self.jq_model)
+
+        # Confirm page must show clear red warning for currently online SKU
+        url = reverse('admin:Product_productinfo_import_legacy')
+        self.client.force_login(self.superuser)
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        with patch.object(legacy, 'download_legacy_image', side_effect=fetcher):
+            res_parse = self.client.post(url, {'step': 'parse', 'links_text': JQ1015_LINK})
+        self.assertEqual(res_parse.status_code, 200)
+        self.assertContains(res_parse, '该颜色正在销售，更新会立即生效')
+        token = res_parse.context['token']
+        # Preview prefills existing reduced_price rather than 0
+        self.assertEqual(res_parse.context['preview']['models'][0]['rows'][0]['reduced_price'], '19.95')
+
+        # Invalid supplier or invalid swatch or wrong-category tag must be rejected
+        bad_post = QueryDict(mutable=True)
+        bad_post['m_0_supplier_id'] = '999999'
+        bad_post['m_0_tags_present'] = '1'
+        bad_post.setlist('m_0_material_tags', [str(shp_rect.pk)])  # Shape tag in Material slot!
+        bad_post['r_0_0_action'] = 'update'
+        bad_post['r_0_0_target_instance_id'] = str(self.jq_gry.pk)
+        bad_post['r_0_0_color_img_id'] = '999999'
+        with self.assertRaises(legacy.LegacyImportError) as bad_ctx:
+            legacy.apply_legacy_batch(token, bad_post, user=self.superuser)
+        bad_text = ' '.join(bad_ctx.exception.errors)
+        self.assertIn('供应商无效', bad_text)
+        self.assertIn('色块无效', bad_text)
+        self.assertIn('Material', bad_text)
+
+        # Update without touching reduced_price -> keeps existing 19.95 AND keeps online=True
+        post1 = QueryDict(mutable=True)
+        post1['m_0_supplier_id'] = str(self.supplier.pk)
+        post1['m_0_nose_pad'] = 'Standard'
+        post1['m_0_tags_present'] = '1'
+        post1.setlist('m_0_material_tags', [str(mat_ace.pk)])
+        post1.setlist('m_0_shape_tags', [str(shp_rect.pk)])
+        post1['r_0_0_action'] = 'update'
+        post1['r_0_0_target_instance_id'] = str(self.jq_gry.pk)
+        post1['r_0_0_color_img_id'] = str(self.swatch_grey.pk)
+        post1['r_0_0_price'] = '27.95'
+        post1['r_0_0_stock'] = '18'
+        batch1, _ = legacy.apply_legacy_batch(token, post1, user=self.superuser)
+
+        self.jq_gry.refresh_from_db()
+        self.jq_model.refresh_from_db()
+        self.assertTrue(self.jq_gry.online)  # online status preserved!
+        self.assertEqual(self.jq_gry.price, Decimal('27.95'))
+        self.assertEqual(self.jq_gry.reduced_price, Decimal('19.95'))  # preserved!
+        self.assertEqual(self.jq_gry.stock, 18)
+        self.assertEqual(set(self.jq_model.productTag.values_list('name', flat=True)), {'Acetate', 'Rectangle'})
+
+        # Rollback restores tags, price, stock, and model fields
+        rollback_batch(batch1, user=self.superuser)
+        self.jq_gry.refresh_from_db()
+        self.jq_model.refresh_from_db()
+        self.assertTrue(self.jq_gry.online)
+        self.assertEqual(self.jq_gry.price, Decimal('25.00'))
+        self.assertEqual(self.jq_gry.reduced_price, Decimal('19.95'))
+        self.assertEqual(self.jq_gry.stock, 10)
+        self.assertEqual(set(self.jq_model.productTag.values_list('name', flat=True)), {'Metal(Alloy)', 'Square'})
+
+        # Now explicitly change reduced_price, validate >= price rejection, then rollback
+        token2, _ = legacy.stage_legacy_batch(JQ1015_LINK, user_id=self.superuser.pk, fetcher=fetcher)
+        bad_disc = QueryDict(mutable=True)
+        bad_disc['m_0_supplier_id'] = str(self.supplier.pk)
+        bad_disc['m_0_nose_pad'] = 'Standard'
+        bad_disc['r_0_0_action'] = 'update'
+        bad_disc['r_0_0_target_instance_id'] = str(self.jq_gry.pk)
+        bad_disc['r_0_0_color_img_id'] = str(self.swatch_grey.pk)
+        bad_disc['r_0_0_price'] = '25.00'
+        bad_disc['r_0_0_reduced_price'] = '25.00'
+        with self.assertRaises(legacy.LegacyImportError) as disc_ctx:
+            legacy.apply_legacy_batch(token2, bad_disc, user=self.superuser)
+        self.assertIn('折后价', ' '.join(disc_ctx.exception.errors))
+
+        good_disc = bad_disc.copy()
+        good_disc['r_0_0_reduced_price'] = '17.50'
+        batch2, _ = legacy.apply_legacy_batch(token2, good_disc, user=self.superuser)
+        self.jq_gry.refresh_from_db()
+        self.assertEqual(self.jq_gry.reduced_price, Decimal('17.50'))
+
+        rollback_batch(batch2, user=self.superuser)
+        self.jq_gry.refresh_from_db()
+        self.assertEqual(self.jq_gry.reduced_price, Decimal('19.95'))
+
+    def test_cross_model_target_tampering_rejected(self):
+        other_model = ProductInfo.objects.create(
+            supplier=self.supplier, model_number='OTHER99', name='Other Frame',
+            price=Decimal('30.00'), letter_size='M', string_size='52-18-140',
+            frame_weight=20, frame_width=136, lens_width=52, bridge=18,
+            temple_length=140, lens_height=40, upper_wearable_width=140,
+            lower_wearable_width=132, gender='Unisex', nose_pad='Standard',
+            frame_style='Full-Rim',
+        )
+        other_inst = ProductInstance.objects.create(
+            product=other_model, sku='OTHER99-BLK-001', price=Decimal('30.00'),
+            color_base_name='black', color_display_name='Black', stock=5, online=True,
+            color_img=self.swatch_grey,
+        )
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        token, _ = legacy.stage_legacy_batch(JQ1015_LINK, user_id=self.superuser.pk, fetcher=fetcher)
+
+        for action in ('replace_images', 'update'):
+            post = QueryDict(mutable=True)
+            post['m_0_supplier_id'] = str(self.supplier.pk)
+            post['r_0_0_action'] = action
+            post['r_0_0_target_instance_id'] = str(other_inst.pk)
+            post['r_0_0_color_img_id'] = str(self.swatch_grey.pk)
+            with self.assertRaises(legacy.LegacyImportError) as ctx:
+                legacy.apply_legacy_batch(token, post, user=self.superuser)
+            self.assertIn('不属于当前型号', ' '.join(ctx.exception.errors))
+
+        other_inst.refresh_from_db()
+        self.assertEqual(other_inst.productImage.count(), 0)
+        self.assertEqual(other_inst.price, Decimal('30.00'))
+
+    def test_other_superuser_cannot_access_staging_token(self):
+        User = get_user_model()
+        other_su = User.objects.create_superuser(username='other_su@example.com', password='pw')
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        token, meta = legacy.stage_legacy_batch(SPR_LINK, user_id=self.superuser.pk, fetcher=fetcher)
+        staged_file = meta['models'][0]['rows'][0]['carousel_images'][0]['staged_file']
+
+        self.client.force_login(other_su)
+        prev_url = reverse('admin:Product_productinfo_import_legacy_preview', args=[token, staged_file])
+        self.assertEqual(self.client.get(prev_url).status_code, 404)
+
+        with self.assertRaises(legacy.LegacyImportError) as ctx:
+            legacy.apply_legacy_batch(token, QueryDict(''), user=other_su)
+        self.assertIn('不存在', ' '.join(ctx.exception.errors))
+
+    def test_csrf_enforced_on_legacy_import_post(self):
+        csrf_client = Client(enforce_csrf_checks=True)
+        csrf_client.force_login(self.superuser)
+        url = reverse('admin:Product_productinfo_import_legacy')
+        res = csrf_client.post(url, {'step': 'parse', 'links_text': JQ1015_LINK})
+        self.assertEqual(res.status_code, 403)
+
+    def test_malicious_legacy_text_is_escaped_in_confirm_html(self):
+        xss_link = (
+            'sku_name=XSS1+%3Cscript%3Ealert(1)%3C%2Fscript%3E&sku_code=XSS1&c_id=1&p_id=1'
+            '&original_price=10&sku_sale_price=25&sku_discount=0&nosepad_type=1&gender=1&size=M'
+            '&bridge=18&lens_width=52&frame_width=138&temple_length=140&lens_height=40'
+            '&frame_weight=20&pd_range=58-72&featrue=No&matche_standard=136&matched_max=140'
+            '&matched_min=130&rim=1&cur_stock_num=5'
+            '&sku_desc=%3Cimg+src%3Dx+onerror%3Dalert(2)%3E'
+            '&evil_param=%3Csvg+onload%3Dalert(3)%3E'
+        )
+        url = reverse('admin:Product_productinfo_import_legacy')
+        self.client.force_login(self.superuser)
+        res = self.client.post(url, {'step': 'parse', 'links_text': xss_link})
+        self.assertEqual(res.status_code, 200)
+        html = res.content.decode('utf-8')
+        self.assertNotIn('<script>alert(1)</script>', html)
+        self.assertNotIn('<img src=x onerror=alert(2)>', html)
+        self.assertNotIn('<svg onload=alert(3)>', html)
+        self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt;', html)
+        self.assertIn('&lt;svg onload=alert(3)&gt;', html)
+
+    def test_ambiguous_color_defaults_skip_and_duplicate_cleaned_models_and_targets_rejected(self):
+        # Create a second SKU with identical display name "Matte Gray" -> ambiguous match
+        ProductInstance.objects.create(
+            product=self.jq_model, sku='JQ1015-GRY-004', price=Decimal('25.00'),
+            color_base_name='gray', color_display_name='Matte Gray', stock=4, online=True,
+        )
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        _, meta_ambig = legacy.stage_legacy_batch(JQ1015_LINK, user_id=self.superuser.pk, fetcher=fetcher)
+        # Ambiguous colour match MUST default to skip (never add_color)
+        self.assertEqual(meta_ambig['models'][0]['rows'][0]['action'], 'skip')
+        self.assertIsNone(meta_ambig['models'][0]['rows'][0]['matched_instance_id'])
+
+        # Two distinct raw model codes cleaning to the same final model_number "DUP100"
+        base_qs = (
+            'c_id=1&p_id=1&original_price=10&sku_sale_price=25&sku_discount=0&nosepad_type=1'
+            '&gender=1&size=M&bridge=18&lens_width=52&frame_width=138&temple_length=140'
+            '&lens_height=40&frame_weight=20&pd_range=58-72&featrue=No&matche_standard=136'
+            '&matched_max=140&matched_min=130&rim=1&cur_stock_num=5'
+        )
+        link_a = f'sku_name=DUP100+Set+A+Blue&sku_code=DUP100+Set+A&{base_qs}'
+        link_b = f'sku_name=DUP100+Set+B+Red&sku_code=DUP100+Set+B&{base_qs}'
+        token_dup, meta_dup = legacy.stage_legacy_batch(f'{link_a}\n{link_b}', user_id=self.superuser.pk, fetcher=fetcher)
+        self.assertEqual(len(meta_dup['models']), 2)
+        self.assertEqual(meta_dup['models'][0]['model_number'], 'DUP100')
+        self.assertEqual(meta_dup['models'][1]['model_number'], 'DUP100')
+
+        post_dup = QueryDict(mutable=True)
+        for idx in (0, 1):
+            post_dup[f'm_{idx}_supplier_id'] = str(self.supplier.pk)
+            post_dup[f'r_{idx}_0_color_img_id'] = str(self.swatch_grey.pk)
+        with self.assertRaises(legacy.LegacyImportError) as ctx_dup:
+            legacy.apply_legacy_batch(token_dup, post_dup, user=self.superuser)
+        self.assertIn('重复', ' '.join(ctx_dup.exception.errors))
+
+        # Repeated mutation target within one batch must be rejected
+        token_rep, _ = legacy.stage_legacy_batch(f'{JQ1015_LINK}\n{JQ1015_LINK}', user_id=self.superuser.pk, fetcher=fetcher)
+        post_rep = QueryDict(mutable=True)
+        for r_idx in (0, 1):
+            post_rep[f'r_0_{r_idx}_action'] = 'replace_images'
+            post_rep[f'r_0_{r_idx}_target_instance_id'] = str(self.jq_gry.pk)
+        with self.assertRaises(legacy.LegacyImportError) as ctx_rep:
+            legacy.apply_legacy_batch(token_rep, post_rep, user=self.superuser)
+        self.assertIn('重复修改', ' '.join(ctx_rep.exception.errors))
+
+    def test_two_successive_image_replacements_and_two_rollbacks(self):
+        orig_c_id = self.old_carousel.pk
+        orig_c_name = self.old_carousel.image.name
+        orig_t_id = self.old_tryon.pk
+        orig_t_name = self.old_tryon.image.name
+
+        # Replacement Batch A
+        fetcher_a, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        tok_a, _ = legacy.stage_legacy_batch(JQ1015_LINK, user_id=self.superuser.pk, fetcher=fetcher_a)
+        post = QueryDict(mutable=True)
+        post['r_0_0_action'] = 'replace_images'
+        post['r_0_0_target_instance_id'] = str(self.jq_gry.pk)
+        batch_a, _ = legacy.apply_legacy_batch(tok_a, post, user=self.superuser)
+        batch_a_imgs = list(self.jq_gry.productImage.filter(image_type='carousel').order_by('sort_order', 'id'))
+        batch_a_ids = [i.pk for i in batch_a_imgs]
+        batch_a_files = [i.image.name for i in batch_a_imgs]
+        self.assertEqual(len(batch_a_imgs), 4)
+
+        # Replacement Batch B
+        fetcher_b, _ = self._mock_fetcher(white_bg=False, tryon_alpha=True)
+        tok_b, _ = legacy.stage_legacy_batch(JQ1015_LINK, user_id=self.superuser.pk, fetcher=fetcher_b)
+        batch_b, _ = legacy.apply_legacy_batch(tok_b, post, user=self.superuser)
+        batch_b_files = list(self.jq_gry.productImage.filter(image_type='carousel').values_list('image', flat=True))
+        self.assertEqual(len(batch_b_files), 4)
+
+        # Rollback Batch B -> restores Batch A with its ORIGINAL PKs and intact files
+        rollback_batch(batch_b, user=self.superuser)
+        after_rb_b = list(self.jq_gry.productImage.filter(image_type='carousel').order_by('sort_order', 'id'))
+        self.assertEqual([i.pk for i in after_rb_b], batch_a_ids)
+        self.assertEqual([i.image.name for i in after_rb_b], batch_a_files)
+        self.assertTrue(all(default_storage.exists(f) for f in batch_a_files))
+
+        # Rollback Batch A -> cleanly deletes Batch A rows/files and restores original rows + files
+        rollback_batch(batch_a, user=self.superuser)
+        after_rb_a = list(self.jq_gry.productImage.filter(image_type='carousel'))
+        self.assertEqual(len(after_rb_a), 1)
+        self.assertEqual(after_rb_a[0].pk, orig_c_id)
+        self.assertEqual(after_rb_a[0].image.name, orig_c_name)
+        self.assertTrue(default_storage.exists(orig_c_name))
+        after_rb_a_tryon = list(self.jq_gry.productImage.filter(image_type='tryon'))
+        self.assertEqual(len(after_rb_a_tryon), 1)
+        self.assertEqual(after_rb_a_tryon[0].pk, orig_t_id)
+        self.assertTrue(default_storage.exists(orig_t_name))
+
+    def test_mid_transaction_failure_cleans_up_written_files(self):
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        token, _ = legacy.stage_legacy_batch(SPR_LINK, user_id=self.superuser.pk, fetcher=fetcher)
+        post = QueryDict(mutable=True)
+        post['m_0_supplier_id'] = str(self.supplier.pk)
+        post['m_0_nose_pad'] = 'Standard'
+        post['r_0_0_color_base_name'] = 'white'
+        post['r_0_0_color_img_id'] = str(self.swatch_grey.pk)
+
+        real_save = ProductImage.save
+        call_count = {'n': 0}
+
+        def _boom_on_second(img_self, *args, **kwargs):
+            call_count['n'] += 1
+            if call_count['n'] == 2:
+                raise RuntimeError('simulated DB failure mid-images')
+            return real_save(img_self, *args, **kwargs)
+
+        before_files = set(str(p) for p in self.media_dir.rglob('*') if p.is_file())
+        with patch.object(ProductImage, 'save', _boom_on_second):
+            with self.assertRaises(RuntimeError):
+                legacy.apply_legacy_batch(token, post, user=self.superuser)
+
+        after_files = set(str(p) for p in self.media_dir.rglob('*') if p.is_file())
+        self.assertEqual(after_files, before_files)
+        self.assertFalse(ProductInfo.objects.filter(model_number='SPR-S660001').exists())
+
+    def test_full_50_model_post_submission_under_default_field_limit(self):
+        lines = []
+        for idx in range(50):
+            mn = f'BULK{idx:03d}'
+            lines.append(
+                f'sku_name={mn}+Black&sku_code={mn}&c_id=1&p_id=1&original_price=12.00'
+                f'&sku_sale_price=24.95&sku_discount=0&nosepad_type=1&gender=1&size=M'
+                f'&bridge=18&lens_width=52&frame_width=136&temple_length=140&lens_height=40'
+                f'&frame_weight=20&pd_range=58-72&featrue=No&matche_standard=134&matched_max=138'
+                f'&matched_min=130&rim=1&cur_stock_num=10'
+            )
+        url = reverse('admin:Product_productinfo_import_legacy')
+        self.client.force_login(self.superuser)
+        res_parse = self.client.post(url, {'step': 'parse', 'links_text': '\n'.join(lines)})
+        self.assertEqual(res_parse.status_code, 200)
+        token = res_parse.context['token']
+        self.assertEqual(len(res_parse.context['preview']['models']), 50)
+
+        payload = {
+            'models': {str(i): {'supplier_id': str(self.supplier.pk)} for i in range(50)},
+            'rows': {f'{i}_0': {'color_img_id': str(self.swatch_grey.pk)} for i in range(50)},
+        }
+        # Submits as 3 fields (well under Django's default DATA_UPLOAD_MAX_NUMBER_FIELDS=1000)
+        res_apply = self.client.post(url, {
+            'step': 'apply',
+            'token': token,
+            'payload_json': json.dumps(payload),
+        })
+        self.assertEqual(res_apply.status_code, 200)
+        self.assertContains(res_apply, '导入成功')
+        self.assertEqual(ProductInfo.objects.filter(model_number__startswith='BULK').count(), 50)
+        self.assertEqual(ProductInstance.objects.filter(sku__startswith='BULK', online=False).count(), 50)
+
+    def test_polyglot_extension_derived_from_pillow_and_limits_and_non_finite_guards(self):
+        # 1. URL ending in .html containing valid JPEG bytes -> staged as .jpg, served as image/jpeg + nosniff
+        poly_link = (
+            'sku_name=POLY1+Black&sku_code=POLY1&c_id=1&p_id=1&original_price=10&sku_sale_price=25'
+            '&sku_discount=0&nosepad_type=1&gender=1&size=M&bridge=18&lens_width=52&frame_width=136'
+            '&temple_length=140&lens_height=40&frame_weight=20&pd_range=58-72&featrue=No'
+            '&matche_standard=134&matched_max=138&matched_min=130&rim=1&cur_stock_num=5'
+            '&carousel_img=carousel/polyglot.html'
+        )
+        token, meta = legacy.stage_legacy_batch(
+            poly_link, user_id=self.superuser.pk, fetcher=lambda _: _jpg_bytes(),
+        )
+        staged = meta['models'][0]['rows'][0]['carousel_images'][0]['staged_file']
+        self.assertTrue(staged.endswith('.jpg'))
+        self.client.force_login(self.superuser)
+        prev_url = reverse('admin:Product_productinfo_import_legacy_preview', args=[token, staged])
+        res = self.client.get(prev_url)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res['Content-Type'], 'image/jpeg')
+        self.assertEqual(res['X-Content-Type-Options'], 'nosniff')
+
+        # 2. Unsupported Pillow format (BMP) rejected
+        bmp_buf = io.BytesIO()
+        Image.new('RGB', (60, 40), (255, 255, 255)).save(bmp_buf, format='BMP')
+        _, meta_bmp = legacy.stage_legacy_batch(
+            poly_link, user_id=self.superuser.pk, fetcher=lambda _: bmp_buf.getvalue(),
+        )
+        self.assertTrue(any('不支持的图片格式' in e for e in meta_bmp['models'][0]['rows'][0]['errors']))
+
+        # 3. Per-row image count limit (>20) rejected
+        many_imgs = ','.join(f'carousel/img{i}.jpg' for i in range(25))
+        many_link = poly_link.replace('carousel/polyglot.html', many_imgs)
+        _, meta_many = legacy.stage_legacy_batch(
+            many_link, user_id=self.superuser.pk, fetcher=lambda _: _jpg_bytes(),
+        )
+        self.assertTrue(any('超过单行上限' in e for e in meta_many['models'][0]['rows'][0]['errors']))
+
+        # 4. Aggregate staging byte budget exceeded -> raises LegacyImportError
+        with self.assertRaises(legacy.LegacyImportError) as bud_ctx:
+            legacy.stage_legacy_batch(
+                poly_link, user_id=self.superuser.pk,
+                fetcher=lambda _: _jpg_bytes(), max_batch_bytes=10,
+            )
+        self.assertIn('总大小超过上限', ' '.join(bud_ctx.exception.errors))
+
+        # 5. Non-finite decimals & exhausted SKU suffixes
+        self.assertIsNone(legacy._parse_decimal('NaN'))
+        self.assertIsNone(legacy._parse_decimal('Infinity'))
+        self.assertIsNone(legacy._parse_int('NaN'))
+        self.assertIsNone(legacy._parse_int('Infinity'))
+        taken = {f'EXH-BLK-{i:03d}' for i in range(1, 1000)}
+        self.assertEqual(legacy.suggest_sku('EXH', 'black', taken), '')
