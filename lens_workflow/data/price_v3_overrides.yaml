@@ -18,6 +18,9 @@
 # 2026-12-17 Premium file, no longer cheaper than Clear (the old 19.95
 # inversion is gone); no override needed.
 #
+# Cells that changed from N (not sold) to a price in the 2026-12-16/17 files are
+# real prices (Leon 2026-12-17: real price); they need no override and stay as in the files.
+#
 # The last two entries (2026-12-17) fix a price typo in the Economic
 # progressive photochromic + Blue Light 1.56 block (third cylinder tier).
 overrides:

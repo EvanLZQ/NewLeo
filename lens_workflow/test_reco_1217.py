@@ -457,3 +457,95 @@ class OrdersKeepTheirNamesTests(_Imported):
         mig._set(mig.OLD)(apps, None)
         self.assertEqual(LensLine.objects.get(code="premium").display_name, "Conant Lens")
         self.assertEqual(LensLine.objects.get(code="economic").display_name, "Value Lens")
+
+
+class OneRecommendedPerLineGridTests(_Base):
+    """Leon 2026-12-17: the recommended product is exactly ONE Elite and ONE Core
+    (at most one each; none when the line cannot make the lens). Other indexes are
+    only selectable options, Core's folded list; Elite has none.
+    Grid: every category x every selection the tables describe x sampled powers."""
+
+    SPH = ["-12.00", "-8.00", "-5.00", "-3.00", "-1.00", "0.00", "0.25", "1.50", "3.50", "6.00"]
+    CYL = ["0.00", "-0.75", "-2.00", "-4.25", "-6.00"]
+    ADD = "2.00"
+
+    def pairs(self, cat):
+        add = self.ADD if cat in (E.BIFOCAL, E.PROGRESSIVE) else None
+        out = []
+        for s in self.SPH:
+            for c in self.CYL:
+                out.append((eye(s, c, 90 if c != "0.00" else None, add),) * 2)
+        # mixed eyes: plano + strong, cylinder + none, high power + low power
+        for a, b in (("0.00", "-8.00"), ("-1.00", "-6.00"), ("3.00", "-3.00"), ("-4.00", "-1.00")):
+            out.append((eye(a, "0.00", None, add), eye(b, "-2.00", 90, add)))
+        return out
+
+    def check_quote(self, q, where):
+        lines = [c.line for c in q.cards]
+        self.assertEqual(len(lines), len(set(lines)), where)            # one card per line
+        for card in q.cards:
+            ctx = (where, card.line)
+            flagged = [o for o in card.options if o.recommended or o.label in ("RECOMMENDED", "FREE_UPGRADE")]
+            self.assertEqual(len(flagged), 1, ctx)                      # exactly one recommended
+            self.assertIs(card.options[0], flagged[0], ctx)
+            self.assertEqual(card.recommended.label, "RECOMMENDED", ctx)
+            self.assertEqual(card.recommended.index, card.recommended_index, ctx)
+            for o in card.folded:
+                self.assertFalse(o.recommended, ctx)
+                self.assertNotEqual(o.label, "RECOMMENDED", ctx)
+                self.assertNotEqual(o.index, card.recommended.index, ctx)
+            if card.line != "economic":
+                self.assertEqual(card.folded, [], ctx)                  # Elite: no other indexes
+                self.assertEqual(len(card.options), 1, ctx)
+            d = card.as_dict()
+            self.assertEqual(sum(1 for o in d["options"] if o["recommended"]), 1, ctx)
+            self.assertFalse(any(o["recommended"] for o in d["folded"]), ctx)
+            self.assertEqual(len(d["options"]), 1 + len(d["folded"]), ctx)
+
+    def run_grid(self, **cfg):
+        n = 0
+        for cat in (E.SV, E.BIFOCAL, E.PROGRESSIVE, E.NON_RX):
+            sels = sorted(E.selections_for(self.cat, self.cfg, cat), key=repr)
+            self.assertTrue(sels, cat)
+            pairs = [(E.EyeRx(), E.EyeRx())] if cat == E.NON_RX else self.pairs(cat)
+            for sel in sels:
+                for od, os_ in pairs:
+                    q = self.q(cat, od, os_, sel=sel, **cfg)
+                    self.check_quote(q, (cat, sel, od, os_))
+                    n += 1
+        return n
+
+    def test_grid_transmission_strategy(self):
+        self.assertGreater(self.run_grid(), 5000)
+
+    def test_grid_price_strategy(self):
+        self.run_grid(recommendation_strategy="price")
+
+    def test_grid_with_the_pd_bump_switched_on(self):
+        cfg = dict(self.cfg, pd_bump={"enabled": True, "max_pd_mm": "53", "large_frame_min_mm": "65"})
+        ctx = E.FrameCtx(pd=D("50"), frame_mm=D("70"))
+        bumped = 0
+        for cat in (E.SV, E.BIFOCAL, E.PROGRESSIVE):
+            for sel in sorted(E.selections_for(self.cat, cfg, cat), key=repr)[::3]:
+                for od, os_ in self.pairs(cat)[::2]:
+                    q = E.quote(self.cat, cfg, cat, od, os_, sel, ctx=ctx)
+                    self.check_quote(q, ("bump", cat, sel, od, os_))
+                    bumped += sum(1 for c in q.cards if c.pd_bumped)
+        self.assertGreater(bumped, 0)
+
+    def test_a_line_that_cannot_make_the_lens_has_no_card_not_a_second_one(self):
+        # Core has no card for progressive Sun above its range: Elite alone, one card
+        found = 0
+        for sel in E.selections_for(self.cat, self.cfg, E.PROGRESSIVE):
+            for sph in self.SPH:
+                q = self.q(E.PROGRESSIVE, eye(sph, "-4.25", 90, "2.00"), sel=sel)
+                if q.card("economic") is None and q.card("premium") is not None:
+                    found += 1
+                    self.assertEqual([c.line for c in q.cards], ["premium"])
+        self.assertGreater(found, 0)
+
+    def test_readers_one_recommended_per_line_and_coating(self):
+        for power in E.reader_powers(self.cfg):
+            seen = [(o["line"], o["coating"]) for o in E.quote_reader(self.cat, self.cfg, power)]
+            self.assertEqual(len(seen), len(set(seen)), power)
+            self.assertLessEqual({l for l, _ in seen}, {"premium", "economic"})
