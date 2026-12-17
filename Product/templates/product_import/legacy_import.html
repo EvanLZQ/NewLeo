@@ -119,11 +119,11 @@
         {% endif %}
       </h3>
 
-      {% if m.warnings %}
-      <div class="lg-box lg-warn" style="margin:8px 0; padding:8px 12px;">
+      {% if m.model_field_warnings or m.warnings %}
+      <div class="lg-box lg-warn lg-model-warnings" data-model-key="{{ m.model_key }}" style="margin:8px 0; padding:8px 12px;{% if not m.requires_model_fields %} display:none;{% endif %}">
         <strong>型号提示：</strong>
         <ul style="margin:4px 0 0 18px;">
-          {% for w in m.warnings %}<li>{{ w }}</li>{% endfor %}
+          {% for w in m.model_field_warnings|default:m.warnings %}<li>{{ w }}</li>{% endfor %}
         </ul>
       </div>
       {% endif %}
@@ -515,6 +515,10 @@
       var modelHint = card.querySelector('.lg-model-optional-hint');
       if (modelHint) {
         modelHint.style.display = modelNeedsFields ? 'none' : '';
+      }
+      var modelWarnings = card.querySelector('.lg-model-warnings');
+      if (modelWarnings) {
+        modelWarnings.style.display = modelNeedsFields ? '' : 'none';
       }
     }
 

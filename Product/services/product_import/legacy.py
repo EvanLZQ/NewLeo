@@ -19,6 +19,7 @@ Flow:
 """
 from dataclasses import dataclass, field
 from decimal import Decimal, DecimalException, InvalidOperation
+import http.client
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ import re
 import secrets
 import shutil
 import socket
+import threading
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
@@ -539,17 +541,25 @@ def build_legacy_image_url(raw_path: str) -> str:
     return CDN_UPLOADS_PREFIX + validate_legacy_image_path(raw_path)
 
 
+def _extract_response_socket(resp):
+    """Extract the underlying socket from an HTTPResponse or test double if present."""
+    deadline_sock = getattr(resp, '_deadline_sock', None)
+    if deadline_sock is not None:
+        return deadline_sock
+    if hasattr(resp, 'settimeout') and callable(resp.settimeout):
+        return resp
+    fp = getattr(resp, 'fp', None)
+    if fp is not None and hasattr(fp, '_fp'):
+        fp = fp._fp
+    raw = getattr(fp, 'raw', None) if fp is not None else None
+    return getattr(raw, '_sock', None) if raw is not None else None
+
+
 def _set_response_socket_timeout(resp, remaining: float, max_timeout: Optional[float] = None) -> None:
     """Clamp the underlying socket timeout to the remaining total deadline."""
     cap = min(float(remaining), float(max_timeout)) if max_timeout is not None else float(remaining)
     timeout = max(0.01, cap)
-    sock = None
-    if hasattr(resp, 'settimeout') and callable(resp.settimeout):
-        sock = resp
-    else:
-        fp = getattr(resp, 'fp', None)
-        raw = getattr(fp, 'raw', None) if fp is not None else None
-        sock = getattr(raw, '_sock', None) if raw is not None else None
+    sock = _extract_response_socket(resp)
     if sock is not None and hasattr(sock, 'settimeout'):
         try:
             sock.settimeout(timeout)
@@ -565,6 +575,221 @@ def _read_response_chunk(resp, size: int = DOWNLOAD_READ_CHUNK_BYTES) -> bytes:
     return resp.read(size)
 
 
+class _DownloadCancelState:
+    """Thread-safe wall-clock deadline & socket cancellation tracker for a single download."""
+
+    def __init__(self, deadline: float, max_timeout: float):
+        self.deadline = deadline
+        self.max_timeout = float(max_timeout)
+        self._lock = threading.Lock()
+        self._cancelled = False
+        self._sockets: list = []
+        self._closables: list = []
+
+    @property
+    def cancelled(self) -> bool:
+        with self._lock:
+            return self._cancelled
+
+    def remaining(self) -> float:
+        if self.cancelled:
+            raise TimeoutError('download deadline exceeded')
+        rem = self.deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError('download deadline exceeded')
+        return rem
+
+    def next_timeout(self) -> float:
+        return max(0.01, min(self.max_timeout, self.remaining()))
+
+    def register_socket(self, sock) -> None:
+        if sock is None:
+            return
+        with self._lock:
+            if self._cancelled:
+                should_close = True
+            else:
+                if sock not in self._sockets:
+                    self._sockets.append(sock)
+                should_close = False
+        if should_close:
+            self._force_close_socket(sock)
+            raise TimeoutError('download deadline exceeded')
+
+    def register_closable(self, obj) -> None:
+        if obj is None:
+            return
+        with self._lock:
+            if self._cancelled:
+                should_close = True
+            else:
+                if obj not in self._closables:
+                    self._closables.append(obj)
+                should_close = False
+        if should_close:
+            self._safe_close(obj)
+            raise TimeoutError('download deadline exceeded')
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            sockets = list(self._sockets)
+            closables = list(self._closables)
+        for sock in sockets:
+            self._force_close_socket(sock)
+        for obj in closables:
+            self._safe_close(obj)
+
+    @staticmethod
+    def _force_close_socket(sock) -> None:
+        try:
+            shutdown = getattr(sock, 'shutdown', None)
+            if callable(shutdown):
+                shutdown(socket.SHUT_RDWR)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            close = getattr(sock, 'close', None)
+            if callable(close):
+                close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    @staticmethod
+    def _safe_close(obj) -> None:
+        try:
+            close = getattr(obj, 'close', None)
+            if callable(close):
+                close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class _DeadlineFileWrapper:
+    """Wrap HTTPResponse.fp so status-line, header, and body reads obey the wall-clock deadline."""
+
+    def __init__(self, fp, sock, cancel_state: _DownloadCancelState):
+        self._fp = fp
+        self._sock = sock
+        self._cancel_state = cancel_state
+
+    def _prepare_read(self) -> None:
+        timeout = self._cancel_state.next_timeout()
+        _set_response_socket_timeout(self._sock, timeout)
+
+    def _check_after_read(self) -> None:
+        if self._cancel_state.cancelled or time.monotonic() > self._cancel_state.deadline:
+            raise TimeoutError('download deadline exceeded')
+
+    def readline(self, limit: int = -1) -> bytes:
+        self._prepare_read()
+        data = self._fp.readline(limit)
+        self._check_after_read()
+        return data
+
+    def read(self, amt: int = -1) -> bytes:
+        self._prepare_read()
+        data = self._fp.read(amt)
+        self._check_after_read()
+        return data
+
+    def read1(self, amt: int = -1) -> bytes:
+        self._prepare_read()
+        read1 = getattr(self._fp, 'read1', None)
+        data = read1(amt) if callable(read1) else self._fp.read(amt)
+        self._check_after_read()
+        return data
+
+    def readinto(self, b) -> int:
+        self._prepare_read()
+        n = self._fp.readinto(b)
+        self._check_after_read()
+        return n
+
+    def flush(self) -> None:
+        self._fp.flush()
+
+    def close(self) -> None:
+        self._fp.close()
+
+    def __getattr__(self, name: str):
+        return getattr(self._fp, name)
+
+
+def _make_deadline_response_class(cancel_state: _DownloadCancelState):
+    class _DeadlineHTTPResponse(http.client.HTTPResponse):
+        def __init__(self, sock, *args, **kwargs):
+            cancel_state.register_socket(sock)
+            super().__init__(sock, *args, **kwargs)
+            self._deadline_sock = sock
+            self.fp = _DeadlineFileWrapper(self.fp, sock, cancel_state)
+
+        def begin(self):
+            if self._deadline_sock is not None:
+                _set_response_socket_timeout(self._deadline_sock, cancel_state.next_timeout())
+            return super().begin()
+
+    return _DeadlineHTTPResponse
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args, cancel_state: _DownloadCancelState, **kwargs):
+        self._cancel_state = cancel_state
+        self.response_class = _make_deadline_response_class(cancel_state)
+        super().__init__(*args, **kwargs)
+
+    def connect(self):
+        self.timeout = self._cancel_state.next_timeout()
+        super().connect()
+        self._cancel_state.register_socket(self.sock)
+
+    def getresponse(self):
+        if self.sock is not None:
+            _set_response_socket_timeout(self.sock, self._cancel_state.next_timeout())
+        return super().getresponse()
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args, cancel_state: _DownloadCancelState, **kwargs):
+        self._cancel_state = cancel_state
+        self.response_class = _make_deadline_response_class(cancel_state)
+        super().__init__(*args, **kwargs)
+
+    def connect(self):
+        self.timeout = self._cancel_state.next_timeout()
+        http.client.HTTPConnection.connect(self)
+        raw_sock = self.sock
+        self._cancel_state.register_socket(raw_sock)
+        try:
+            server_hostname = self._tunnel_host if self._tunnel_host else self.host
+            _set_response_socket_timeout(raw_sock, self._cancel_state.next_timeout())
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+            self._cancel_state.register_socket(self.sock)
+        except Exception:
+            self._cancel_state._force_close_socket(raw_sock)
+            self.sock = None
+            raise
+
+    def getresponse(self):
+        if self.sock is not None:
+            _set_response_socket_timeout(self.sock, self._cancel_state.next_timeout())
+        return super().getresponse()
+
+
+class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, cancel_state: _DownloadCancelState, **kwargs):
+        super().__init__(**kwargs)
+        self._cancel_state = cancel_state
+
+    def https_open(self, req):
+        cancel_state = self._cancel_state
+
+        def _conn_factory(host, **kwargs):
+            return _DeadlineHTTPSConnection(host, cancel_state=cancel_state, **kwargs)
+
+        return self.do_open(_conn_factory, req, context=self._context)
+
+
 def download_legacy_image(
     raw_path: str,
     *,
@@ -575,9 +800,11 @@ def download_legacy_image(
 ) -> bytes:
     """Download an image strictly from https://cdn.leoptique.com/uploads/<path>.
 
-    Rejects non-allowlisted paths, traversal, redirects, oversize payloads (>10 MB),
-    total download deadline exceedance (including slow trickle responses via bounded
-    single-read operations and per-read socket timeout clamping), and HTTP errors.
+    Enforces a cancellable wall-clock deadline across DNS, TCP connect, TLS
+    handshake, HTTP response headers, and body reads (running the fetch in a
+    worker thread and forcibly closing tracked sockets on expiry, plus per-phase
+    socket timeout clamping and bounded read1() operations). Also enforces path
+    allowlist, no redirects, and max payload size (10 MB).
     """
     url = build_legacy_image_url(raw_path)
     if not url.startswith(CDN_UPLOADS_PREFIX):
@@ -591,48 +818,101 @@ def download_legacy_image(
         url,
         headers={'User-Agent': 'EyeLoveWear-LegacyImporter/1.0'},
     )
-    if opener is None:
-        opener = urllib.request.build_opener(_NoRedirectHandler)
-
     deadline = time.monotonic() + deadline_limit
     eff_timeout = min(float(timeout), max(0.01, deadline_limit))
+    cancel_state = _DownloadCancelState(deadline, float(timeout))
+    if opener is None:
+        eff_opener = urllib.request.build_opener(
+            _NoRedirectHandler,
+            _DeadlineHTTPSHandler(cancel_state),
+        )
+    else:
+        eff_opener = opener
+        attach = getattr(eff_opener, 'attach_cancel_state', None)
+        if callable(attach):
+            attach(cancel_state)
 
-    try:
-        with opener.open(req, timeout=eff_timeout) as resp:
-            status = getattr(resp, 'status', 200)
-            if status >= 300:
-                raise ValueError(f'图片下载被拒绝（HTTP {status}，不允许跳转）')
-            final_url = getattr(resp, 'geturl', lambda: url)()
-            if final_url and not str(final_url).startswith(CDN_UPLOADS_PREFIX):
-                raise ValueError(f'图片跳转到了非白名单地址：{final_url}')
+    done_event = threading.Event()
+    outcome: Dict[str, object] = {}
 
-            chunks = []
-            total = 0
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}')
-                _set_response_socket_timeout(resp, remaining, max_timeout=timeout)
-                chunk = _read_response_chunk(resp, DOWNLOAD_READ_CHUNK_BYTES)
-                if time.monotonic() > deadline:
-                    raise ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}')
-                if not chunk:
-                    break
-                total += len(chunk)
-                if total > max_bytes:
-                    raise ValueError(f'图片超过大小上限（{max_bytes // (1024 * 1024)} MB）：{raw_path}')
-                chunks.append(chunk)
-            return b''.join(chunks)
-    except (TimeoutError, socket.timeout) as exc:
-        raise ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}') from exc
-    except urllib.error.HTTPError as exc:
-        if 300 <= exc.code < 400:
-            raise ValueError(f'图片下载禁止跳转（HTTP {exc.code}）：{raw_path}') from exc
-        raise ValueError(f'图片下载失败（HTTP {exc.code}）：{raw_path}') from exc
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-            raise ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}') from exc
-        raise ValueError(f'图片下载失败（网络错误）：{raw_path} ({exc.reason})') from exc
+    def _worker() -> None:
+        try:
+            with eff_opener.open(req, timeout=eff_timeout) as resp:
+                cancel_state.register_closable(resp)
+                resp_sock = _extract_response_socket(resp)
+                if resp_sock is not None and resp_sock is not resp:
+                    cancel_state.register_socket(resp_sock)
+                status = getattr(resp, 'status', 200)
+                if status >= 300:
+                    raise ValueError(f'图片下载被拒绝（HTTP {status}，不允许跳转）')
+                final_url = getattr(resp, 'geturl', lambda: url)()
+                if final_url and not str(final_url).startswith(CDN_UPLOADS_PREFIX):
+                    raise ValueError(f'图片跳转到了非白名单地址：{final_url}')
+
+                chunks = []
+                total = 0
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or cancel_state.cancelled:
+                        raise ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}')
+                    _set_response_socket_timeout(resp, remaining, max_timeout=timeout)
+                    chunk = _read_response_chunk(resp, DOWNLOAD_READ_CHUNK_BYTES)
+                    if time.monotonic() > deadline or cancel_state.cancelled:
+                        raise ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}')
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f'图片超过大小上限（{max_bytes // (1024 * 1024)} MB）：{raw_path}')
+                    chunks.append(chunk)
+                outcome['data'] = b''.join(chunks)
+        except (TimeoutError, socket.timeout) as exc:
+            outcome['error'] = ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}')
+            outcome['error'].__cause__ = exc
+        except urllib.error.HTTPError as exc:
+            if 300 <= exc.code < 400:
+                err = ValueError(f'图片下载禁止跳转（HTTP {exc.code}）：{raw_path}')
+            else:
+                err = ValueError(f'图片下载失败（HTTP {exc.code}）：{raw_path}')
+            err.__cause__ = exc
+            outcome['error'] = err
+        except urllib.error.URLError as exc:
+            if cancel_state.cancelled or isinstance(exc.reason, (TimeoutError, socket.timeout)):
+                err = ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}')
+            else:
+                err = ValueError(f'图片下载失败（网络错误）：{raw_path} ({exc.reason})')
+            err.__cause__ = exc
+            outcome['error'] = err
+        except (http.client.HTTPException, OSError) as exc:
+            if cancel_state.cancelled:
+                err = ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}')
+            else:
+                err = ValueError(f'图片下载失败（网络错误）：{raw_path} ({exc})')
+            err.__cause__ = exc
+            outcome['error'] = err
+        except BaseException as exc:  # noqa: BLE001
+            outcome['error'] = exc
+        finally:
+            done_event.set()
+
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    finished = done_event.wait(timeout=deadline_limit)
+    if not finished:
+        cancel_state.cancel()
+        close_opener = getattr(eff_opener, 'close', None)
+        if callable(close_opener):
+            try:
+                close_opener()
+            except Exception:  # noqa: BLE001
+                pass
+        worker.join(timeout=0.2)
+        raise ValueError(f'图片下载总耗时超时（>{deadline_limit:g}s）：{raw_path}')
+
+    worker.join(timeout=0.2)
+    if 'error' in outcome:
+        raise outcome['error']
+    return outcome['data']
 
 
 download_legacy_image._accepts_deadline = True
@@ -910,7 +1190,7 @@ def stage_legacy_batch(
 
             # Supplier: never guess by old p_id; only prefill from existing model if present
             supplier_id = existing_product.supplier_id if existing_product and existing_product.supplier_id else ''
-            if not existing_product:
+            if not supplier_id:
                 model_warnings.append(f'旧站供应商 p_id={lead["p_id"] or "空"} 需重新选择新站供应商')
 
             # Model name: existing model keeps its name; new model keeps original name (sku_code / sku_name)
@@ -1179,18 +1459,22 @@ def stage_legacy_batch(
                     'unmapped': row['unmapped'],
                 })
 
-            all_warnings.extend(model_warnings)
+            requires_model_fields = any(r['action'] in ('create', 'update') for r in sku_entries)
+            active_model_warnings = list(model_warnings) if requires_model_fields else []
+            all_warnings.extend(active_model_warnings)
             model_groups.append({
                 'model_key': str(m_idx),
                 'raw_sku_code': raw_code,
                 'model_number': existing_product.model_number if existing_product else proposed_mn,
                 'name': model_name,
                 'existing_product_id': existing_product.pk if existing_product else None,
+                'existing_product_model_number': existing_product.model_number if existing_product else '',
                 'existing_product_name': existing_product.name if existing_product else '',
                 'existing_skus': [
                     {
                         'id': i.pk,
                         'sku': i.sku,
+                        'product_id': i.product_id,
                         'color_display_name': i.color_display_name,
                         'online': bool(i.online),
                         'reduced_price': str(i.reduced_price),
@@ -1234,9 +1518,10 @@ def stage_legacy_batch(
                 'shape_tag_ids': shape_ids,
                 'shape_raw': raw_shapes,
                 'shape_unknown': shape_unknown,
-                'warnings': model_warnings,
+                'model_field_warnings': model_warnings,
+                'warnings': active_model_warnings,
                 'errors': model_errors,
-                'requires_model_fields': any(r['action'] in ('create', 'update') for r in sku_entries),
+                'requires_model_fields': requires_model_fields,
                 'rows': sku_entries,
             })
 
@@ -1433,6 +1718,7 @@ def _refresh_preview_targets(merged: dict, locked_instances_by_product: Dict[int
                 {
                     'id': inst.pk,
                     'sku': inst.sku,
+                    'product_id': inst.product_id,
                     'color_display_name': inst.color_display_name,
                     'online': bool(inst.online),
                     'reduced_price': str(inst.reduced_price),
@@ -1465,9 +1751,15 @@ def _refresh_preview_targets(merged: dict, locked_instances_by_product: Dict[int
                 r['matched_price'] = ''
                 r['matched_reduced_price'] = ''
                 r['matched_stock'] = None
-        m['requires_model_fields'] = any(
+        req_model = any(
             r.get('action') in ('create', 'update') for r in m.get('rows', [])
         )
+        m['requires_model_fields'] = req_model
+        all_model_warns = m.get('model_field_warnings')
+        if all_model_warns is None:
+            all_model_warns = list(m.get('warnings', []))
+            m['model_field_warnings'] = all_model_warns
+        m['warnings'] = list(all_model_warns) if req_model else []
 
 
 def _validate_int_field(val, label, errors, *, min_val=0, max_val=999) -> Optional[int]:
@@ -1622,6 +1914,16 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
                 if staged_pid and existing_product is None:
                     errors.append(f'型号 {m["model_number"] or m["raw_sku_code"]}：对应的已有型号（#{staged_pid}）已不存在，请重新检查')
                     continue
+                staged_model_number = m.get('existing_product_model_number', '')
+                if (
+                    existing_product is not None
+                    and staged_model_number
+                    and existing_product.model_number != staged_model_number
+                ):
+                    errors.append(
+                        f'型号 {staged_model_number}：目标型号在解析后已被修改（现为 "{existing_product.model_number}"），请重新解析'
+                    )
+                    continue
 
                 creating_model = any(r['action'] == 'create' for r in active_rows)
                 updating_model = any(r['action'] == 'update' for r in active_rows)
@@ -1764,6 +2066,9 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
                     if existing_product is not None
                     else {}
                 )
+                staged_skus_by_id = {
+                    es['id']: es for es in m.get('existing_skus', []) if es.get('id') is not None
+                }
 
                 prepared_rows = []
                 for r in active_rows:
@@ -1785,10 +2090,37 @@ def apply_legacy_batch(token: str, post_data, *, user) -> Tuple[ProductImportBat
                         if not tid:
                             errors.append(f'{r_label}：未选择目标已有 SKU，不能执行 "{act}"')
                             continue
-                        # Strict membership check: target SKU MUST belong to this staged model!
+                        # Strict membership + freshness check against staged parse snapshot
+                        staged_target = staged_skus_by_id.get(tid)
                         target_inst = model_existing_instances.get(tid)
-                        if target_inst is None:
+                        if staged_target is None and target_inst is None:
                             errors.append(f'{r_label}：目标 SKU（#{tid}）不属于当前型号，已拒绝跨型号修改')
+                            continue
+                        if target_inst is None:
+                            errors.append(
+                                f'{r_label}：目标颜色在解析后已被修改，请重新解析'
+                                f'（原目标 SKU "{staged_target["sku"]}" 已不存在或归属已变化）'
+                            )
+                            continue
+                        if staged_target is None:
+                            errors.append(
+                                f'{r_label}：目标颜色在解析后已被修改，请重新解析'
+                                f'（目标 SKU "{target_inst.sku}" 未在本次解析快照中）'
+                            )
+                            continue
+                        staged_sku = staged_target.get('sku', '')
+                        staged_owner_pid = staged_target.get('product_id')
+                        staged_online = staged_target.get('online')
+                        if (
+                            target_inst.sku != staged_sku
+                            or (staged_owner_pid is not None and target_inst.product_id != staged_owner_pid)
+                            or (staged_online is not None and bool(target_inst.online) != bool(staged_online))
+                        ):
+                            errors.append(
+                                f'{r_label}：目标颜色在解析后已被修改，请重新解析'
+                                f'（原 {staged_sku} / {"在线" if staged_online else "下架"}，'
+                                f'现 {target_inst.sku} / {"在线" if target_inst.online else "下架"}）'
+                            )
                             continue
                         if target_inst.pk in batch_mutated_instances:
                             errors.append(f'{r_label}：已有 SKU "{target_inst.sku}" 在本次导入中被多行重复修改')

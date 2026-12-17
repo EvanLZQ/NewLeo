@@ -1435,3 +1435,333 @@ class LegacyImportFlowAndRollbackTests(TestCase):
         with self.assertRaises(legacy.LegacyImportError) as ctx_add:
             legacy.apply_legacy_batch(token2, post_add, user=self.superuser)
         self.assertIn('色块', ' '.join(ctx_add.exception.errors))
+
+    def test_download_deadline_enforced_across_connect_and_slow_headers(self):
+        import socket as _socket
+        import threading
+        import time as _time
+        import urllib.request
+
+        def _make_socketpair_opener(client_sock):
+            state_holder = {}
+
+            class _SocketPairConn(legacy._DeadlineHTTPConnection):
+                def connect(self):
+                    self.timeout = self._cancel_state.next_timeout()
+                    self.sock = client_sock
+                    self._cancel_state.register_socket(self.sock)
+
+            class _SocketPairHandler(urllib.request.HTTPSHandler):
+                def https_open(self, req):
+                    cancel_state = state_holder['cancel_state']
+
+                    def _factory(host, **kwargs):
+                        return _SocketPairConn(host, cancel_state=cancel_state, **kwargs)
+
+                    return self.do_open(_factory, req)
+
+            opener = urllib.request.build_opener(legacy._NoRedirectHandler, _SocketPairHandler())
+            opener.attach_cancel_state = lambda cs: state_holder.__setitem__('cancel_state', cs)
+            return opener
+
+        # 1. Slow multi-header trickle (1 header line every 35ms, never finishes within 0.25s deadline)
+        client_sock, server_sock = _socket.socketpair()
+        stop_srv = threading.Event()
+        srv_saw_disconnect = threading.Event()
+
+        def _slow_multi_headers():
+            try:
+                server_sock.settimeout(2.0)
+                server_sock.recv(4096)
+                server_sock.sendall(b'HTTP/1.1 200 OK\r\n')
+                for idx in range(200):
+                    if stop_srv.is_set():
+                        break
+                    server_sock.sendall(f'X-Trickle-{idx}: value\r\n'.encode('ascii'))
+                    _time.sleep(0.035)
+                server_sock.sendall(b'\r\nOK')
+            except OSError:
+                srv_saw_disconnect.set()
+            finally:
+                try:
+                    server_sock.close()
+                except OSError:
+                    pass
+
+        t1 = threading.Thread(target=_slow_multi_headers, daemon=True)
+        t1.start()
+        try:
+            t0 = _time.monotonic()
+            with self.assertRaises(ValueError) as ctx1:
+                legacy.download_legacy_image(
+                    'carousel/slow-headers.jpg',
+                    timeout=20,
+                    deadline_seconds=0.25,
+                    opener=_make_socketpair_opener(client_sock),
+                )
+            elapsed1 = _time.monotonic() - t0
+            self.assertIn('总耗时超时', str(ctx1.exception))
+            self.assertLess(elapsed1, 1.0)
+        finally:
+            stop_srv.set()
+            try:
+                client_sock.close()
+            except OSError:
+                pass
+            t1.join(timeout=1.0)
+
+        # 2. Slow single-header byte trickle (no newline, stalls inside a single fp.readline())
+        client_sock2, server_sock2 = _socket.socketpair()
+        stop_srv2 = threading.Event()
+
+        def _slow_single_header_line():
+            try:
+                server_sock2.settimeout(2.0)
+                server_sock2.recv(4096)
+                server_sock2.sendall(b'HTTP/1.1 200 OK\r\nX-Stall: ')
+                for _ in range(200):
+                    if stop_srv2.is_set():
+                        break
+                    server_sock2.sendall(b'a')
+                    _time.sleep(0.035)
+                server_sock2.sendall(b'\r\n\r\nOK')
+            except OSError:
+                pass
+            finally:
+                try:
+                    server_sock2.close()
+                except OSError:
+                    pass
+
+        t2 = threading.Thread(target=_slow_single_header_line, daemon=True)
+        t2.start()
+        try:
+            t0 = _time.monotonic()
+            with self.assertRaises(ValueError) as ctx2:
+                legacy.download_legacy_image(
+                    'carousel/slow-single-header.jpg',
+                    timeout=20,
+                    deadline_seconds=0.25,
+                    opener=_make_socketpair_opener(client_sock2),
+                )
+            elapsed2 = _time.monotonic() - t0
+            self.assertIn('总耗时超时', str(ctx2.exception))
+            self.assertLess(elapsed2, 1.0)
+        finally:
+            stop_srv2.set()
+            try:
+                client_sock2.close()
+            except OSError:
+                pass
+            t2.join(timeout=1.0)
+
+        # 3. Blocked connect / TLS / open() before headers arrive is aborted at deadline
+        unblock = threading.Event()
+        closed_flag = {'called': False}
+
+        class _BlockedOpenOpener:
+            def open(self, req, timeout=None):
+                unblock.wait(timeout=5.0)
+                raise TimeoutError('cancelled')
+
+            def close(self):
+                closed_flag['called'] = True
+                unblock.set()
+
+        t0 = _time.monotonic()
+        with self.assertRaises(ValueError) as ctx3:
+            legacy.download_legacy_image(
+                'carousel/slow-connect.jpg',
+                timeout=20,
+                deadline_seconds=0.2,
+                opener=_BlockedOpenOpener(),
+            )
+        elapsed3 = _time.monotonic() - t0
+        self.assertIn('总耗时超时', str(ctx3.exception))
+        self.assertLess(elapsed3, 1.0)
+        self.assertTrue(closed_flag['called'])
+
+        # 4. Normal fast response through _DeadlineHTTPConnection + _DeadlineFileWrapper succeeds
+        client_sock4, server_sock4 = _socket.socketpair()
+        expected_body = b'JPEGDATA123456'
+
+        def _fast_server():
+            try:
+                server_sock4.settimeout(2.0)
+                server_sock4.recv(4096)
+                server_sock4.sendall(
+                    f'HTTP/1.1 200 OK\r\nContent-Length: {len(expected_body)}\r\n\r\n'.encode('ascii')
+                    + expected_body
+                )
+            finally:
+                try:
+                    server_sock4.close()
+                except OSError:
+                    pass
+
+        t4 = threading.Thread(target=_fast_server, daemon=True)
+        t4.start()
+        try:
+            got = legacy.download_legacy_image(
+                'carousel/fast-ok.jpg',
+                timeout=20,
+                deadline_seconds=2.0,
+                opener=_make_socketpair_opener(client_sock4),
+            )
+            self.assertEqual(got, expected_body)
+        finally:
+            try:
+                client_sock4.close()
+            except OSError:
+                pass
+            t4.join(timeout=1.0)
+
+    def test_stale_legacy_confirmation_rejects_renamed_and_deleted_targets_atomically(self):
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        # Multi-model batch: existing JQ1015 (row 0_0 -> jq_gry) + new SPR-S660001 (row 1_0 -> create)
+        combined = f'{JQ1015_LINK}\n{SPR_LINK}'
+        token_ren, _ = legacy.stage_legacy_batch(combined, user_id=self.superuser.pk, fetcher=fetcher)
+        orig_img_ids = list(self.jq_gry.productImage.values_list('pk', flat=True).order_by('pk'))
+        orig_batches = ProductImportBatch.objects.count()
+
+        # 1. Target retired & renamed (e.g. by Excel import) after parse
+        ProductInstance.objects.filter(pk=self.jq_gry.pk).update(sku='JQ1015-GRY-002~1', online=False)
+
+        post_ren = QueryDict(mutable=True)
+        post_ren['r_0_0_action'] = 'replace_images'
+        post_ren['r_0_0_target_instance_id'] = str(self.jq_gry.pk)
+        post_ren['m_1_supplier_id'] = str(self.supplier.pk)
+        post_ren['m_1_nose_pad'] = 'Standard'
+        post_ren['r_1_0_action'] = 'create'
+        post_ren['r_1_0_sku'] = 'SPR-S660001-WHT-001'
+        post_ren['r_1_0_color_base_name'] = 'white'
+        post_ren['r_1_0_color_img_id'] = str(self.swatch_grey.pk)
+
+        with self.assertRaises(legacy.LegacyImportError) as ctx_ren:
+            legacy.apply_legacy_batch(token_ren, post_ren, user=self.superuser)
+        self.assertIn('目标颜色在解析后已被修改，请重新解析', ' '.join(ctx_ren.exception.errors))
+        # Single transaction: nothing written for either model!
+        self.assertFalse(ProductInfo.objects.filter(model_number='SPR-S660001').exists())
+        self.assertEqual(ProductImportBatch.objects.count(), orig_batches)
+        self.assertEqual(
+            list(self.jq_gry.productImage.values_list('pk', flat=True).order_by('pk')),
+            orig_img_ids,
+        )
+
+        # 2. Target renamed only (online unchanged) on `update` also rejected atomically
+        ProductInstance.objects.filter(pk=self.jq_gry.pk).update(sku='JQ1015-GRY-999', online=True)
+        post_ren_upd = post_ren.copy()
+        post_ren_upd['m_0_supplier_id'] = str(self.supplier.pk)
+        post_ren_upd['m_0_nose_pad'] = 'Standard'
+        post_ren_upd['r_0_0_action'] = 'update'
+        post_ren_upd['r_0_0_color_base_name'] = 'gray'
+        post_ren_upd['r_0_0_color_img_id'] = str(self.swatch_grey.pk)
+        with self.assertRaises(legacy.LegacyImportError) as ctx_ren_upd:
+            legacy.apply_legacy_batch(token_ren, post_ren_upd, user=self.superuser)
+        self.assertIn('目标颜色在解析后已被修改，请重新解析', ' '.join(ctx_ren_upd.exception.errors))
+        self.assertFalse(ProductInfo.objects.filter(model_number='SPR-S660001').exists())
+        self.assertEqual(ProductImportBatch.objects.count(), orig_batches)
+
+        # 3. Online state flipped after parse (SKU unchanged) also rejected atomically
+        ProductInstance.objects.filter(pk=self.jq_gry.pk).update(sku='JQ1015-GRY-002', online=False)
+        with self.assertRaises(legacy.LegacyImportError) as ctx_online:
+            legacy.apply_legacy_batch(token_ren, post_ren_upd, user=self.superuser)
+        self.assertIn('目标颜色在解析后已被修改，请重新解析', ' '.join(ctx_online.exception.errors))
+        self.assertFalse(ProductInfo.objects.filter(model_number='SPR-S660001').exists())
+
+        # Restore jq_gry, stage fresh batch, then DELETE target instance before apply
+        ProductInstance.objects.filter(pk=self.jq_gry.pk).update(sku='JQ1015-GRY-002', online=True)
+        token_del, _ = legacy.stage_legacy_batch(combined, user_id=self.superuser.pk, fetcher=fetcher)
+        deleted_pk = self.jq_gry.pk
+        self.jq_gry.delete()
+
+        for action in ('replace_images', 'update'):
+            post_del = QueryDict(mutable=True)
+            post_del['m_0_supplier_id'] = str(self.supplier.pk)
+            post_del['m_0_nose_pad'] = 'Standard'
+            post_del['r_0_0_action'] = action
+            post_del['r_0_0_target_instance_id'] = str(deleted_pk)
+            post_del['r_0_0_color_base_name'] = 'gray'
+            post_del['r_0_0_color_img_id'] = str(self.swatch_grey.pk)
+            post_del['m_1_supplier_id'] = str(self.supplier.pk)
+            post_del['m_1_nose_pad'] = 'Standard'
+            post_del['r_1_0_action'] = 'create'
+            post_del['r_1_0_sku'] = 'SPR-S660001-WHT-001'
+            post_del['r_1_0_color_base_name'] = 'white'
+            post_del['r_1_0_color_img_id'] = str(self.swatch_grey.pk)
+            with self.assertRaises(legacy.LegacyImportError) as ctx_del:
+                legacy.apply_legacy_batch(token_del, post_del, user=self.superuser)
+            self.assertIn('目标颜色在解析后已被修改，请重新解析', ' '.join(ctx_del.exception.errors))
+            self.assertFalse(ProductInfo.objects.filter(model_number='SPR-S660001').exists())
+            self.assertEqual(ProductImportBatch.objects.count(), orig_batches)
+
+    def test_model_optional_field_warnings_conditioned_on_model_requirements(self):
+        from unittest import mock
+
+        # Clear supplier on jq_model so BOTH nose_pad (nosepad_type=2) and supplier warnings exist
+        ProductInfo.objects.filter(pk=self.jq_model.pk).update(supplier=None)
+        fetcher, _ = self._mock_fetcher(white_bg=True, tryon_alpha=True)
+        token, meta = legacy.stage_legacy_batch(JQ1015_LINK, user_id=self.superuser.pk, fetcher=fetcher)
+
+        # 1. Default action is skip -> requires_model_fields=False -> no contradictory warnings active
+        m0 = meta['models'][0]
+        self.assertFalse(m0['requires_model_fields'])
+        self.assertEqual(m0['warnings'], [])
+        self.assertTrue(any('旧站鼻托' in w for w in m0['model_field_warnings']))
+        self.assertTrue(any('旧站供应商' in w for w in m0['model_field_warnings']))
+
+        # Rendered confirm page hides .lg-model-warnings when all rows are skip
+        self.client.force_login(self.superuser)
+        url = reverse('admin:Product_productinfo_import_legacy')
+        with mock.patch.object(legacy, 'download_legacy_image', side_effect=lambda p, **kw: fetcher(p)):
+            parse_res = self.client.post(url, {'step': 'parse', 'links_text': JQ1015_LINK})
+        self.assertEqual(parse_res.status_code, 200)
+        html_skip = parse_res.content.decode('utf-8')
+        self.assertIn(
+            'lg-model-warnings" data-model-key="0" style="margin:8px 0; padding:8px 12px; display:none;"',
+            html_skip,
+        )
+
+        # 2. replace_images redisplay (e.g. missing target) keeps model warnings inactive & hidden
+        res_rep = self.client.post(url, {
+            'step': 'apply',
+            'token': token,
+            'r_0_0_action': 'replace_images',
+            'r_0_0_target_instance_id': '',
+        })
+        self.assertEqual(res_rep.status_code, 200)
+        self.assertFalse(res_rep.context['preview']['models'][0]['requires_model_fields'])
+        self.assertEqual(res_rep.context['preview']['models'][0]['warnings'], [])
+        html_rep = res_rep.content.decode('utf-8')
+        self.assertIn(
+            'lg-model-warnings" data-model-key="0" style="margin:8px 0; padding:8px 12px; display:none;"',
+            html_rep,
+        )
+
+        # 3. Switching to update activates & shows nose_pad / supplier warnings on redisplay
+        res_upd = self.client.post(url, {
+            'step': 'apply',
+            'token': token,
+            'm_0_supplier_id': '',
+            'm_0_nose_pad': '',
+            'r_0_0_action': 'update',
+            'r_0_0_target_instance_id': str(self.jq_gry.pk),
+            'r_0_0_color_img_id': str(self.swatch_grey.pk),
+        })
+        self.assertEqual(res_upd.status_code, 200)
+        upd_m0 = res_upd.context['preview']['models'][0]
+        self.assertTrue(upd_m0['requires_model_fields'])
+        self.assertTrue(any('旧站鼻托' in w for w in upd_m0['warnings']))
+        self.assertTrue(any('旧站供应商' in w for w in upd_m0['warnings']))
+        html_upd = res_upd.content.decode('utf-8')
+        self.assertIn(
+            'lg-model-warnings" data-model-key="0" style="margin:8px 0; padding:8px 12px;"',
+            html_upd,
+        )
+
+        # 4. New model (SPR_LINK, default create) has warnings active & visible
+        _, meta_spr = legacy.stage_legacy_batch(SPR_LINK, user_id=self.superuser.pk, fetcher=fetcher)
+        spr_m = meta_spr['models'][0]
+        self.assertTrue(spr_m['requires_model_fields'])
+        self.assertTrue(any('旧站鼻托' in w for w in spr_m['warnings']))
+        self.assertTrue(any('旧站供应商' in w for w in spr_m['warnings']))
