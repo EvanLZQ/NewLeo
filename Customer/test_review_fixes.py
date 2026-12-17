@@ -41,7 +41,8 @@ class OwnershipTests(TestCase):
         guest_cart.eyeglasses_set.add(theirs, guests)
         self.a.shopping_cart.merge_with(guest_cart)
         self.assertEqual(set(self.a.shopping_cart.eyeglasses_set.values_list('id', flat=True)), {guests.id})
-        self.assertEqual(guest_cart.eyeglasses_set.count(), 0)
+        # what moved is gone from the guest cart; the refused pair is left in it
+        self.assertEqual(list(guest_cart.eyeglasses_set.values_list('id', flat=True)), [theirs.id])
         c = client(None)
         c.force_login(self.a)
         self.assertEqual(c.get(f'/api/order/completeset/{theirs.id}').status_code, 404)
@@ -94,6 +95,8 @@ class OwnershipTests(TestCase):
         guest_cart = ShoppingCart.objects.get(eyeglasses_set=pid)
         self.b.shopping_cart.merge_with(guest_cart)
         self.assertEqual(self.b.shopping_cart.eyeglasses_set.count(), 0)
+        # the refused pair stays in the guest cart (not dropped), for its owner
+        self.assertEqual(list(guest_cart.eyeglasses_set.values_list('id', flat=True)), [pid])
         self.a.shopping_cart.merge_with(ShoppingCart.objects.get(pk=guest_cart.pk))
         self.assertEqual([p.id for p in self.a.shopping_cart.eyeglasses_set.all()], [pid])
 

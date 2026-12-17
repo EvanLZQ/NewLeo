@@ -121,10 +121,13 @@ class ShoppingCart(models.Model):
                 self.eyeglasses_set.add(*attachable)
             self.save()
 
-            # Empty the other cart of what it held when we locked it (not
-            # clear(): a pair added since the snapshot must survive).
-            if moving:
-                other_cart.eyeglasses_set.remove(*moving)
+            # Remove from the other cart only what moved (or is already held
+            # here). A pair this account was refused (another account's) stays
+            # where it was, so its owner's own merge still finds it; it never
+            # enters this cart. Not clear(): a pair added since the snapshot
+            # must survive too.
+            if attachable:
+                other_cart.eyeglasses_set.remove(*attachable)
             other_cart.save()
 
     def active_sets_subtotal(self):
