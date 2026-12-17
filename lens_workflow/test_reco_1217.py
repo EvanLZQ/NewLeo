@@ -1,0 +1,459 @@
+"""Index recommendation + line names, Leon's decisions of 2026-12-17.
+
+* RecommendationTests: engine on the real 2026-12-16/17 price files (no DB).
+* PdBumpTests: the optional "large frame + narrow PD -> one index up" switch.
+* NamingAndApiTests: Digital Relax Elite / Core, optional pd / product on the
+  quote API, orders already placed keep their stored names.
+
+Every expected price comes from the delivered xlsx (E! = Economic Final,
+P! = Premium Final).
+"""
+import io
+from decimal import Decimal as D
+from types import SimpleNamespace
+
+from django.test import SimpleTestCase
+from rest_framework.test import APIClient
+
+from lens_workflow.pricing_v2 import config as C
+from lens_workflow.pricing_v2 import engine as E
+from lens_workflow.pricing_v2 import importer, sheet
+from lens_workflow.test_pricing_v2 import (
+    BLUE, CLEAR, ECON, OV, PREM, SHEETS, _Imported, _modified, _read, catalog, eye, opts, rec, sun,
+)
+
+TRANSMISSION = {"recommendation_strategy": "transmission"}
+PRICE = {"recommendation_strategy": "price"}
+
+
+class _Base(SimpleTestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.cat = catalog()
+        cls.cfg = C.defaults()
+
+    def q(self, cat, od, os_=None, sel=CLEAR, cat_=None, **cfg):
+        return E.quote(cat_ or self.cat, dict(self.cfg, **cfg), cat, od, os_ if os_ is not None else od, sel)
+
+
+class RecommendationTests(_Base):
+    def test_defaults(self):
+        self.assertEqual(self.cfg["recommendation_strategy"], "transmission")
+        self.assertEqual(self.cfg["transmission_order"], ["1.50", "1.60", "1.56", "1.67", "1.74"])
+        self.assertEqual(self.cfg["pd_bump"]["enabled"], False)
+        self.assertEqual(self.cfg["pd_bump"]["max_pd_mm"], "53")
+        self.assertIsNone(self.cfg["pd_bump"]["large_frame_min_mm"])
+
+    # 1-3: absolute steep meridian, not SE ─────────────────────────────────────
+
+    def test_steepest_meridian_not_spherical_equivalent(self):
+        e = E.pricing_eye(eye("-3.00", "-2.00", 90), E.SV)
+        self.assertEqual(e.m, D("5.00"))                     # max(|-3|, |-5|); SE would be 4.00
+        q = self.q(E.SV, eye("-3.00", "-2.00", 90))
+        self.assertEqual(rec(q, "economic")[0], "1.67")      # m 5.00 sits in 4.25 ~ 6.00 (SE 4.00 would say 1.60)
+
+    def test_plus_cylinder_is_transposed_before_the_meridian(self):
+        mixed = E.pricing_eye(eye("+2.00", "-5.00", 90), E.SV)
+        self.assertEqual((mixed.m, mixed.rx_type), (D("3.00"), "SV_FAR"))        # max(|2|, |2-5|)
+        plus = E.pricing_eye(eye("-3.00", "+5.00", 90), E.SV)                   # same lens in plus cylinder
+        self.assertEqual((plus.sph, plus.cyl, plus.m), (D("2.00"), D("-5.00"), D("3.00")))
+
+    def test_range_boundaries(self):
+        want = {"-2.00": "1.56", "-2.25": "1.60", "-4.00": "1.60", "-4.25": "1.67", "-6.00": "1.67",
+                "-6.25": "1.74"}
+        for sph, index in want.items():
+            q = self.q(E.SV, eye(sph))
+            self.assertEqual(str(q.eyes["od"].m), sph.lstrip("-"), sph)
+            self.assertEqual((rec(q, "economic")[0], q.card("economic").fallback), (index, ""), sph)
+
+    # 4: cylinder limit ────────────────────────────────────────────────────────
+
+    def test_cylinder_six_is_quotable_six_quarter_is_not(self):
+        ok = self.q(E.SV, eye("-1.00", "-6.00", 90))
+        self.assertTrue(ok.available, ok.blocked_reason)
+        bad = self.q(E.SV, eye("-1.00", "-6.25", 90))
+        self.assertEqual((bad.available, bad.blocked_reason), (False, "Max CYL is 6.00D"))
+
+    # 5: N price → excluded, go up ─────────────────────────────────────────────
+
+    def test_price_n_is_excluded_and_the_next_index_up_is_recommended(self):
+        q = self.q(E.SV, eye("-5.00", "-3.00", 90))          # m 8.00, band -2.25~-4.00: E!P19 (1.74) = N
+        self.assertEqual(opts(q, "economic"), [("1.67", "44.95", "RECOMMENDED")])     # E!P15
+        self.assertEqual(rec(q, "premium"), ("1.74", "179.95"))                       # P!P7: this line has it
+
+    # 6-8: Available indexes are not promoted ───────────────────────────────────
+
+    def test_low_power_stays_1_56_although_1_60_is_available(self):
+        q = self.q(E.SV, eye("-1.00"))
+        self.assertEqual(opts(q, "economic"), [("1.56", "4.95", "RECOMMENDED"), ("1.60", "14.95", "AVAILABLE")])
+
+    def test_minus_five_one_is_1_67_not_1_60(self):
+        q = self.q(E.SV, eye("-5.00", "-1.00", 90))          # m 6.00
+        self.assertEqual(rec(q, "economic"), ("1.67", "34.95"))
+        self.assertIn("1.60", [o[0] for o in opts(q, "economic")])                    # on offer, not promoted
+
+    def test_minus_seven_one_is_1_74(self):
+        q = self.q(E.SV, eye("-7.00", "-1.00", 90))
+        self.assertEqual(rec(q, "economic"), ("1.74", "89.95"))
+
+    # 9-10: transmission order among Recommended ───────────────────────────────
+
+    def test_progressive_both_recommended_picks_1_50(self):
+        q = self.q(E.PROGRESSIVE, eye("-1.00", add="2.00"))
+        card = q.card("economic")
+        labels = {o.index: o for o in card.priced.values()}
+        self.assertEqual(rec(q, "economic"), ("1.50", "34.95"))                       # E!O204
+        self.assertEqual(self.q(E.PROGRESSIVE, eye("-1.00", add="2.00"), **PRICE).card("economic").recommended.index,
+                         D("1.50"))
+        # the table marks 1.56 Recommended too (E!F207); it is shown as Available once 1.50 is chosen
+        self.assertEqual(opts(q, "economic")[1], ("1.56", "39.95", "AVAILABLE"))
+        self.assertEqual(sum(1 for o in card.options if o.recommended), 1)
+        self.assertTrue(labels)
+
+    def _both_recommended(self):
+        """Economic SV nearsighted 1.60 0~2.00 D marked Recommended too (E!F7):
+        1.56 (4.95) and 1.60 (14.95) both Recommended at m <= 2.00."""
+        data = _modified(ECON, {"Economic Final!F7": "Recommended"})
+        parsed = sheet.parse_workbook([io.BytesIO(data), io.BytesIO(_read(PREM))], SHEETS, C.defaults(), OV)
+        self.assertTrue(parsed.ok, [str(p) for p in parsed.errors])
+        return E.Catalog([E.block_from_parsed(b, i) for i, b in enumerate(parsed.blocks)],
+                         [E.Line("premium", "Digital Relax Elite", 10), E.Line("economic", "Digital Relax Core", 20)])
+
+    def test_two_recommended_transmission_beats_price(self):
+        cat = self._both_recommended()
+        t = self.q(E.SV, eye("-1.00"), cat_=cat, **TRANSMISSION)
+        self.assertEqual(rec(t, "economic"), ("1.60", "14.95"))                       # dearer, but higher transmission
+        p = self.q(E.SV, eye("-1.00"), cat_=cat, **PRICE)
+        self.assertEqual(rec(p, "economic"), ("1.56", "4.95"))                        # the earlier rule
+        self.assertEqual(sum(1 for o in t.card("economic").options if o.recommended), 1)
+
+    def _opt(self, index, price, delivered=None, label=C.LABEL_RECOMMENDED):
+        block = SimpleNamespace(delivered_index=D(delivered or index))
+        return E.EyeOption(D(index), D(price), label, None, block)
+
+    def test_eye_recommendation_order_unit(self):
+        opts_ = {D("1.56"): self._opt("1.56", "5"), D("1.60"): self._opt("1.60", "15"),
+                 D("1.67"): self._opt("1.67", "1")}
+        eye_ = E.pricing_eye(eye("-1.00"), E.SV)
+        cfg = dict(self.cfg)
+        self.assertEqual(E.eye_recommendation({}, opts_, eye_, cfg), (D("1.60"), "table"))   # 1.60 > 1.56 > 1.67
+        self.assertEqual(E.eye_recommendation({}, opts_, eye_, dict(cfg, **PRICE)), (D("1.67"), "table"))
+        # equal transmission rank (same delivered index) -> cheaper, then lower index
+        same = {D("1.50"): self._opt("1.50", "9", delivered="1.56"), D("1.56"): self._opt("1.56", "7")}
+        self.assertEqual(E.eye_recommendation({}, same, eye_, cfg)[0], D("1.56"))
+        same = {D("1.50"): self._opt("1.50", "7", delivered="1.56"), D("1.56"): self._opt("1.56", "7")}
+        self.assertEqual(E.eye_recommendation({}, same, eye_, cfg)[0], D("1.50"))
+        # Available-only options are never candidates
+        only = {D("1.50"): self._opt("1.50", "1", label=C.LABEL_AVAILABLE), D("1.74"): self._opt("1.74", "99")}
+        self.assertEqual(E.eye_recommendation({}, only, eye_, cfg)[0], D("1.74"))
+
+    # 11-12: R4.2 fallback and "Recommended when 1.74 not available" ───────────
+
+    def test_fallback_unchanged_by_the_strategy(self):
+        od = eye("-3.50", "-3.00", 90)                       # m 6.50: no Recommended row holds it in this band
+        for strategy in ("transmission", "price"):
+            q = self.q(E.SV, od, recommendation_strategy=strategy)
+            c = q.card("economic")
+            self.assertEqual((str(c.recommended.index), c.fallback), ("1.67", "fallback"), strategy)
+        # progressive sun above every Recommended range: no Core lens, Elite keeps 1.74
+        q = self.q(E.PROGRESSIVE, eye("-8.00", "-1.00", 90, add="2.00"), sel=sun("green", 30))
+        self.assertIsNone(q.card("economic"))
+        self.assertEqual(rec(q, "premium")[0], "1.74")
+
+    def test_photochromic_high_power_without_1_74_is_1_67(self):
+        sel = E.Selection("PHOTOCHROMIC", color="gray")
+        q = self.q(E.SV, eye("-8.00"), sel=sel)
+        self.assertEqual(rec(q, "economic"), ("1.67", "59.95"))
+        self.assertNotIn("1.74", [o[0] for o in opts(q, "economic")])
+        self.assertEqual(q.card("economic").fallback, "")
+
+    # 13-14: 1.50 and eye pairs ─────────────────────────────────────────────────
+
+    def test_150_is_sold_and_made_as_150(self):
+        for q, line in ((self.q(E.PROGRESSIVE, eye("-1.00", add="2.00")), "economic"),
+                        (self.q(E.BIFOCAL, eye("-0.50", add="2.00")), "premium")):
+            r = q.card(line).recommended
+            self.assertEqual((str(r.index), str(r.charged_index), r.free_upgrade, r.label),
+                             ("1.50", "1.50", False, "RECOMMENDED"), line)
+            self.assertEqual(r.material, "CR-39")
+        # no Free Upgrade label survives anywhere in the new tables
+        self.assertFalse([b for b in self.cat.blocks if b.delivered_index != b.lens_index])
+        self.assertFalse([r for b in self.cat.blocks for r in b.rows if r.label == C.LABEL_FREE_UPGRADE])
+
+    def test_eyes_1_60_and_1_67_take_1_67(self):
+        q = self.q(E.SV, eye("-3.00"), eye("-5.00"))
+        self.assertEqual(rec(q, "economic"), ("1.67", "34.95"))
+        self.assertEqual({k: str(v) for k, v in q.card("economic").recommended.eye_prices.items()},
+                         {"od": "34.95", "os": "34.95"})
+
+    # 17-18: cards ───────────────────────────────────────────────────────────────
+
+    def test_elite_shows_no_alternates_core_does(self):
+        self.assertEqual(self.cfg["folded_lines"], ["economic"])
+        q = self.q(E.SV, eye("-3.00", "-1.50", 90))
+        self.assertEqual(len(q.card("premium").options), 1)
+        self.assertEqual(q.card("premium").folded, [])
+        self.assertEqual([str(o.index) for o in q.card("economic").folded], ["1.60", "1.74"])
+        for sel in (CLEAR, BLUE, sun("gray", 50), E.Selection("PHOTOCHROMIC", color="gray")):
+            for sph in ("-8.00", "-3.00", "-1.00", "2.00"):
+                got = self.q(E.SV, eye(sph), sel=sel)
+                if got.card("premium"):
+                    self.assertEqual(got.card("premium").folded, [], (sel, sph))
+
+    def test_picking_a_folded_option_prices_it_and_keeps_the_recommendation(self):
+        q = self.q(E.SV, eye("-3.00", "-1.50", 90))
+        card = q.card("economic")
+        self.assertEqual((str(card.recommended.index), card.recommended.label), ("1.67", "RECOMMENDED"))
+        picked = card.option("1.60")
+        self.assertEqual((str(picked.index), str(picked.price), picked.recommended), ("1.60", "14.95", False))
+        self.assertEqual(sum(1 for o in card.options if o.label == "RECOMMENDED"), 1)
+        # and the card is unchanged when the customer's pick is asked for
+        self.assertEqual(str(card.recommended_index), "1.67")
+
+
+class PdBumpTests(_Base):
+    BUMP = {"enabled": True, "max_pd_mm": "53", "large_frame_min_mm": "65"}
+
+    def qb(self, cat, od, os_=None, sel=CLEAR, pd="52.5", frame="70", bump=None, **kw):
+        cfg = dict(self.cfg, pd_bump=dict(self.BUMP, **(bump or {})))
+        ctx = E.FrameCtx(pd=D(pd) if pd is not None else None, frame_mm=D(frame) if frame is not None else None)
+        return E.quote(self.cat, cfg, cat, od, os_ if os_ is not None else od, sel, ctx=ctx, **kw)
+
+    def idx(self, q, line="economic"):
+        return str(q.card(line).recommended.index)
+
+    def test_switch_off_changes_nothing_whatever_the_pd(self):
+        base = self.q(E.SV, eye("-3.00"))
+        for pd in ("40", "52.5", "53", "70", None):
+            ctx = E.FrameCtx(pd=D(pd) if pd else None, frame_mm=D("90"))
+            got = E.quote(self.cat, self.cfg, E.SV, eye("-3.00"), eye("-3.00"), CLEAR, ctx=ctx)
+            self.assertEqual(got.as_dict(), base.as_dict(), pd)
+        # enabled but the large-frame size undefined (None): never met
+        cfg = dict(self.cfg, pd_bump={"enabled": True})
+        ctx = E.FrameCtx(pd=D("45"), frame_mm=D("90"))
+        got = E.quote(self.cat, cfg, E.SV, eye("-3.00"), eye("-3.00"), CLEAR, ctx=ctx)
+        self.assertEqual(got.as_dict(), base.as_dict())
+        self.assertNotIn("pd_bumped", base.card("economic").as_dict())
+
+    def test_small_pd_and_large_frame_goes_one_index_up(self):
+        self.assertEqual(self.idx(self.q(E.SV, eye("-3.00"))), "1.60")
+        q = self.qb(E.SV, eye("-3.00"))
+        self.assertEqual(self.idx(q), "1.67")
+        c = q.card("economic")
+        self.assertTrue(c.pd_bumped)
+        self.assertTrue(c.as_dict()["pd_bumped"])
+        self.assertEqual(sum(1 for o in c.options if o.recommended), 1)
+        self.assertEqual(c.recommended.label, "RECOMMENDED")
+        self.assertEqual(str(c.recommended.price), "34.95")                          # priced as that index
+        self.assertEqual(self.idx(q, "premium"), "1.67")                             # Elite too: 1.60 -> 1.67
+        self.assertNotIn("1.67", [str(o.index) for o in c.folded])                   # no duplicate card
+
+    def test_pd_53_is_not_a_bump(self):
+        self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), pd="53.0")), "1.60")
+        self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), pd="52.99")), "1.67")
+
+    def test_no_pd_or_small_frame_no_bump(self):
+        self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), pd=None)), "1.60")
+        self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), frame=None)), "1.60")
+        self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), frame="64")), "1.60")   # below large_frame_min_mm
+        self.assertEqual(self.idx(self.qb(E.SV, eye("-3.00"), frame="65")), "1.67")   # >= counts
+
+    def test_1_74_stays(self):
+        q = self.qb(E.SV, eye("-8.00", "-1.00", 90))
+        self.assertEqual((self.idx(q), self.idx(q, "premium")), ("1.74", "1.74"))
+        self.assertFalse(q.card("economic").pd_bumped)
+
+    def test_next_index_not_makeable_for_both_eyes_keeps_the_target(self):
+        # Core -5.00/-3.00: 1.67 is the only index (1.74 is N in this band): nothing above to bump to.
+        q = self.qb(E.SV, eye("-5.00", "-3.00", 90))
+        self.assertEqual(self.idx(q), "1.67")
+        self.assertFalse(q.card("economic").pd_bumped)
+        # one eye cannot have the next index: right -3.00 (1.67 ok) / left -5.00 -3.00 (no 1.74)
+        q = self.qb(E.SV, eye("-5.00", "-1.00", 90), eye("-5.00", "-3.00", 90))
+        self.assertEqual(self.idx(q), "1.67")
+
+    def test_order_by_index_size_not_by_transmission(self):
+        # 1.56 -> 1.60 (size order), even though 1.60 transmits better than 1.56
+        q = self.qb(E.SV, eye("-1.00"), sel=CLEAR)
+        self.assertEqual(self.idx(q), "1.60")                                        # was 1.56
+        q = self.qb(E.PROGRESSIVE, eye("-1.00", add="2.00"))
+        self.assertEqual(self.idx(q), "1.56")                                        # was 1.50
+
+    def test_bifocal_progressive_bump_non_rx_and_readers_never(self):
+        for cat in (E.BIFOCAL, E.PROGRESSIVE):
+            base = self.q(cat, eye("-2.50", add="2.00"))
+            got = self.qb(cat, eye("-2.50", add="2.00"))
+            self.assertGreater(got.card("economic").recommended.index, base.card("economic").recommended.index, cat)
+        base = E.quote(self.cat, self.cfg, E.NON_RX, E.EyeRx(), E.EyeRx(), CLEAR)
+        cfg = dict(self.cfg, pd_bump=self.BUMP)
+        ctx = E.FrameCtx(pd=D("45"), frame_mm=D("90"))
+        got = E.quote(self.cat, cfg, E.NON_RX, E.EyeRx(), E.EyeRx(), CLEAR, ctx=ctx)
+        self.assertEqual(got.as_dict(), base.as_dict())
+        self.assertEqual(E.quote_reader(self.cat, cfg, "2.50"), E.quote_reader(self.cat, self.cfg, "2.50"))
+
+    def test_partial_pd_bump_config_keeps_the_other_defaults(self):
+        cfg = dict(self.cfg, pd_bump={"enabled": True, "large_frame_min_mm": "60"})
+        ctx = E.FrameCtx(pd=D("52"), frame_mm=D("70"))
+        q = E.quote(self.cat, cfg, E.SV, eye("-3.00"), eye("-3.00"), CLEAR, ctx=ctx)
+        self.assertEqual(self.idx(q), "1.67")                                        # max_pd_mm 53 from DEFAULTS
+
+
+class PricesTests(SimpleTestCase):
+    """Spot checks straight from the delivered files."""
+
+    def _block(self, sheet_name, row):
+        return next(b for b in importer_parsed().blocks if (b.sheet, b.source_row) == (sheet_name, row))
+
+    def test_q261_q262_typo_fixed(self):
+        r = importer_parsed()
+        self.assertIn("Economic Final!Q261", [o["cell"] for o in r.overrides_applied])
+        rows = {x.row: x for b in r.blocks if b.sheet == "Economic Final" for x in b.rows}
+        for row in (261, 262):
+            self.assertEqual([str(p) for _, _, p in rows[row].bands], ["64.95", "69.95", "69.95"], row)
+
+    def test_changed_price_cells(self):
+        by_row = {(b.sheet, x.row): (b, x) for b in importer_parsed().blocks for x in b.rows}
+        _, x = by_row[("Premium Final", 96)]                                   # progressive Sun/Tint 1.67
+        self.assertEqual([str(p) for _, _, p in x.bands], ["139.95"] * 3)
+        b, x = by_row[("Premium Final", 96)]
+        self.assertEqual((b.rx_type, b.lens_type, str(b.lens_index)), ("PROGRESSIVE", "SUN", "1.67"))
+
+    def test_bifocal_photochromic_160(self):
+        got = {}
+        for b in importer_parsed().blocks:
+            if b.rx_type == "BIFOCAL" and b.lens_type == "PHOTOCHROMIC" and b.lens_index == D("1.60") \
+                    and b.coating == "N":
+                got.setdefault(b.line, set()).add(tuple(str(p) for _, _, p in b.rows[0].bands))
+        self.assertEqual(got["economic"], {("109.95", "129.95", "149.95")})
+        self.assertEqual({p for t in got["premium"] for p in t[:1]}, {"194.95"})
+
+
+_PARSED = {}
+
+
+def importer_parsed():
+    if "r" not in _PARSED:
+        r = sheet.parse_workbook([io.BytesIO(_read(ECON)), io.BytesIO(_read(PREM))], SHEETS, C.defaults(), OV)
+        assert r.ok, [str(p) for p in r.errors]
+        _PARSED["r"] = r
+    return _PARSED["r"]
+
+
+class NamingAndApiTests(_Imported):
+    """Names on the API and the optional pd / product of the quote request (imported DB)."""
+
+    def setUp(self):
+        super().setUp()
+        self.c = APIClient()
+        self.c.defaults["HTTP_X_FORWARDED_PROTO"] = "https"
+
+    def post(self, url, body):
+        return self.c.post(f"/api/lens-workflow/v2/{url}/", body, format="json")
+
+    def test_line_names_on_cards_and_config(self):
+        r = self.post("quote", {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
+                                "selection": {"lens_type": "CLEAR"}})
+        self.assertEqual([(c["line"], c["display_name"]) for c in r.data["cards"]],
+                         [("premium", "Digital Relax Elite"), ("economic", "Digital Relax Core")])
+        self.assertEqual([x["display_name"] for x in self.c.get("/api/lens-workflow/v2/config/").data["lines"]],
+                         ["Digital Relax Elite", "Digital Relax Core"])
+
+    def test_readers_named_for_all_lens_types(self):
+        r = self.post("reader-quote", {"power": "1.50"})
+        self.assertEqual({o["display_name"] for o in r.data["options"]},
+                         {"Digital Relax Elite", "Digital Relax Core"})
+
+    def test_quote_without_pd_or_product_is_what_it_was(self):
+        body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
+                "selection": {"lens_type": "CLEAR"}}
+        plain = self.post("quote", body).data
+        with_pd = self.post("quote", dict(body, pd="52", product_id=999999)).data      # switch off
+        self.assertEqual(plain, with_pd)
+
+    def test_quote_api_pd_bump_when_switched_on(self):
+        from lens_workflow.models import LensPricingSettings
+        from Order.tests import _frame
+        frame = _frame("PD-BIG-1", "20.00")                                        # lens 52 + bridge 18 = 70 mm
+        s = LensPricingSettings.load()
+        s.overrides = {"pd_bump": {"enabled": True, "large_frame_min_mm": 65}}
+        s.save()
+        body = {"category": "SINGLE_VISION", "od": {"sph": "-3.00"}, "os": {"sph": "-3.00"},
+                "selection": {"lens_type": "CLEAR"}}
+        idx = lambda r: r.data["cards"][1]["recommended"]["index"]                  # noqa: E731
+        self.assertEqual(idx(self.post("quote", body)), "1.60")                     # no PD / frame: as before
+        self.assertEqual(idx(self.post("quote", dict(body, pd="52.5", product_id=frame.product_id))), "1.67")
+        self.assertEqual(idx(self.post("quote", dict(body, pd=52.5, model_number="PD-BIG-1"))), "1.67")
+        self.assertEqual(idx(self.post("quote", dict(body, pd="53", product_id=frame.product_id))), "1.60")
+        self.assertEqual(idx(self.post("quote", dict(body, pd="52.5"))), "1.60")    # no frame
+        self.assertEqual(idx(self.post("quote", dict(body, product_id=frame.product_id))), "1.60")   # no PD
+        self.assertEqual(idx(self.post("quote", dict(body, pd="abc", product_id=frame.product_id))), "1.60")
+        self.assertEqual(idx(self.post("quote", dict(body, pd="52.5", product_id="x"))), "1.60")
+        dual = dict(body, od={"sph": "-3.00", "pd": "26.0"}, os={"sph": "-3.00", "pd": "26.0"},
+                    product_id=frame.product_id)
+        self.assertEqual(idx(self.post("quote", dual)), "1.67")                     # 26.0 + 26.0 = 52.0
+        wide = dict(dual, od={"sph": "-3.00", "pd": "27.0"}, os={"sph": "-3.00", "pd": "27.0"})
+        self.assertEqual(idx(self.post("quote", wide)), "1.60")                     # 54.0
+        self.assertTrue(self.post("quote", dict(body, pd="52.5", product_id=frame.product_id)).data["cards"][1]
+                        .get("pd_bumped"))
+
+
+class OrdersKeepTheirNamesTests(_Imported):
+    def setUp(self):
+        super().setUp()
+        from Order.tests import _frame
+        self.frame = _frame("V3-NAME-1", "20.00")
+        self.c = APIClient(enforce_csrf_checks=False)
+        self.c.defaults["HTTP_X_FORWARDED_PROTO"] = "https"
+
+    def _rx(self, **kw):
+        from Prescription.testing import rx_via_api
+        base = dict(sphere_r=-3.0, sphere_l=-3.0, cylinder_r=0, cylinder_l=0, pd_l=31.5, pd_r=31.5)
+        base.update(kw)
+        return rx_via_api(self.c, **base)
+
+    def _create(self, selection, rx=None):
+        body = {"frame": {"sku": self.frame.sku}, "lens_selection": selection}
+        if rx is not None:
+            body["prescription"] = {"id": rx.id}
+        return self.c.post("/api/order/createcompleteset", body, format="json")
+
+    def test_cart_lines_and_readers_use_the_new_names(self):
+        sel = {"category": "SINGLE_VISION", "lens_type": "CLEAR", "coating": "N", "line": "economic", "index": "1.60"}
+        r = self._create(sel, self._rx())
+        self.assertIn("Digital Relax Core · Index 1.60", r.data["lens_summary"])
+        r = self._create({"category": "READERS", "power": "2.25", "coating": "N", "line": "premium"})
+        self.assertIn("Digital Relax Elite", r.data["lens_summary"])
+        r = self._create({"category": "READERS", "power": "0.50", "coating": "N", "line": "economic"})
+        self.assertIn("Digital Relax Core", r.data["lens_summary"])
+        from Order.models import CompleteSet
+        label = CompleteSet.objects.get(pk=r.data["id"]).price_snapshot["items"][0]["label"]
+        self.assertIn("Digital Relax Core · Index 1.57", label)             # internal 1.56 is shown as 1.57
+
+    def test_a_placed_order_keeps_the_name_it_was_placed_with(self):
+        import importlib
+        from lens_workflow.models import LensLine
+        from Order.models import CompleteSet, OrderInfo
+        LensLine.objects.filter(code="premium").update(display_name="Conant Lens")     # as before the rename
+        sel = {"category": "SINGLE_VISION", "lens_type": "CLEAR", "coating": "N", "line": "premium", "index": "1.60"}
+        paid = self._create(sel, self._rx()).data["id"]
+        cs = CompleteSet.objects.get(pk=paid)
+        cs.order = OrderInfo.objects.create(email="a@example.com", payment_status="PAID", refound_amount=0)
+        cs.save()
+        before = CompleteSet.objects.get(pk=paid)
+        self.assertIn("Conant Lens · Index 1.60", before.price_snapshot["items"][0]["label"])
+        # the data migration renames the lines; the stored snapshot is not rewritten
+        mig = importlib.import_module("lens_workflow.migrations.0019_digital_relax_line_names")
+        from django.apps import apps
+        mig._set(mig.NEW)(apps, None)
+        self.assertEqual(LensLine.objects.get(code="premium").display_name, "Digital Relax Elite")
+        after = CompleteSet.objects.get(pk=paid)
+        after.save()
+        self.assertIn("Conant Lens · Index 1.60", after.price_snapshot["items"][0]["label"])
+        # an unpaid item placed now carries the new name
+        new = self._create(sel, self._rx())
+        self.assertIn("Digital Relax Elite · Index 1.60", new.data["lens_summary"])
+        # the migration is reversible
+        mig._set(mig.OLD)(apps, None)
+        self.assertEqual(LensLine.objects.get(code="premium").display_name, "Conant Lens")
+        self.assertEqual(LensLine.objects.get(code="economic").display_name, "Value Lens")

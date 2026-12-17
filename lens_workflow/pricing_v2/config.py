@@ -28,7 +28,9 @@ Business decisions recorded here:
 * gradient_80gb_always_custom=False — an 80% gray/brown gradient follows the
   same rule as solid (slide 40). True: gradients always pay the custom
   (next band) price. Pending Edward.
-* Line names "Value Lens" / "Conant Lens" live in LensLine (seed 0017).
+* Line display names live in LensLine: seeded "Value Lens" / "Conant Lens"
+  (0017), renamed "Digital Relax Core" (economic) / "Digital Relax Elite"
+  (premium) by 0019 (Leon 2026-12-17). Codes stay economic / premium.
 """
 import copy
 from decimal import Decimal
@@ -40,6 +42,26 @@ DEFAULTS = {
     # Lines whose card lists "Other available lenses" (deck slides 14-18:
     # only Value Lens indexes are folded under the two recommendations).
     "folded_lines": ["economic"],
+
+    # ── Index recommendation (Leon 2026-12-17, deck slide 42) ──────────────
+    # "transmission": among the RECOMMENDED options of a line (the table's
+    # steep-meridian ranges decide what is suitable) pick the highest light
+    # transmission of the index actually delivered, then the cheaper, then
+    # the lower index. "price": the earlier rule (cheapest, then lower index),
+    # kept for comparison.
+    "recommendation_strategy": "transmission",
+    "transmission_order": ["1.50", "1.60", "1.56", "1.67", "1.74"],
+    # Large frame + narrow PD: one index up (slide 42 principle 3). OFF by
+    # default. Needs the optional pd / product_id of the quote request.
+    #   max_pd_mm           bump when total PD < this (single PD as given,
+    #                       dual PD = pd_r + pd_l). The request carries no
+    #                       adult flag: the PD is treated as an adult PD.
+    #   large_frame_min_mm  frame lens_width + bridge >= this counts as a
+    #                       large frame. None = not defined yet: never met.
+    #   index_order         "one index up" follows this size order.
+    "pd_bump": {"enabled": False, "max_pd_mm": "53", "large_frame_min_mm": None,
+                "index_order": ["1.50", "1.56", "1.60", "1.67", "1.74"],
+                "categories": ["SINGLE_VISION", "BIFOCAL", "PROGRESSIVE"]},
 
     # ── ADD (bifocal / progressive only; never decides the index) ──────────
     "add_ranges": {

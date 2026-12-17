@@ -64,6 +64,56 @@ def _rx(data, cfg):
     return cat, od, os_
 
 
+def _pd_value(v):
+    """A PD in mm, or None when absent / not a positive number."""
+    if v in (None, ""):
+        return None
+    try:
+        d = Decimal(str(v))
+    except (InvalidOperation, ValueError):
+        return None
+    return d if d.is_finite() and d > 0 else None
+
+
+def _total_pd(data):
+    """Total PD from the optional `pd` (single PD as given, or the total) or
+    od.pd + os.pd (dual PD: both must be given; a lone value is used as given).
+    None when the request carries no PD. Never an error: a bad PD only
+    disables the optional PD bump."""
+    pd = _pd_value(data.get("pd"))
+    if pd is not None:
+        return pd
+    right = _pd_value((data.get("od") or {}).get("pd")) if isinstance(data.get("od"), dict) else None
+    left = _pd_value((data.get("os") or {}).get("pd")) if isinstance(data.get("os"), dict) else None
+    if right is not None and left is not None:
+        return right + left
+    return right if right is not None else left
+
+
+def _frame_mm(data):
+    """lens_width + bridge of the optional frame (`product_id` = ProductInfo id,
+    or `model_number`), or None when absent / unknown."""
+    from Product.models import ProductInfo
+    qs = ProductInfo.objects.all()
+    try:
+        if data.get("product_id") not in (None, ""):
+            p = qs.filter(pk=int(data["product_id"])).first()
+        elif data.get("model_number"):
+            p = qs.filter(model_number=str(data["model_number"])).first()
+        else:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return Decimal(p.lens_width + p.bridge) if p else None
+
+
+def _frame_ctx(data, cfg):
+    """FrameCtx for the PD bump; looked up only when the switch is on."""
+    if not E.pd_bump_cfg(cfg).get("enabled"):
+        return None
+    return E.FrameCtx(pd=_total_pd(data), frame_mm=_frame_mm(data))
+
+
 def _catalog():
     v = store.active_version()
     return (store.catalog_for(v), v) if v else (None, None)
@@ -168,7 +218,7 @@ class QuoteView(APIView):
                               color=s.get("color") or "",
                               depth=int(depth) if depth not in (None, "") else None,
                               coating=s.get("coating") or "N")
-            q = E.quote(catalog, cfg, cat, od, os_, sel)
+            q = E.quote(catalog, cfg, cat, od, os_, sel, ctx=_frame_ctx(request.data, cfg))
         except (E.SelectionError, ValueError) as exc:
             return _err(str(exc))
         out = q.as_dict()
