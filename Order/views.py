@@ -81,7 +81,7 @@ def generate_order_number():
 PENDING_ORDER_EXPIRY = datetime.timedelta(minutes=30)
 
 
-def _cancel_orders(queryset):
+def _cancel_orders(queryset, allowed_customers=None):
     """
     Cancel a queryset of UNPAID OrderInfo rows WITHOUT deleting them: detach
     their CompleteSet items (order=None, freeing them to be re-added to a
@@ -97,15 +97,26 @@ def _cancel_orders(queryset):
     cancelled here: cancelling it is how a paid order used to be lost. Those
     are left untouched and their ids are returned, so the caller can answer
     "payment in progress" instead of pretending the items are free.
+
+    ``allowed_customers`` (a set of customer ids; None stands for a guest order)
+    scopes WHOSE orders this call may cancel. Orders outside it are never
+    touched and come back in the returned list, so the caller refuses instead
+    of releasing someone else's checkout. The check runs again under the row
+    lock (an order can be assigned to an account between selection and lock).
+    None (the default) means no scoping: staff command, prescription edits.
     """
     ids = list(queryset.values_list('pk', flat=True))
     if not ids:
         return []
+
+    def _foreign(order):
+        return (allowed_customers is not None
+                and order.customer_id not in allowed_customers)
     # Decide first (this may call PayPal, which must not happen while row
     # locks are held), remembering the PayPal id each decision was based on.
     held, judged = [], {}
     for order in OrderInfo.objects.filter(pk__in=ids):
-        if payments.payment_in_flight(order):
+        if _foreign(order) or payments.payment_in_flight(order):
             held.append(order.pk)
         else:
             judged[order.pk] = order.paypal_order_id
@@ -120,13 +131,20 @@ def _cancel_orders(queryset):
                 if order.order_status == 'CANCELED' and order.payment_status == 'UNPAID':
                     continue   # someone else already cancelled it: nothing to do
                 changed = (
-                    order.payment_status != 'UNPAID'
+                    _foreign(order)
+                    or order.payment_status != 'UNPAID'
                     or order.needs_review
                     or order.paypal_order_id != judged[order.pk]
                     or OrderPayment.objects.filter(order=order).exists()
                 )
                 (held if changed else safe).append(order.pk)
             if safe:
+                # Order rows first (above), then the affected pair rows, both in
+                # id order; the requested pairs are locked after this in the
+                # same order, so overlapping requests queue instead of crossing.
+                list(CompleteSet.objects.select_for_update()
+                     .filter(order_id__in=safe).order_by('pk')
+                     .values_list('pk', flat=True))
                 CompleteSet.objects.filter(order_id__in=safe).update(order=None)
                 OrderInfo.objects.filter(
                     pk__in=safe, payment_status='UNPAID').update(order_status='CANCELED')
@@ -923,9 +941,10 @@ def createPendingOrder(request):
         # ones — so the order is left in a consistent state.
         # Both passes (items, then this customer's stale orders) are collected
         # FIRST and handed to ONE _cancel_orders call: the PayPal lookups all
-        # happen before any row lock is taken, and the locks are taken once, in
-        # primary-key order, so two checkouts can never wait on each other in
-        # opposite orders.
+        # happen before any row lock is taken, and order rows, then pair rows,
+        # are locked in primary-key order. This keeps lock acquisition
+        # consistently ordered; it is not a proof against every possible
+        # deadlock (PostgreSQL would abort one request, which then fails).
         #
         # ── Step 0b (included below): age-based expiry ─────────────────────────
         # Cancel this customer's OTHER unpaid orders, but only ones that have
@@ -946,7 +965,10 @@ def createPendingOrder(request):
                 created_at__lt=expiry_cutoff,
             ).exclude(order_status='CANCELED').values_list('pk', flat=True)
         )
-        held = _cancel_orders(OrderInfo.objects.filter(pk__in=cleanup_ids))
+        # Only this customer's own orders, or guest orders (customer NULL: a
+        # guest hold carried over by sign-in / cart merge), may be released.
+        held = _cancel_orders(OrderInfo.objects.filter(pk__in=cleanup_ids),
+                              allowed_customers={request.user.pk, None})
 
         # ── Validate (after cleanup so freed items now pass) ────────────────────
         # select_for_update() locks these specific rows for the rest of this
@@ -966,9 +988,11 @@ def createPendingOrder(request):
             # Refusing: undo the cleanup above too (a cancellation must not
             # commit when the request as a whole is turned down).
             transaction.set_rollback(True)
-            if held:
-                # An earlier checkout for these items has a PayPal payment that
-                # may be real; it was deliberately not cancelled.
+            if held and any(cs.order_id in held for cs in locked_sets):
+                # An earlier checkout for THESE items has a PayPal payment that
+                # may be real; it was deliberately not cancelled. (A held order
+                # unrelated to the requested items is not the reason for the
+                # refusal: that stays a 400.)
                 return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
             return Response(
                 {'error': 'One or more complete sets are invalid or already attached to an order'},
@@ -1160,7 +1184,8 @@ def cancelPendingOrder(request, order_id):
         return Response({'error': 'Pending order not found'}, status=status.HTTP_404_NOT_FOUND)
 
     # Never cancel an order whose PayPal payment may be real (P0-1).
-    if _cancel_orders(OrderInfo.objects.filter(pk=order.pk)):
+    if _cancel_orders(OrderInfo.objects.filter(pk=order.pk),
+                      allowed_customers={request.user.pk}):
         return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
 
     return Response(status=status.HTTP_204_NO_CONTENT)
@@ -1364,7 +1389,8 @@ def createPendingOrderGuest(request):
                     pk=prev_order_id, customer__isnull=True, payment_status='UNPAID',
                 ).exclude(order_status='CANCELED').values_list('pk', flat=True)
             )
-        held = _cancel_orders(OrderInfo.objects.filter(pk__in=cleanup_ids))
+        held = _cancel_orders(OrderInfo.objects.filter(pk__in=cleanup_ids),
+                              allowed_customers={None})
         if prev_order_id and prev_order_id in held:
             # The session's earlier order may be paid or being paid. A new order
             # would replace it as the session's pending order and strand its
@@ -1382,7 +1408,7 @@ def createPendingOrderGuest(request):
         ]
         if len(valid_sets) != len(complete_set_ids):
             transaction.set_rollback(True)
-            if held:
+            if held and any(cs.order_id in held for cs in locked_sets):
                 return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
             return Response(
                 {'error': 'One or more complete sets are invalid or already attached to an order'},
@@ -1477,7 +1503,15 @@ def createPendingOrderGuest(request):
         if discount_amount > 0:
             OrderInfo.objects.filter(pk=order.pk).update(discount=discount_amount)
 
-    # Track in session for ownership
+    # Track in session for ownership. The order this one replaces is kept as a
+    # "recent" session order when it may already be paid (a webhook can settle
+    # it before its own tab confirms), so that tab's confirmation still works.
+    if prev_order_id and prev_order_id != order.pk:
+        if OrderInfo.objects.filter(pk=prev_order_id, customer__isnull=True).exclude(
+                payment_status='UNPAID').exists():
+            recent = [i for i in request.session.get('guest_recent_orders', [])
+                      if i != prev_order_id]
+            request.session['guest_recent_orders'] = (recent + [prev_order_id])[-5:]
     request.session['guest_pending_order_id'] = order.pk
 
     return Response({
@@ -1520,7 +1554,8 @@ def confirmPaymentGuest(request):
 
     # Session-based ownership check
     session_order_id = request.session.get('guest_pending_order_id')
-    if session_order_id != order_id:
+    recent_orders = request.session.get('guest_recent_orders') or []
+    if session_order_id != order_id and order_id not in recent_orders:
         # A retry after a successful first confirm (the session was cleared
         # then): answer idempotently when it is the same, already-paid order.
         done = request.session.get('guest_completed_order') or {}
@@ -1551,7 +1586,10 @@ def confirmPaymentGuest(request):
     # took out only the paid pairs, and anything saved for later or added in
     # another tab (even while this request ran) must stay reachable. An empty
     # cart is harmless; the pointer goes on sign-in (merge) or logout.
-    request.session.pop('guest_pending_order_id', None)
+    if session_order_id == order_id:
+        request.session.pop('guest_pending_order_id', None)
+    if order_id in recent_orders:
+        request.session['guest_recent_orders'] = [i for i in recent_orders if i != order_id]
     request.session['guest_completed_order'] = {
         'order_number': order.order_number,
         'email': order.email,
@@ -1583,7 +1621,7 @@ def cancelPendingOrderGuest(request, order_id):
     except OrderInfo.DoesNotExist:
         return Response({'error': 'Pending order not found'}, status=status.HTTP_404_NOT_FOUND)
 
-    if _cancel_orders(OrderInfo.objects.filter(pk=order.pk)):
+    if _cancel_orders(OrderInfo.objects.filter(pk=order.pk), allowed_customers={None}):
         return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
     request.session.pop('guest_pending_order_id', None)
 

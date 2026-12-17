@@ -100,7 +100,9 @@ class CartReadNeverCancelsTests(_Base):
     """Round 3: the automatic expiry on cart reads was removed. An aged order
     with no recorded PayPal id may still have a PayPal payment under way (the
     frontend carries on when the attach call fails), so only an explicit
-    release (or create_pending's own cleanup, which asks PayPal) may cancel."""
+    release (or create_pending's own cleanup; note that cleanup asks PayPal
+    only when a PayPal order id was recorded, so it cannot protect an order
+    whose attach call failed — a known, documented limit) may cancel."""
 
     def hold(self, price='60.00'):
         cs = self.item(price)
@@ -247,3 +249,115 @@ class PricingSettingsReadTests(TestCase):
         s = LensPricingSettings.load()
         self.assertIsNotNone(s)
         self.assertEqual(LensPricingSettings.objects.count(), 0)
+
+
+def _order_row(customer, number, **kw):
+    base = dict(customer=customer, email='x@example.com', order_number=number,
+                order_status='PROCESSING', payment_status='UNPAID', payment_type='paypal',
+                sub_total=1, shipping_cost=0, total_amount=1, refound_status='',
+                refound_amount=0, comment='')
+    base.update(kw)
+    return OrderInfo.objects.create(**base)
+
+
+class CleanupOwnershipTests(_Base):
+    """Round 4: checkout cleanup only releases orders the requester may release."""
+
+    def other_account_order(self, cs):
+        other = User.objects.create_user(username='other@example.com', password='pw')
+        order = _order_row(other, 'ELW-R4-OTHER')
+        CompleteSet.objects.filter(pk=cs.pk).update(order=order)
+        return other, order
+
+    def test_pair_in_my_cart_on_another_accounts_order_is_not_released(self):
+        mine = self.item('60.00')
+        theirs = self.item('70.00')
+        _, order = self.other_account_order(theirs)
+        res = self.create([mine.id, theirs.id])
+        self.assertIn(res.status_code, (400, 409), res.data)
+        order.refresh_from_db()
+        self.assertNotEqual(order.order_status, 'CANCELED')
+        self.assertEqual(CompleteSet.objects.get(pk=theirs.pk).order_id, order.pk)
+        self.assertIsNone(CompleteSet.objects.get(pk=mine.pk).order_id)   # refusal rolled back
+
+    def test_guest_hold_carried_into_my_cart_is_still_released(self):
+        cs = self.item('60.00')
+        guest_order = _order_row(None, 'ELW-R4-GUEST')
+        CompleteSet.objects.filter(pk=cs.pk).update(order=guest_order)
+        res = self.create([cs.id])
+        self.assertEqual(res.status_code, 201, res.data)
+        guest_order.refresh_from_db()
+        self.assertEqual(guest_order.order_status, 'CANCELED')
+
+    def test_owner_changing_before_the_lock_leaves_the_order_alone(self):
+        cs = self.item('60.00')
+        guest_order = _order_row(None, 'ELW-R4-FLIP')
+        CompleteSet.objects.filter(pk=cs.pk).update(order=guest_order)
+        acct = User.objects.create_user(username='flip@example.com', password='pw')
+        real = order_views.payments.payment_in_flight
+
+        def flip_then_judge(order):
+            OrderInfo.objects.filter(pk=order.pk).update(customer=acct)   # createFromGuest wins the race
+            return real(order)
+
+        with mock.patch.object(order_views.payments, 'payment_in_flight', side_effect=flip_then_judge):
+            held = order_views._cancel_orders(
+                OrderInfo.objects.filter(pk=guest_order.pk), allowed_customers={None})
+        self.assertEqual(held, [guest_order.pk])
+        guest_order.refresh_from_db()
+        self.assertNotEqual(guest_order.order_status, 'CANCELED')
+        self.assertEqual(CompleteSet.objects.get(pk=cs.pk).order_id, guest_order.pk)
+
+    def test_unrelated_held_order_does_not_turn_a_400_into_a_409(self):
+        held_cs = self.item('60.00')
+        held_order = self.create([held_cs.id])
+        order = OrderInfo.objects.get(pk=held_order.data['order_id'])
+        OrderInfo.objects.filter(pk=order.pk).update(paypal_order_id='PP-HELD', created_at=OLD)
+        saved = self.item('70.00')
+        CompleteSet.objects.filter(pk=saved.pk).update(saved_for_later=True)
+        with mock.patch(FETCH, return_value={'status': 'APPROVED'}):
+            res = self.create([saved.id])          # the 30-minute sweep holds the old order
+        self.assertEqual(res.status_code, 400, res.data)
+        order.refresh_from_db()
+        self.assertNotEqual(order.order_status, 'CANCELED')
+
+
+class GuestWebhookFirstTests(TestCase):
+    def test_first_tab_can_still_confirm_after_a_second_checkout(self):
+        g = GuestInFlightTests('test_response_lists_the_exact_pairs')
+        g.setUp()
+        a = g.item()
+        first = g.pending(a)
+        order_a = OrderInfo.objects.get(pk=first.data['order_id'])
+        OrderInfo.objects.filter(pk=order_a.pk).update(paypal_order_id='PP-WH')
+        # the webhook settles the payment before the browser confirms
+        with mock.patch(FETCH, return_value=paypal_order(
+                first.data['total_amount'], custom_id=first.data['order_number'])):
+            result = order_views.payments.settle_order_payment(
+                {'pk': order_a.pk, 'customer': None}, 'PP-WH', source='webhook')
+        self.assertIn(result.outcome, ('paid', 'already_paid'))
+        order_a.refresh_from_db()
+        self.assertEqual(order_a.payment_status, 'PAID')
+        # a second checkout in another tab replaces the pending pointer
+        b = g.item()
+        second = g.pending(b)
+        self.assertEqual(second.status_code, 201, second.content)
+        self.assertNotEqual(g.client.session['guest_pending_order_id'], order_a.pk)
+        # the first tab now confirms its (already paid) order
+        with mock.patch(FETCH, return_value=paypal_order(
+                first.data['total_amount'], custom_id=first.data['order_number'])):
+            done = g.client.post('/api/order/confirm_payment_guest', {
+                'order_id': order_a.pk, 'paypal_order_id': 'PP-WH'}, format='json')
+        self.assertEqual(done.status_code, 200, done.content)
+        self.assertEqual(done.data['order_number'], order_a.order_number)
+        # the second order's own pointer is untouched
+        self.assertEqual(g.client.session['guest_pending_order_id'], second.data['order_id'])
+
+    def test_a_stranger_order_id_is_still_refused(self):
+        g = GuestInFlightTests('test_response_lists_the_exact_pairs')
+        g.setUp()
+        g.pending(g.item())
+        other = _order_row(None, 'ELW-R4-STRANGER', payment_status='PAID')
+        done = g.client.post('/api/order/confirm_payment_guest', {
+            'order_id': other.pk, 'paypal_order_id': 'PP-X'}, format='json')
+        self.assertEqual(done.status_code, 404)
