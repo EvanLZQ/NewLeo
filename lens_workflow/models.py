@@ -313,10 +313,15 @@ class LensCoating(TimeStampedModel):
       Coating step as informational "already included" text.
     - Blue-light-filtering: optional add-on, freely combines with either of
       the pair below (or neither).
-    - Oleophobic / Hydrophobic: optional add-ons, but mutually exclusive —
-      Hydrophobic already includes Oleophobic's benefit. Both share
+    - Oleophobic (Oil-Resistant) / Hydrophobic (Water-Resistant): optional
+      add-ons, but mutually exclusive — Oil-Resistant is the higher tier and
+      includes water resistance. Both share
       exclusive_group="OLEO_HYDRO"; the workflow API rejects submitting
       more than one coating from the same non-empty exclusive_group.
+
+    - ShieldCoat (premium bundle of AR + UV + scratch) and the Anti-Fog Lens
+      Cloth (kind="accessory": a reusable cloth, NOT a coating) are optional
+      add-ons of the v2 Coatings & Add-ons step.
 
     Replaces the old No-AR/Standard-AR/Premium-AR tiered single-select
     model entirely — that pricing tier concept doesn't appear anywhere in
@@ -329,6 +334,15 @@ class LensCoating(TimeStampedModel):
         BLUE_LIGHT_FILTERING = "BLUE_LIGHT_FILTERING", "Blue Light Filtering"
         OLEOPHOBIC = "OLEOPHOBIC", "Oleophobic"
         HYDROPHOBIC = "HYDROPHOBIC", "Hydrophobic"
+        SHIELDCOAT = "SHIELDCOAT", "ShieldCoat Protection Package"
+        ANTIFOG_CLOTH = "ANTIFOG_CLOTH", "Anti-Fog Lens Cloth"
+
+    class Kind(models.TextChoices):
+        COATING = "coating", "Coating"
+        ACCESSORY = "accessory", "Accessory (not a coating)"
+
+    # Sold only by the v2 "Coatings & Add-ons" step, never by the legacy workflow.
+    V2_ONLY_CODES = ("SHIELDCOAT", "ANTIFOG_CLOTH")
 
     code = models.CharField(max_length=50, unique=True, choices=Code.choices)
     label = models.CharField(max_length=100)
@@ -343,6 +357,7 @@ class LensCoating(TimeStampedModel):
         help_text="Coatings sharing a non-empty group are mutually exclusive — "
                   "at most one from the group can be selected together.",
     )
+    kind = models.CharField(max_length=16, choices=Kind.choices, default=Kind.COATING)
     is_recommended = models.BooleanField(default=False)
 
     sort_order = models.PositiveIntegerField(default=0)

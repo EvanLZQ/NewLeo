@@ -106,9 +106,11 @@ class CompleteSetSerializer(serializers.ModelSerializer):
         from lens_workflow.pricing_v2.cart import selection_from_json
         from lens_workflow.pricing_v2.engine import SelectionError
         try:
-            selection_from_json(value)
+            _cat, _sel, extra = selection_from_json(value)
         except (SelectionError, ValueError, TypeError) as exc:
             raise serializers.ValidationError(str(exc))
+        if 'addon_coatings' in value:
+            value = dict(value, addon_coatings=extra['addon_coatings'])
         return value
 
     def validate_prescription_upload(self, upload):
@@ -155,7 +157,7 @@ class CompleteSetSerializer(serializers.ModelSerializer):
         )
         if obj.lens_selection:
             from lens_workflow.pricing_v2.labels import selection_labels
-            labels = selection_labels(obj.lens_selection)
+            labels = selection_labels(obj.lens_selection, snapshot=obj.price_snapshot if obj.order_id else None)
             rep.update({k: v for k, v in labels.items() if k != 'summary'})
             rep['lens_summary'] = labels['summary']
         # Open carts show the price checkout will charge. A pair already on

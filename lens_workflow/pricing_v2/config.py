@@ -193,6 +193,13 @@ DEFAULTS = {
         "PHOTOCHROMIC": "photochromic_{color}_stronglight.png",
     },
     "swatch_color_alias": {"gray": {"PHOTOCHROMIC": "grey"}},
+    # Coatings & Add-ons step (final step after Lens Index). Prices live on
+    # LensCoating rows (admin); these flags only switch / order the options.
+    "addon_coatings_enabled": True,
+    "addon_coatings": ["SHIELDCOAT", "HYDROPHOBIC", "OLEOPHOBIC", "ANTIFOG_CLOTH"],
+    "show_included_coatings": True,
+    "addon_coatings_readers": True,
+    "addon_coatings_non_rx": True,
 }
 
 # Recommendation label texts in the sheet → label code.

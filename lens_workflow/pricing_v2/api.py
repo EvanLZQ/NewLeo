@@ -17,6 +17,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from . import addons as A
 from . import config as C
 from . import engine as E
 from . import store
@@ -159,6 +160,26 @@ def _add_union(cfg):
             "step": f"{ranges[0][2]:.2f}", "required_for": cfg["add_required_categories"]}
 
 
+def _addons_in(request, cfg, category):
+    """(codes, total Decimal) of the optional `addon_coatings` of a quote request."""
+    codes, rows = A.resolve_addons(request.data.get("addon_coatings"), cfg, category)
+    return codes, A.addon_total(rows)
+
+
+def _decorate(opt, total):
+    """Add addon_total / grand_total (sheet price + add-ons) to a priced option dict."""
+    opt["addon_total"] = f"{total:.2f}"
+    opt["grand_total"] = f"{Decimal(opt['price']) + total:.2f}"
+
+
+def _decorate_quote(out, codes, total):
+    out["addon_coatings"] = codes
+    out["addon_total"] = f"{total:.2f}"
+    for card in out.get("cards", []):
+        for o in [card["recommended"], *card["folded"], *card["options"]]:
+            _decorate(o, total)
+
+
 class ConfigView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
@@ -166,7 +187,13 @@ class ConfigView(APIView):
     def get(self, request):
         cfg = C.get_config()
         cat, v = _catalog()
+        paid, included = A.addon_catalog(cfg)
         return Response({
+            "addon_coatings_enabled": bool(cfg.get("addon_coatings_enabled")),
+            "addon_coatings_readers": bool(cfg.get("addon_coatings_readers", True)),
+            "addon_coatings_non_rx": bool(cfg.get("addon_coatings_non_rx", True)),
+            "show_included_coatings": bool(cfg.get("show_included_coatings", True)),
+            "addon_coatings": paid, "included_coatings": included,
             "pricing_active": v is not None,
             "price_version": {"id": v.pk, "label": v.label} if v else None,
             "categories": cfg["categories"],
@@ -241,9 +268,11 @@ class QuoteView(APIView):
                               depth=int(depth) if depth not in (None, "") else None,
                               coating=s.get("coating") or "N")
             q = E.quote(catalog, cfg, cat, od, os_, sel, ctx=_frame_ctx(request.data, cfg))
+            codes, total = _addons_in(request, cfg, cat)
         except (E.SelectionError, ValueError) as exc:
             return _err(str(exc))
         out = q.as_dict()
+        _decorate_quote(out, codes, total)
         out["price_version"] = v.pk
         return Response(out)
 
@@ -261,10 +290,17 @@ class ReaderQuoteView(APIView):
             opts = E.quote_reader(catalog, cfg, _num(request.data.get("power"), "power"))
         except E.SelectionError as exc:
             return _err(str(exc))
+        try:
+            codes, total = _addons_in(request, cfg, E.READERS)
+        except E.SelectionError as exc:
+            return _err(str(exc))
+        options = [{"coating": o["coating"], "label": o["label"], "price": str(o["price"]),
+                    "line": o["line"], "display_name": o["display_name"], "index": str(o["index"]),
+                    "charged_index": str(o["charged_index"]), "rationale": o["rationale"]}
+                   for o in opts]
+        for o in options:
+            _decorate(o, total)
         return Response({
             "price_version": v.pk, "power": str(E.Q(request.data.get("power"))),
-            "options": [{"coating": o["coating"], "label": o["label"], "price": str(o["price"]),
-                         "line": o["line"], "display_name": o["display_name"], "index": str(o["index"]),
-                         "charged_index": str(o["charged_index"]), "rationale": o["rationale"]}
-                        for o in opts],
+            "addon_coatings": codes, "addon_total": f"{total:.2f}", "options": options,
         })

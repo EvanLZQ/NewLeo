@@ -725,6 +725,9 @@ def build_price_check(request_data, instance):
         if component.startswith('coating_'):
             coating_id = component.split('_', 1)[1]
             frontend_p = _number_or_zero(coating_snapshot.get(coating_id))
+        elif component.startswith('accessory_'):
+            code = component.split('_', 1)[1]
+            frontend_p = _number_or_zero(coating_snapshot.get(code, snapshot.get(component)))
         else:
             frontend_p = _number_or_zero(snapshot.get(component))
         breakdown.append({

@@ -879,8 +879,8 @@ class LensWorkflowNextView(APIView):
         # Blue Light Filtering is already the step-3 function when that
         # was picked, so it is not offered again here. Classic, Sun/Tint,
         # and Photochromic still get it as a coating.
-        coatings = LensCoating.objects.filter(
-            is_active=True).order_by("price", "sort_order", "id")
+        coatings = LensCoating.objects.filter(is_active=True).exclude(
+            code__in=LensCoating.V2_ONLY_CODES).order_by("price", "sort_order", "id")
         if _blue_light_function_selected(path):
             coatings = coatings.exclude(code=LensCoating.Code.BLUE_LIGHT_FILTERING)
         return _step_response(
@@ -890,7 +890,7 @@ class LensWorkflowNextView(APIView):
     def _after_coating(self, selected_ids, path):
         selected_ids = list(dict.fromkeys(selected_ids))  # de-dupe, keep order
         coatings = list(LensCoating.objects.filter(
-            id__in=selected_ids, is_active=True))
+            id__in=selected_ids, is_active=True).exclude(code__in=LensCoating.V2_ONLY_CODES))
 
         found_ids = {c.id for c in coatings}
         missing = [i for i in selected_ids if i not in found_ids]
@@ -1169,13 +1169,15 @@ def _rx_quote_request(data, request):
     coatings = []
     coating_ids = data.get("coating_ids") or []
     if coating_ids:
-        coatings = list(LensCoating.objects.filter(id__in=coating_ids))
+        coatings = list(LensCoating.objects.filter(id__in=coating_ids).exclude(
+            code__in=LensCoating.V2_ONLY_CODES))
         if len(coatings) != len(set(coating_ids)):
             raise QuoteError("One or more coating ids were not found.")
     codes = list(data.get("coating_codes") or [])
     if codes:
         found = list(LensCoating.objects.filter(code__in=codes))
-        known = {choice for choice, _label in LensCoating.Code.choices}
+        known = {choice for choice, _label in LensCoating.Code.choices
+                 if choice not in LensCoating.V2_ONLY_CODES}
         unknown = [code for code in codes if code not in known]
         if unknown:
             raise QuoteError(f"Unknown coating code(s): {unknown}.")

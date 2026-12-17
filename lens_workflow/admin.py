@@ -120,9 +120,9 @@ class LensColorOptionAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
 @admin.register(LensCoating)
 class LensCoatingAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
     PRICE_FIELDS = ('price',)
-    list_display = ("label", "code", "price", "is_included", "exclusive_group",
+    list_display = ("label", "code", "kind", "price", "is_included", "exclusive_group",
                      "is_recommended", "sort_order", "is_active", "updated_at")
-    list_filter = ("is_included", "is_recommended", "is_active", "exclusive_group")
+    list_filter = ("kind", "is_included", "is_recommended", "is_active", "exclusive_group")
     search_fields = ("label", "code", "description")
     ordering = ("sort_order", "id")
 
