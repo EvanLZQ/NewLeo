@@ -1292,7 +1292,24 @@ def _get_or_create_guest_cart(request):
             pass
     cart = ShoppingCartModel.objects.create()
     request.session['guest_cart_id'] = cart.pk
+    request._guest_cart_created_here = True
     return cart
+
+
+def _session_still_holds_guest_cart(request, cart_id):
+    """True while the STORED session still names ``cart_id`` as its guest cart.
+    The request's own session was read before it waited for the cart lock; a
+    sign-in merge that released the cart meanwhile saved the session in the
+    same transaction, so the stored copy is the truth once the lock is held."""
+    if getattr(request, '_guest_cart_created_here', False):
+        return True
+    key = request.session.session_key
+    if not key:
+        return True
+    from importlib import import_module
+    from django.conf import settings
+    stored = import_module(settings.SESSION_ENGINE).SessionStore(session_key=key)
+    return stored.get('guest_cart_id') == cart_id
 
 
 @api_view(['POST'])
@@ -1324,10 +1341,11 @@ def guestCart(request):
             with transaction.atomic():
                 # Serialize with a sign-in merge of this cart (it locks the same row).
                 locked_cart = ShoppingCartModel.objects.select_for_update().filter(pk=cart.pk).first()
-                if locked_cart is None:
-                    # A sign-in merge emptied and closed this cart after the
-                    # request resolved it: nothing may be added to it. The pair
-                    # exists; adding it again as the signed-in shopper works.
+                if locked_cart is None or not _session_still_holds_guest_cart(request, cart.pk):
+                    # A sign-in merge closed this cart (deleted it, or kept it
+                    # for a pair that was refused) after the request resolved
+                    # it: nothing may be added to it. The pair exists; adding
+                    # it again as the signed-in shopper works.
                     return Response(
                         {'error': 'Your cart changed because you signed in. Please press Add to Cart again.',
                          'code': 'guest_cart_closed'},

@@ -97,11 +97,14 @@ class ShoppingCart(models.Model):
             return f"ShoppingCart #{self.pk} ({customer.username})"
         return f"ShoppingCart #{self.pk}"
 
-    def merge_with(self, other_cart):
+    def merge_with(self, other_cart, pending_order_id=None):
         """Move other_cart's pairs into this cart. Both carts are locked (in
         pk order, so two merges cannot deadlock) and pairs are ADDED, never
         set(): a concurrent add to this cart can no longer be overwritten.
-        Pairs a guest made that enter an account cart are claimed by it."""
+        Pairs a guest made that enter an account cart are claimed by it.
+        ``pending_order_id`` is the signed-out session's own pending guest
+        order: its pairs may enter too (claimed, exclusive), no other
+        order's pairs do."""
         from django.db import transaction
         if self.pk == other_cart.pk:
             return
@@ -114,7 +117,8 @@ class ShoppingCart(models.Model):
                 # Only pairs this account may hold (claims guest-made ones;
                 # a pair another account owns never enters the cart).
                 from Order.ownership import attach_for_account
-                attachable = attach_for_account(owner, moving)
+                attachable = attach_for_account(
+                    owner, moving, recover_order_id=pending_order_id)
             else:
                 attachable = moving
             if attachable:

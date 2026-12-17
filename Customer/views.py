@@ -164,13 +164,25 @@ def _merge_session_guest_cart(request, shopping_cart):
     guest_cart_id = request.session.get("guest_cart_id")
     if not guest_cart_id:
         return
-    if guest_cart_id != shopping_cart.id:
+    if guest_cart_id == shopping_cart.id:
+        del request.session["guest_cart_id"]
+        return
+    # The merge and the session's release of the guest cart commit together:
+    # a guest add that waited on the cart lock re-reads the stored session
+    # once the lock is free, and finds the cart is no longer this session's
+    # (guest_cart_closed) -- also for a cart kept because it still holds a
+    # refused pair.
+    from django.db import transaction
+    with transaction.atomic():
         try:
             guest_cart = ShoppingCart.objects.get(id=guest_cart_id)
-            shopping_cart.merge_with(guest_cart)
+            shopping_cart.merge_with(
+                guest_cart, pending_order_id=request.session.get("guest_pending_order_id"))
         except ShoppingCart.DoesNotExist:
             pass
-    del request.session["guest_cart_id"]
+        del request.session["guest_cart_id"]
+        if request.session.session_key:
+            request.session.save()
 
 
 @api_view(['POST'])

@@ -184,7 +184,8 @@ def stamp_new_complete_set(request, complete_set):
         setattr(complete_set, key, value)
 
 
-def attach_for_account(user, complete_set_ids, request=None, require_owned=False):
+def attach_for_account(user, complete_set_ids, request=None, require_owned=False,
+                       recover_order_id=None):
     """The ids among ``complete_set_ids`` that ``user`` may hold in an account
     cart, claiming unclaimed guest-made pairs on the way.
 
@@ -196,12 +197,25 @@ def attach_for_account(user, complete_set_ids, request=None, require_owned=False
     by another account, or placed on another account's order. With
     ``require_owned`` the request's own ownership rule is applied as well
     (pairs from a client-supplied id list). Call inside ``transaction.atomic``.
+
+    ``recover_order_id`` is the signed-out session's own pending guest order
+    (``session['guest_pending_order_id']``): a guest who signs in mid-checkout
+    keeps the pairs of THAT order, which are then claimed like any other
+    (exclusive ownership, every other guest hold revoked) and stay on the
+    order. Pairs on any other guest order (completed, cancelled, someone
+    else's) are refused.
     """
     from .models import CompleteSet
     ids = sorted({int(i) for i in complete_set_ids})
     if not ids:
         return []
     list(CompleteSet.objects.select_for_update().filter(pk__in=ids).order_by('pk').values_list('pk', flat=True))
+    recoverable = None
+    if recover_order_id is not None:
+        from .models import OrderInfo
+        recoverable = (OrderInfo.objects.select_for_update().filter(
+            pk=recover_order_id, customer__isnull=True, payment_status='UNPAID')
+            .exclude(order_status='CANCELED').values_list('pk', flat=True).first())
     rows = list(CompleteSet.objects.filter(pk__in=ids).values(
         'pk', 'created_by_id', 'order_id', 'order__customer_id'))
     allowed_by_request = None
@@ -214,26 +228,37 @@ def attach_for_account(user, complete_set_ids, request=None, require_owned=False
             continue
         if r['created_by_id'] not in (None, user.pk):
             continue
-        if r['order_id'] is not None and r['order__customer_id'] not in (None, user.pk):
-            continue
+        on_recovered_order = False
+        if r['order_id'] is not None:
+            if r['order__customer_id'] is None:
+                # A guest order's pair: only this session's pending order.
+                if recoverable is None or r['order_id'] != recoverable:
+                    continue
+                on_recovered_order = True
+            elif r['order__customer_id'] != user.pk:
+                continue
         ok.append(r['pk'])
-        if r['created_by_id'] is None and r['order_id'] is None:
+        if r['created_by_id'] is None and (r['order_id'] is None or on_recovered_order):
             to_claim.append(r['pk'])
     if to_claim:
-        claim_for_account(user, to_claim)
+        claim_for_account(user, to_claim, order_id=recoverable)
     return ok
 
 
-def claim_for_account(user, complete_set_ids):
+def claim_for_account(user, complete_set_ids, order_id=None):
     """Pairs a signed-out browser made, once they are in ``user``'s cart, belong
     to that account (not to whoever later holds the browser token). Only rows
-    nobody has claimed and that are not on an order are touched."""
+    nobody has claimed and that are not on an order (or are on ``order_id``,
+    the session's own pending guest order) are touched."""
     from .models import CompleteSet
     ids = list(complete_set_ids)
     if not ids:
         return 0
+    on_order = Q(order__isnull=True)
+    if order_id is not None:
+        on_order |= Q(order_id=order_id)
     claimed = list(CompleteSet.objects.filter(
-        pk__in=ids, order__isnull=True, created_by__isnull=True,
+        on_order, pk__in=ids, created_by__isnull=True,
     ).values_list('pk', flat=True))
     if not claimed:
         return 0
