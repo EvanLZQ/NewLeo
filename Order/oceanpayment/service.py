@@ -289,7 +289,14 @@ def _replay(order, attempt, billing, client_ip, *, same_key):
     the stored snapshot; we cannot know whether the browser already submitted them to
     Oceanpayment, so anything different is refused rather than silently swapped."""
     if attempt.state in (OceanPaymentAttempt.INITIATING, OceanPaymentAttempt.READY):
+        if not same_key:
+            # A DIFFERENT key never receives another attempt's parameters, whatever the billing:
+            # the earlier parameters may already be with the browser / Oceanpayment.
+            raise _in_progress(order, attempt_id=str(attempt.id))
         _require_payable(order)
+        problem = payments.payable_state_problem(order, allow_ocean_attempt=True)  # full quote
+        if problem:
+            raise _problem(problem)
         if attempt.expected_amount != payments.expected_amount(order.total_amount):
             raise ServiceError(409, 'checkout_changed',
                                'Your checkout changed. Please review it and try again.',
@@ -297,11 +304,9 @@ def _replay(order, attempt, billing, client_ip, *, same_key):
         wanted = resolve_billing(order, billing, client_ip)
         stored = attempt.billing_snapshot or {}
         if any(wanted.get(k) != stored.get(k) for k in BILLING_KEYS):
-            if same_key:
-                raise ServiceError(409, 'idempotency_conflict',
-                                   'This request key was already used with different details.',
-                                   attempt_id=str(attempt.id))
-            raise _in_progress(order, attempt_id=str(attempt.id))
+            raise ServiceError(409, 'idempotency_conflict',
+                               'This request key was already used with different details.',
+                               attempt_id=str(attempt.id))
         return _prepare_body(attempt)
     if attempt.state in (OceanPaymentAttempt.PENDING, OceanPaymentAttempt.UNKNOWN,
                          OceanPaymentAttempt.REVIEW):
@@ -331,6 +336,22 @@ def _event_payload(fields, allowed=EVENT_FIELDS):
     if 'card_number' in payload:
         payload['card_number'] = _mask_card(payload['card_number'])
     return payload
+
+
+_SAFE_CHARS = re.compile(r'[^A-Za-z0-9 _.:/+-]')
+_UNVERIFIED_LIMITS = {'notice_type': 30, 'push_dateTime': 25, 'order_number': 50,
+                      'order_currency': 6, 'order_amount': 14, 'payment_id': 50,
+                      'payment_status': 3}
+
+
+def _unverified_fields(fields):
+    """Unsigned input: keep only the fixed keys, strip everything but a tight character set
+    and truncate each value to a per-field limit."""
+    out = {}
+    for key, limit in _UNVERIFIED_LIMITS.items():
+        if key in fields:
+            out[key] = _SAFE_CHARS.sub('', str(fields.get(key, '')))[:limit]
+    return out
 
 
 def _record_event(attempt, source, fields, *, verified, outcome='', allowed=EVENT_FIELDS):
@@ -411,13 +432,17 @@ def _handle_other_notice(notice_type, fields):
     if attempt is None:
         logger.warning('Oceanpayment %r notice ignored: unknown reference', notice_type[:30])
         return True
-    if OceanPaymentEvent.objects.filter(
-            attempt=attempt, verified=False).count() >= MAX_UNVERIFIED_EVENTS_PER_ATTEMPT:
-        logger.warning('Oceanpayment unverified notice dropped: cap reached for attempt %s',
-                       attempt.id)
-        return True
-    event, created = _record_event(attempt, 'notice', fields, verified=False,
-                                   outcome='non_transaction_notice', allowed=UNVERIFIED_FIELDS)
+    with transaction.atomic():
+        # Row lock on the attempt serialises count + insert: concurrent floods cannot overshoot.
+        OceanPaymentAttempt.objects.select_for_update().filter(pk=attempt.pk).first()
+        if OceanPaymentEvent.objects.filter(
+                attempt=attempt, verified=False).count() >= MAX_UNVERIFIED_EVENTS_PER_ATTEMPT:
+            logger.warning('Oceanpayment unverified notice dropped: cap reached for attempt %s',
+                           attempt.id)
+            return True
+        event, created = _record_event(attempt, 'notice', _unverified_fields(fields),
+                                       verified=False, outcome='non_transaction_notice',
+                                       allowed=UNVERIFIED_FIELDS)
     if created:
         _alert('Oceanpayment %s notice for %s' % (notice_type[:30] or 'unknown', ref),
                'Oceanpayment sent a "%s" notice for order reference %s (attempt %s, order %s). '
@@ -539,9 +564,27 @@ def _set_state(attempt, state, payment_id='', note=''):
     attempt.refresh_from_db()
 
 
+def _has_success_claim(attempt):
+    """A signature-verified message of ours already claimed a successful payment."""
+    return OceanPaymentEvent.objects.filter(
+        attempt=attempt, verified=True, payment_status='1').exclude(source='query').exists()
+
+
 def _apply_failure(attempt, payment_id, fields):
     if attempt.state in (OceanPaymentAttempt.SUCCEEDED, OceanPaymentAttempt.REVIEW):
         return 'failure_ignored_after_success'      # success is never downgraded
+    if _has_success_claim(attempt):
+        # Signed success notice/back vs. a failed status answer: unresolved money. FAILED would
+        # allow retry / cancellation, so park it in REVIEW (live, protected) for staff.
+        _set_state(attempt, OceanPaymentAttempt.REVIEW, payment_id,
+                   note='contradictory: success notice but status query says failed')
+        _alert('Oceanpayment contradictory result for %s' % attempt.merchant_ref,
+               'A signed Oceanpayment message claimed a successful payment for %s (order %s), '
+               'but the status query now says failed. The attempt is parked in REVIEW and the '
+               'order stays protected (no retry, no cancel). Check the Oceanpayment back office.'
+               % (attempt.merchant_ref, attempt.order_id),
+               'contradiction-%s' % attempt.pk)
+        return 'review_contradictory'
     if attempt.state in (OceanPaymentAttempt.CLOSED, OceanPaymentAttempt.FAILED):
         return 'failure_noop'
     _set_state(attempt, OceanPaymentAttempt.FAILED, payment_id,
@@ -831,15 +874,16 @@ def _count_not_found(attempt, order, source, now):
 
 def manual_release(attempt_id, who=''):
     """Staff decision (admin action): release an unpaid, evidence-free attempt after checking the
-    Oceanpayment back office. Refuses anything with a payment id, a recorded payment on the order
-    or a REVIEW / settled state. Returns True when the attempt was released (CLOSED)."""
+    Oceanpayment back office. Only INITIATING / READY attempts with no payment id, no recorded event and no payment on the
+    order; PENDING / UNKNOWN / REVIEW / settled attempts are refused. Returns True when the attempt was released (CLOSED)."""
     with transaction.atomic():
         attempt0 = OceanPaymentAttempt.objects.get(pk=attempt_id)
         order = OrderInfo.objects.select_for_update().get(pk=attempt0.order_id)
         attempt = OceanPaymentAttempt.objects.select_for_update().get(pk=attempt_id)
-        if attempt.state not in OceanPaymentAttempt.ACTIVE_STATES:
-            return False
-        if attempt.payment_id or payments.has_payment_evidence(order):
+        if attempt.state not in (OceanPaymentAttempt.INITIATING, OceanPaymentAttempt.READY):
+            return False        # PENDING / UNKNOWN / REVIEW need the financial-review workflow
+        if (attempt.payment_id or payments.has_payment_evidence(order)
+                or attempt.events.exists()):
             return False
         _set_state(attempt, OceanPaymentAttempt.CLOSED,
                    note=('released by staff %s' % who)[:200])

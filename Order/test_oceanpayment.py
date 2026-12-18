@@ -334,13 +334,21 @@ class PrepareTests(OceanBase):
         self.assertEqual(first.content, second.content)
         self.assertEqual(Attempt.objects.count(), 1)
 
-    def test_other_key_while_one_attempt_is_live_reuses_it(self):
+    def test_other_key_while_one_attempt_is_live_is_refused_even_with_identical_billing(self):
         data = self.pending()
         _k, first = self.prepare(data['order_id'])
         _k, second = self.prepare(data['order_id'])
-        self.assertEqual(second.status_code, 200)
-        self.assertEqual(first.data['attempt_id'], second.data['attempt_id'])
+        self.assertEqual((second.status_code, second.data['code']), (409, 'payment_in_progress'))
+        self.assertNotIn('params', second.data)
         self.assertEqual(Attempt.objects.count(), 1)
+
+    def test_same_key_replay_refuses_when_the_order_total_changed(self):
+        data, attempt, _ = self.prepared()
+        OrderInfo.objects.filter(pk=data['order_id']).update(
+            total_amount=Decimal(str(data['total_amount'])) + Decimal('5.00'))
+        _k, res = self.prepare(data['order_id'], key=attempt.idempotency_key)
+        self.assertEqual(res.status_code, 409)
+        self.assertNotIn('params', res.data)
 
     def test_pending_attempt_answers_payment_in_progress(self):
         data, attempt, _ = self.prepared()
@@ -725,6 +733,46 @@ class NoticeTests(OceanBase):
         self.notice(dict(notice_type='refund', order_number='NOPE-1', signValue='x'))
         self.assertEqual(mail.outbox, [])
 
+    def test_success_notice_then_failed_query_stays_protected_in_review(self):
+        data, attempt, _ = self.prepared()
+        f = self.fields(attempt, payment_id='PAYCONTRA')
+        self.server[attempt.merchant_ref] = self.answer_from(f, payment_results='0')
+        mail.outbox = []
+        self.notice(f)
+        a = self.reload(attempt)
+        self.assertEqual(a.state, Attempt.REVIEW)
+        self.assertEqual(self.order(data['order_id']).payment_status, 'UNPAID')
+        self.assertTrue(mail.outbox)
+        # no cancellation, no retry
+        self.assertEqual(payments.cancellation_block_reason(self.order(data['order_id'])),
+                         'OCEAN_ATTEMPT')
+        res = self.client.delete('/api/order/cancel_pending/%d' % data['order_id'])
+        self.assertEqual(res.status_code, 409)
+        _k, retry = self.prepare(data['order_id'])
+        self.assertEqual(retry.status_code, 409)
+        self.assertNotIn('params', retry.data)
+        self.assertFalse(service.status_body(a)['retry_allowed'])
+        # a repeated failed answer does not release it
+        service.apply_query_result(attempt.pk, self.answer_from(f, payment_results='0'))
+        self.assertEqual(self.reload(attempt).state, Attempt.REVIEW)
+
+    def test_plain_failure_without_success_claim_still_fails(self):
+        data, attempt, _ = self.prepared()
+        self.send_notice(attempt, payment_status='0')
+        self.assertEqual(self.reload(attempt).state, Attempt.FAILED)
+
+    def test_unverified_fields_are_sanitised_and_truncated(self):
+        data, attempt, _ = self.prepared()
+        self.notice(dict(notice_type='refund', order_number=attempt.merchant_ref,
+                         payment_id='<b>' + 'X' * 200, push_dateTime='2026-12-18 10:00:00' + 'y' * 100,
+                         payment_status='1' * 50, order_notes='n', signValue='0' * 64))
+        p = OceanPaymentEvent.objects.get(attempt=attempt, verified=False).payload
+        self.assertLessEqual(set(p), set(service.UNVERIFIED_FIELDS))
+        self.assertNotIn('<', p['payment_id'])
+        self.assertLessEqual(len(p['payment_id']), 50)
+        self.assertLessEqual(len(p['push_dateTime']), 25)
+        self.assertLessEqual(len(p['payment_status']), 3)
+
     def test_unverified_notices_store_no_card_data_are_capped_and_use_their_own_alert_budget(self):
         data, attempt, _ = self.prepared()
         for i in range(service.MAX_UNVERIFIED_EVENTS_PER_ATTEMPT + 15):
@@ -866,7 +914,7 @@ class NoticeTests(OceanBase):
             order = self.order(data['order_id'])
             self.assertEqual(order.payment_status, 'UNPAID', label)
             self.assertEqual(OrderPayment.objects.count(), 0, label)
-            self.assertIn(self.reload(attempt).state, (Attempt.PENDING, Attempt.FAILED), label)
+            self.assertIn(self.reload(attempt).state, (Attempt.PENDING, Attempt.REVIEW), label)
         # the signed claim itself was kept as evidence
         self.assertTrue(OceanPaymentEvent.objects.filter(
             source='notice', verified=True, payment_id='PAY-REPLAY').exists())
@@ -1475,6 +1523,22 @@ class ReconcileTests(OceanBase):
         Attempt.objects.filter(pk=a3.pk).update(state=Attempt.REVIEW)
         self.assertFalse(service.manual_release(a3.pk, 'staff'))
 
+    def test_manual_release_refuses_pending_and_attempts_with_recorded_success_events(self):
+        # success notice + query outage: PENDING, success event recorded, NO payment_id on the attempt
+        data, attempt, _ = self.prepared()
+        self.server[attempt.merchant_ref] = client.QueryError('down')
+        self.send_notice(attempt)
+        a = self.reload(attempt)
+        self.assertEqual(a.state, Attempt.PENDING)
+        self.assertEqual(a.payment_id, '')
+        self.assertTrue(a.events.exists())
+        self.assertFalse(service.manual_release(attempt.pk, 'staff'))
+        self.assertEqual(self.reload(attempt).state, Attempt.PENDING)
+        # even if forced back to READY, the recorded event blocks the release
+        Attempt.objects.filter(pk=attempt.pk).update(state=Attempt.READY)
+        self.assertFalse(service.manual_release(attempt.pk, 'staff'))
+        self.assertEqual(self.reload(attempt).state, Attempt.READY)
+
     def test_success_with_refund_indicator_found_by_reconcile_goes_to_review(self):
         data, attempt, _ = self.prepared()
         self.run_cmd(self.answer(attempt, payment_results='1', payment_id='PREF',
@@ -1649,9 +1713,11 @@ class ConcurrencyTests(CheckoutMixin, TransactionTestCase):
             return self._client().post(API + 'embedded/prepare', {
                 'order_id': data['order_id'], 'idempotency_key': uuid.uuid4().hex}, format='json')
         a, b = self._race(go, go)
-        self.assertEqual((a.status_code, b.status_code), (200, 200), (a, b))
+        self.assertEqual(sorted((a.status_code, b.status_code)), [200, 409], (a, b))
+        loser = a if a.status_code == 409 else b
+        self.assertEqual(loser.data['code'], 'payment_in_progress')
+        self.assertNotIn('params', loser.data)
         self.assertEqual(Attempt.objects.filter(order_id=data['order_id']).count(), 1)
-        self.assertEqual(a.data['attempt_id'], b.data['attempt_id'])
 
     def test_card_prepare_and_paypal_begin_have_exactly_one_winner(self):
         for _ in range(3):
