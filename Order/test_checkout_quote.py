@@ -52,7 +52,7 @@ class _Base(TestCase):
         return self.client.post('/api/order/validate_coupon', body, format='json')
 
     def create(self, ids, code=None):
-        return self.client.post('/api/order/create_pending', {
+        return self.client.post('/api/order/create_pending', {'paypal_checkout_version': 2, 
             'complete_set_ids': ids, 'address_id': self.address.id,
             'shipping_method': 'Priority Shipping', 'country': 'Canada',
             'coupon_code': code}, format='json')
@@ -163,7 +163,7 @@ class GuestPreviewMatchesOrderTests(TestCase):
             'code': 'PCT10', 'complete_set_ids': [cs_id], 'country': 'Canada',
             'shipping_method': 'Priority Shipping'}, format='json')
         self.assertEqual(prev.data['discount_amount'], '10.00')
-        order = client.post('/api/order/create_pending_guest', {
+        order = client.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
             'complete_set_ids': [cs_id], 'email': 'g@example.com',
             'address_data': _address_fields(country='Canada', province_state='Ontario (ON)',
                                             city='Toronto', post_code='M5V 2T6'),
@@ -202,9 +202,7 @@ class ExplicitListIsHonouredTests(_Base):
         a = self.item('60.00')
         first = self.create([a.id])
         from unittest import mock
-        att = self.client.post('/api/order/attach_paypal_order', {
-            'order_id': first.data['order_id'], 'paypal_order_id': 'PP-HELD-1'}, format='json')
-        self.assertEqual(att.status_code, 200, att.data)
+        OrderInfo.objects.filter(pk=first.data['order_id']).update(paypal_order_id='PP-HELD-1')
         with mock.patch('Order.payments._fetch_paypal_order', return_value={'status': 'COMPLETED'}):
             out = self.client.delete('/api/order/cancel_pending/%d' % first.data['order_id'])
         self.assertEqual(out.status_code, 409)

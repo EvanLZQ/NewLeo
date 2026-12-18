@@ -976,6 +976,24 @@ def reset_password(request):
 
 # ── Guest → Account creation (post-purchase) ─────────────────────────────────
 
+def _copy_address_to_book(snapshot, user):
+    """Save the guest's checkout address in ``user``'s address book as a NEW
+    row (never the order's own row), unless the account already has an
+    identical one."""
+    from General.models import Address
+    fields = ('full_name', 'phone', 'address', 'city', 'province_state', 'country', 'post_code')
+
+    def norm(addr):
+        return tuple(str(getattr(addr, f) or '').strip() for f in fields)
+    wanted = norm(snapshot)
+    for existing in Address.objects.filter(customer=user):
+        if norm(existing) == wanted:
+            return existing
+    return Address.objects.create(
+        customer=user, instruction=snapshot.instruction,
+        **{f: getattr(snapshot, f) for f in fields})
+
+
 @api_view(['POST'])
 @permission_classes([AllowAny])
 @throttle_classes([RegisterThrottle])
@@ -1014,22 +1032,28 @@ def createFromGuest(request):
     # Create the user
     user = CustomerInfo.objects.create_user(username=email, email=email, password=password)
 
-    # Link guest order(s) to the new account
+    # Link guest order(s) to the new account. The order's own address is a
+    # frozen snapshot and stays UNOWNED forever; the customer gets a SEPARATE
+    # address-book copy (deduplicated), so editing/deleting it later cannot
+    # change what the order ships to.
     if order_number:
+        from django.db import transaction
         from Order.models import OrderInfo
         from General.models import Address
-        guest_orders = OrderInfo.objects.filter(
-            order_number=order_number, email__iexact=email, customer=None)
-        for order in guest_orders:
-            order.customer = user
-            order.save(update_fields=['customer'])
-            # Link the order's address to the customer
-            if order.address and order.address.customer is None:
-                Address.objects.filter(pk=order.address_id).update(customer=user)
-            # Reviews written through this order's invitation link become
-            # the new account's (shown in My Reviews).
-            from Product.models import ProductReview
-            ProductReview.objects.filter(order=order, customer=None, verified_buyer=True).update(customer=user)
+        from Product.models import ProductReview
+        with transaction.atomic():
+            guest_orders = (OrderInfo.objects.select_for_update().filter(
+                order_number=order_number, email__iexact=email, customer=None))
+            for order in guest_orders:
+                order.customer = user
+                order.save(update_fields=['customer'])
+                snapshot = order.address
+                if snapshot is not None and snapshot.customer_id is None:
+                    _copy_address_to_book(snapshot, user)
+                # Reviews written through this order's invitation link become
+                # the new account's (shown in My Reviews).
+                ProductReview.objects.filter(
+                    order=order, customer=None, verified_buyer=True).update(customer=user)
 
     # Auto-login
     login(request, user, backend=MODEL_BACKEND)

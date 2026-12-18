@@ -7,7 +7,7 @@
   so this agrees with the hand-written limiters in Customer/Order views.
 * Counters live in the default cache (a database cache in production), so all
   gunicorn workers share them.
-* Checkout confirmation (confirm_payment / attach_paypal_order) is deliberately
+* Checkout confirmation (confirm_payment) is deliberately
   NOT throttled: a customer who has paid must always be able to finish.
 """
 from rest_framework.throttling import SimpleRateThrottle
@@ -89,3 +89,14 @@ class GuardedCreatePendingThrottle(SkipOnAccountMismatch, CreatePendingThrottle)
 class CompleteSetCreateThrottle(SkipOnAccountMismatch, ClientRateThrottle):
     scope = 'completeset_create'
     per_user = True
+
+
+class PaypalAttemptThrottle(ClientRateThrottle):
+    """begin_paypal_attempt / attach_paypal_order / paypal_attempt_status (guest)."""
+    scope = 'paypal_attempt'
+    per_user = True
+
+
+class GuardedPaypalAttemptThrottle(SkipOnAccountMismatch, PaypalAttemptThrottle):
+    """Signed-in variant: a stale tab's request is answered 409 account_changed by the view's guard
+    without being charged to the signed-in account's quota (same pattern as GuardedCreatePendingThrottle)."""

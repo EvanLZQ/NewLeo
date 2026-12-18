@@ -281,7 +281,7 @@ class BogoCheckoutTests(TestCase):
             'email': '',
         }
         body.update(extra)
-        return self.client.post('/api/order/create_pending', body, format='json')
+        return self.client.post('/api/order/create_pending', {**body, 'paypal_checkout_version': 2}, format='json')
 
     def test_bogo_applied_to_order(self):
         s1 = self._bogo_set(80, 'a')
@@ -369,7 +369,7 @@ class BogoCouponComparisonTests(TestCase):
         }
         if coupon_code:
             body['coupon_code'] = coupon_code
-        return self.client.post('/api/order/create_pending', body, format='json')
+        return self.client.post('/api/order/create_pending', {**body, 'paypal_checkout_version': 2}, format='json')
 
     def test_bogo_beats_coupon(self):
         """BOGO ($80) > coupon ($10) → BOGO wins; coupon_used is None."""
@@ -487,7 +487,7 @@ class BogoCouponShippingTests(TestCase):
         }
         if coupon_code:
             body['coupon_code'] = coupon_code
-        return self.client.post('/api/order/create_pending', body, format='json')
+        return self.client.post('/api/order/create_pending', {**body, 'paypal_checkout_version': 2}, format='json')
 
     def test_shipping_only_coupon_beats_small_bogo(self):
         """
@@ -767,7 +767,7 @@ class BogoCategoryExclusionTests(TestCase):
         }
         if coupon_code:
             body['coupon_code'] = coupon_code
-        return self.client.post('/api/order/create_pending', body, format='json')
+        return self.client.post('/api/order/create_pending', {**body, 'paypal_checkout_version': 2}, format='json')
 
     def test_mixed_cart_coupon_vs_bogo_and_shipping_pair_count(self):
         # 4 pairs: sunglasses 100 + optical 80 + clip-on 60 + optical 50
@@ -860,7 +860,7 @@ class BogoCategoryExclusionTests(TestCase):
         self.assertEqual(g_prev.data['bogo_free_item_ids'], [])
         self.assertEqual(g_prev.data['applied_discount'], 'coupon')
 
-        g_ord = guest.post('/api/order/create_pending_guest', {
+        g_ord = guest.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
             'complete_set_ids': [c1, c2],
             'email': 'clipguest@example.com',
             'address_data': _address_fields(country='Canada', province_state='Ontario (ON)',

@@ -12,6 +12,7 @@ https://docs.djangoproject.com/en/4.1/ref/settings/
 
 from pathlib import Path
 import os
+import sys
 from .jazzmin import JAZZMIN_SETTINGS
 from datetime import timedelta
 from corsheaders.defaults import default_headers
@@ -359,6 +360,9 @@ THROTTLE_RATES = {
     'guest_prescription': _rate('guest_prescription', '30/hour'),
     'create_pending': _rate('create_pending', '60/hour'),
     'completeset_create': _rate('completeset_create', '300/hour'),
+    # begin / attach / status of a PayPal attempt (attach and status call PayPal).
+    # Generous: a customer who is paying must never be locked out by these.
+    'paypal_attempt': _rate('paypal_attempt', '120/hour'),
 }
 
 REST_FRAMEWORK = {
@@ -410,8 +414,31 @@ PAYPAL_MODE = os.environ.get('PAYPAL_MODE', 'sandbox')
 #    everywhere; see Order/payments.py.
 PAYPAL_MERCHANT_ID = os.environ.get('PAYPAL_MERCHANT_ID', '')
 PAYPAL_WEBHOOK_ID = os.environ.get('PAYPAL_WEBHOOK_ID', '')
+# v2 checkouts (attempt protocol) ALWAYS require the order-number binding, whatever
+# PAYPAL_REQUIRE_ORDER_BINDING says (that flag only governs legacy, pre-binding orders).
+# They also refuse to be attributed without merchant verification when this is true:
+# PAYPAL_REQUIRE_MERCHANT_ID defaults to true outside DEBUG (and outside the test runner),
+# so production without PAYPAL_MERCHANT_ID fails closed instead of skipping the check.
+# `manage.py check --deploy` reports the same misconfiguration (Order/checks.py).
+_RUNNING_TESTS = len(sys.argv) > 1 and sys.argv[1] == 'test'
+PAYPAL_REQUIRE_MERCHANT_ID = (
+    os.environ.get('PAYPAL_REQUIRE_MERCHANT_ID', '').strip().lower() in ('1', 'true', 'yes')
+    if os.environ.get('PAYPAL_REQUIRE_MERCHANT_ID', '').strip()
+    else not (DEBUG or _RUNNING_TESTS))
 PAYPAL_REQUIRE_ORDER_BINDING = os.environ.get(
     'PAYPAL_REQUIRE_ORDER_BINDING', '').strip().lower() in ('1', 'true', 'yes')
+# Payment-attempt protocol (Order/payments.py, begin/attach_paypal_order).
+#  * PAYPAL_REQUIRE_ATTEMPT_PROTOCOL: when true, create_pending refuses requests that do not
+#    declare paypal_checkout_version=2 (409 checkout_update_required), so a cached old frontend
+#    bundle cannot obtain another payable order. Turn on once the new frontend is live.
+#  * PAYPAL_ATTEMPT_ALERT_MINUTES: an attempt with no PayPal id older than this is flagged for
+#    investigation by reconcile_paypal_orders (it stays protected regardless).
+#  * PAYPAL_ATTEMPT_ESCALATE_HOURS: an unresolved attempt older than this is escalated to staff.
+# There is deliberately NO switch that makes an active attempt cancellable.
+PAYPAL_REQUIRE_ATTEMPT_PROTOCOL = os.environ.get(
+    'PAYPAL_REQUIRE_ATTEMPT_PROTOCOL', '').strip().lower() in ('1', 'true', 'yes')
+PAYPAL_ATTEMPT_ALERT_MINUTES = int(os.environ.get('PAYPAL_ATTEMPT_ALERT_MINUTES', '30'))
+PAYPAL_ATTEMPT_ESCALATE_HOURS = int(os.environ.get('PAYPAL_ATTEMPT_ESCALATE_HOURS', '24'))
 
 # Staff alert addresses (comma separated). django.core.mail.mail_admins sends
 # "captured PayPal payment needs review" here (Order/payments.py). Empty = only

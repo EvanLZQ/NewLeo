@@ -13,28 +13,37 @@ from Order.tests import _address_fields, _frame
 User = get_user_model()
 
 
-def paypal_order(value, capture_id='CAP-1'):
+def paypal_order(value, capture_id='CAP-1', number=None):
+    """A COMPLETED PayPal order; ``number`` is the order number a v2 checkout
+    always carries (custom_id / invoice_id binding)."""
+    unit = {'amount': {'value': value, 'currency_code': 'USD'}, 'payments': {'captures': [{
+        'id': capture_id, 'status': 'COMPLETED',
+        'amount': {'value': value, 'currency_code': 'USD'},
+    }]}}
+    if number:
+        unit.update(custom_id=number, invoice_id=number)
     return {
         'status': 'COMPLETED',
         'payer': {'email_address': 'payer@example.com'},
-        'purchase_units': [{'payments': {'captures': [{
-            'id': capture_id, 'status': 'COMPLETED',
-            'amount': {'value': value, 'currency_code': 'USD'},
-        }]}}],
+        'purchase_units': [unit],
     }
 
 
-def paypal_for_total(total):
+def paypal_for_total(total, numbers=None):
     """side_effect for a patched Order.payments._fetch_paypal_order that is safe
-    to share between threads (mock.patch itself is process-global)."""
-    return lambda pid, *a, **k: paypal_order('%.2f' % total, 'CAP-' + str(pid))
+    to share between threads (mock.patch itself is process-global).
+    ``numbers`` maps a PayPal id to the order number it is bound to."""
+    numbers = numbers or {}
+    return lambda pid, *a, **k: paypal_order(
+        '%.2f' % total, 'CAP-' + str(pid), numbers.get(pid))
 
 
 def pay(order, tag=None):
     """Settle `order` as the PayPal webhook / confirm endpoints do."""
     tag = tag or ('PP-%s' % order.pk)
     with mock.patch('Order.payments._fetch_paypal_order',
-                    return_value=paypal_order('%.2f' % order.total_amount, 'CAP-' + tag)):
+                    return_value=paypal_order('%.2f' % order.total_amount, 'CAP-' + tag,
+                                              order.order_number)):
         res = payments.settle_order_payment(
             {'pk': order.pk}, tag, source='test')
     order.refresh_from_db()
@@ -73,6 +82,7 @@ class CheckoutMixin:
             'shipping_method': 'Priority Shipping',
             'country': 'United States',
             'email': '',
+            'paypal_checkout_version': 2,
         }
         if code:
             body['coupon_code'] = code
@@ -93,6 +103,7 @@ class CheckoutMixin:
             'address_data': _address_fields(),
             'shipping_method': 'Priority Shipping',
             'country': 'United States',
+            'paypal_checkout_version': 2,
         }
         if code:
             body['coupon_code'] = code

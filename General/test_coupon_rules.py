@@ -202,7 +202,7 @@ class CheckoutRuleTests(CheckoutMixin, TestCase):
         ca = Address.objects.create(customer=self.user, **_address_fields(
             country='Canada', province_state='Ontario (ON)', city='Toronto', post_code='M5V 2T6'))
         sets = [self.user_set(self.user, 20)]
-        res = self.client.post('/api/order/create_pending', {
+        res = self.client.post('/api/order/create_pending', {'paypal_checkout_version': 2, 
             'complete_set_ids': [sets[0].id], 'address_id': ca.id,
             'shipping_method': 'Priority Shipping', 'country': 'Canada', 'email': '',
             'coupon_code': 'CAPS'}, format='json')
