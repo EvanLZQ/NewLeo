@@ -902,6 +902,8 @@ CHOICES: dict = {
     # General.ContentCard.placement
     "General.ContentCard.placement": {
         "listing_banner":  "列表页横幅",
+        "listing_banner_sunglasses": "列表页横幅 - 太阳镜",
+        "listing_banner_clipon":     "列表页横幅 - 夹片",
         "listing_grid":    "列表页网格卡片",
         "mega_menu_promo": "大菜单推广",
         "homepage_banner": "首页横幅",

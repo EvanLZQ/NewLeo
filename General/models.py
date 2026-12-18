@@ -256,6 +256,8 @@ class PageImage(models.Model):
 class ContentCard(models.Model):
     PLACEMENT_CHOICES = [
         ('listing_banner',  'Listing Banner'),
+        ('listing_banner_sunglasses', 'Listing Banner - Sunglasses'),
+        ('listing_banner_clipon',     'Listing Banner - Clip-On'),
         ('listing_grid',    'Listing Grid Card'),
         ('mega_menu_promo', 'Mega Menu Promo'),
         ('homepage_banner', 'Homepage Banner'),
