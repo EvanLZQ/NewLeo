@@ -243,6 +243,19 @@ COLOR_SWATCH_INFO = {
 # ─────────────────────────────────────────────────────────────────────────
 # Coatings — universal, not scoped to Lens Type.
 # ─────────────────────────────────────────────────────────────────────────
+SHIELDCOAT_DESC = (
+    "Our all-in-one lens coating bundle: premium anti-reflective treatment to cut "
+    "distracting glare, built-in UV protection, and a durable scratch-resistant top "
+    "coat for everyday wear.")
+ADDON_OVERLAY = {
+    "HYDROPHOBIC": dict(
+        addon_label="Water-Resistant Coating", addon_price=D("4.95"),
+        addon_description="Sheds rain and moisture for clearer vision and easier everyday lens wiping."),
+    "OLEOPHOBIC": dict(
+        addon_label="Oil-Resistant Coating", addon_price=D("9.95"),
+        addon_description="Fights fingerprints, skin oils and dust, and also sheds water and rain. "
+                          "Includes water resistance."),
+}
 COATINGS = [
     # code, label, price, is_included, exclusive_group, is_recommended
     ("ANTI_SCRATCH", "Anti-scratch",
@@ -263,12 +276,19 @@ COATINGS = [
     ("BLUE_LIGHT_FILTERING", "Blue Light Filtering",
      "Filters some of the blue light from phone and computer screens.",
      D("9.95"), False, "", False),
+    ("SHIELDCOAT", "ShieldCoat Protection Package", SHIELDCOAT_DESC,
+     D("9.95"), False, "", False),
+    # Legacy v1 values (unchanged); the v2 add-on name / text / price is in ADDON_OVERLAY.
     ("OLEOPHOBIC", "Oleophobic",
-     "Repels oil and fingerprints — smudges wipe off more easily.",
+     "Repels oil and fingerprints \u2014 smudges wipe off more easily.",
      D("4.95"), False, "OLEO_HYDRO", False),
     ("HYDROPHOBIC", "Hydrophobic",
-     "Repels water, fingerprints, and oil — includes Oleophobic's benefit.",
+     "Repels water, fingerprints, and oil \u2014 includes Oleophobic's benefit.",
      D("9.95"), False, "OLEO_HYDRO", False),
+    ("ANTIFOG_CLOTH", "Anti-Fog Lens Cloth",
+     "A reusable dry-wipe cloth that helps keep lenses clear during temperature "
+     "changes. An accessory, not a lens coating.",
+     D("7.95"), False, "", False),
 ]
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -495,6 +515,8 @@ class Command(BaseCommand):
                 code=code,
                 defaults=dict(label=label, description=desc, price=price,
                               is_included=is_included, exclusive_group=group,
+                              kind="accessory" if code == "ANTIFOG_CLOTH" else "coating",
+                              **ADDON_OVERLAY.get(code, {}),
                               is_recommended=is_recommended, sort_order=sort_idx * 10, is_active=True),
             )
 

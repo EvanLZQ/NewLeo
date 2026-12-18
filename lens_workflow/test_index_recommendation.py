@@ -633,15 +633,13 @@ class BlueLightCoatingTests(TestCase):
         LensIndexOption.objects.create(
             lens_type=self.lens_type, tier="Basic", option_label="Basic - 1.50 Index",
             index_value=D("1.50"), price=D("4.95"), is_active=True)
-        LensCoating.objects.create(
-            code="ANTI_SCRATCH", label="Anti-scratch", price=D("0"),
-            is_included=True, is_active=True, sort_order=10)
-        self.blue_coat = LensCoating.objects.create(
-            code="BLUE_LIGHT_FILTERING", label="Blue Light Filtering",
-            price=D("9.95"), is_included=False, is_active=True, sort_order=20)
-        LensCoating.objects.create(
-            code="OLEOPHOBIC", label="Oleophobic", price=D("4.95"),
-            is_included=False, is_active=True, sort_order=30)
+        # Migrations seed some of these rows: pin the legacy fixture values.
+        LensCoating.objects.update_or_create(code="ANTI_SCRATCH", defaults=dict(
+            label="Anti-scratch", price=D("0"), is_included=True, is_active=True, sort_order=10))
+        self.blue_coat, _ = LensCoating.objects.update_or_create(code="BLUE_LIGHT_FILTERING", defaults=dict(
+            label="Blue Light Filtering", price=D("9.95"), is_included=False, is_active=True, sort_order=20))
+        LensCoating.objects.update_or_create(code="OLEOPHOBIC", defaults=dict(
+            label="Oleophobic", price=D("4.95"), is_included=False, is_active=True, sort_order=30))
 
     def _next(self, step, selected, previous=None):
         path = [] if previous is None else previous.data["selection_path"]

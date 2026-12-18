@@ -17,6 +17,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from . import addons as A
 from . import config as C
 from . import engine as E
 from . import store
@@ -82,6 +83,78 @@ def _rx(data, cfg):
     return cat, od, os_
 
 
+def _pd_value(v):
+    """A PD in mm, or None when absent / not a positive number."""
+    if v in (None, ""):
+        return None
+    try:
+        d = Decimal(str(v))
+    except (InvalidOperation, ValueError):
+        return None
+    return d if d.is_finite() and 0 < d <= 200 else None   # bounded: no Decimal overflow later
+
+
+def _total_pd(data):
+    """Total PD from the optional `pd` (single PD as given, or the total) or
+    od.pd + os.pd (dual PD: only when both sides are valid; a lone side is no PD).
+    None when the request carries no PD. Never an error: a bad PD only
+    disables the optional PD bump."""
+    pd = _pd_value(data.get("pd"))
+    if pd is not None:
+        return pd
+    right = _pd_value((data.get("od") or {}).get("pd")) if isinstance(data.get("od"), dict) else None
+    left = _pd_value((data.get("os") or {}).get("pd")) if isinstance(data.get("os"), dict) else None
+    if right is not None and left is not None:
+        return right + left
+    return None
+
+
+def _product_id(v):
+    """A positive integer id, or None (booleans, fractions, <= 0, junk)."""
+    if isinstance(v, bool) or v in (None, ""):
+        return None
+    try:
+        d = Decimal(str(v).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    if not d.is_finite() or d != d.to_integral_value() or d <= 0 or d > 2**31 - 1:
+        return None
+    return int(d)
+
+
+def _sku(v):
+    """The frame SKU (the cart resolves the frame by it), or None."""
+    return v.strip() if isinstance(v, str) and 0 < len(v.strip()) <= 20 else None
+
+
+def _letter_size(data):
+    """Size label (letter_size) of the optional frame, or None when absent /
+    unknown / malformed / unlabelled. Resolved like the cart: the frame of `sku`
+    when it resolves, else `product_id` (ProductInfo id), else `model_number`
+    (as the storefront does). A value that finds nothing is skipped."""
+    from Product.models import ProductInfo, ProductInstance
+    pid, sku, model = _product_id(data.get("product_id")), _sku(data.get("sku")), data.get("model_number")
+    p = None
+    if sku:
+        frame = ProductInstance.objects.select_related("product").filter(sku=sku).first()
+        if frame is not None:
+            # An existing sku decides the frame, even with no linked product
+            # (unlabelled, like the cart): never fall back to product_id/model.
+            return frame.product.letter_size if frame.product_id else None
+    if p is None and pid is not None:
+        p = ProductInfo.objects.filter(pk=pid).first()
+    if p is None and model not in (None, "") and isinstance(model, (str, int)) and not isinstance(model, bool):
+        p = ProductInfo.objects.current(str(model))
+    return p.letter_size if p else None
+
+
+def _frame_ctx(data, cfg):
+    """FrameCtx for the PD bump; looked up only when the switch is on."""
+    if not E.pd_bump_cfg(cfg).get("enabled"):
+        return None
+    return E.FrameCtx(pd=_total_pd(data), letter_size=_letter_size(data))
+
+
 def _catalog():
     v = store.active_version()
     return (store.catalog_for(v), v) if v else (None, None)
@@ -105,6 +178,26 @@ def _add_union(cfg):
             "step": f"{ranges[0][2]:.2f}", "required_for": cfg["add_required_categories"]}
 
 
+def _addons_in(request, cfg, category):
+    """(codes, total Decimal) of the optional `addon_coatings` of a quote request."""
+    codes, rows = A.resolve_addons(request.data.get("addon_coatings"), cfg, category)
+    return codes, A.addon_total(rows)
+
+
+def _decorate(opt, total):
+    """Add addon_total / grand_total (sheet price + add-ons) to a priced option dict."""
+    opt["addon_total"] = f"{total:.2f}"
+    opt["grand_total"] = f"{Decimal(opt['price']) + total:.2f}"
+
+
+def _decorate_quote(out, codes, total):
+    out["addon_coatings"] = codes
+    out["addon_total"] = f"{total:.2f}"
+    for card in out.get("cards", []):
+        for o in [card["recommended"], *card["folded"], *card["options"]]:
+            _decorate(o, total)
+
+
 class ConfigView(APIView):
     permission_classes = [AllowAny]
     authentication_classes = []
@@ -112,7 +205,13 @@ class ConfigView(APIView):
     def get(self, request):
         cfg = C.get_config()
         cat, v = _catalog()
+        paid, included = A.addon_catalog(cfg)
         return Response({
+            "addon_coatings_enabled": bool(cfg.get("addon_coatings_enabled")),
+            "addon_coatings_readers": bool(cfg.get("addon_coatings_readers", True)),
+            "addon_coatings_non_rx": bool(cfg.get("addon_coatings_non_rx", True)),
+            "show_included_coatings": bool(cfg.get("show_included_coatings", True)),
+            "addon_coatings": paid, "included_coatings": included,
             "pricing_active": v is not None,
             "price_version": {"id": v.pk, "label": v.label} if v else None,
             "categories": cfg["categories"],
@@ -190,10 +289,12 @@ class QuoteView(APIView):
                               coating=s.get("coating") or "N")
             if _resolve_product_category(request.data) == "sunglasses" and sel.lens_type != "SUN":
                 return _err(REASON_SUNGLASSES_SUN_ONLY)
-            q = E.quote(catalog, cfg, cat, od, os_, sel)
+            q = E.quote(catalog, cfg, cat, od, os_, sel, ctx=_frame_ctx(request.data, cfg))
+            codes, total = _addons_in(request, cfg, cat)
         except (E.SelectionError, ValueError) as exc:
             return _err(str(exc))
         out = q.as_dict()
+        _decorate_quote(out, codes, total)
         out["price_version"] = v.pk
         return Response(out)
 
@@ -213,10 +314,17 @@ class ReaderQuoteView(APIView):
             opts = E.quote_reader(catalog, cfg, _num(request.data.get("power"), "power"))
         except E.SelectionError as exc:
             return _err(str(exc))
+        try:
+            codes, total = _addons_in(request, cfg, E.READERS)
+        except E.SelectionError as exc:
+            return _err(str(exc))
+        options = [{"coating": o["coating"], "label": o["label"], "price": str(o["price"]),
+                    "line": o["line"], "display_name": o["display_name"], "index": str(o["index"]),
+                    "charged_index": str(o["charged_index"]), "rationale": o["rationale"]}
+                   for o in opts]
+        for o in options:
+            _decorate(o, total)
         return Response({
             "price_version": v.pk, "power": str(E.Q(request.data.get("power"))),
-            "options": [{"coating": o["coating"], "label": o["label"], "price": str(o["price"]),
-                         "line": o["line"], "display_name": o["display_name"], "index": str(o["index"]),
-                         "charged_index": str(o["charged_index"]), "rationale": o["rationale"]}
-                        for o in opts],
+            "addon_coatings": codes, "addon_total": f"{total:.2f}", "options": options,
         })

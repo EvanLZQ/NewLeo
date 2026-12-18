@@ -16,6 +16,7 @@ from . import config as C
 from lens_workflow.display import display_index
 from . import engine as E
 from . import store
+from . import addons as A
 
 
 class LensUnavailable(Exception):
@@ -82,8 +83,17 @@ def _d(v):
     return Decimal(str(v)) if v not in (None, "") else Decimal("0")
 
 
-def selection_from_json(data):
-    """lens_selection JSON → (category, engine.Selection | None, extra). Raises E.SelectionError."""
+def selection_from_json(data, cfg=None):
+    """lens_selection JSON → (category, engine.Selection | None, extra). Raises E.SelectionError.
+    extra["addon_coatings"] is the canonical (catalog-ordered) add-on code list."""
+    cat, sel, extra = _selection_core(data)
+    raw = data.get("addon_coatings")
+    cfg = cfg or (C.get_config() if raw not in (None, [], ()) else None)
+    extra["addon_coatings"] = A.resolve_addons(raw, cfg, cat)[0] if cfg is not None else []
+    return cat, sel, extra
+
+
+def _selection_core(data):
     if not isinstance(data, dict):
         raise E.SelectionError("lens_selection must be an object")
     cat = data.get("category")
@@ -206,6 +216,22 @@ def _has_non_rx_shortcut_conflict(complete_set):
 _has_non_rx_sunglasses_conflict = _has_non_rx_shortcut_conflict
 
 
+def _frame_ctx(complete_set, cfg, rx, category):
+    """Same FrameCtx the quote API builds (total PD from the prescription,
+    size label of the frame); None when the PD bump is off."""
+    if category == E.NON_RX or not E.pd_bump_cfg(cfg).get("enabled"):
+        return None
+    pd = letter_size = None
+    if rx is not None:
+        r, l = _d(getattr(rx, "pd_r", None)), _d(getattr(rx, "pd_l", None))
+        if r > 0 and l > 0:
+            pd = r + l
+    product = getattr(getattr(complete_set, "frame", None), "product", None)
+    if product is not None:
+        letter_size = product.letter_size
+    return E.FrameCtx(pd=pd, letter_size=letter_size)
+
+
 def price(complete_set):
     """→ dict(lens_price, prism_price, items, snapshot fields). Raises LensUnavailable."""
     if _frozen(complete_set):
@@ -213,7 +239,9 @@ def price(complete_set):
         return {"lens_price": Decimal(snap["unit_price"]), "frozen": True, "snapshot": snap,
                 "items": snap.get("items") or []}
     try:
-        category, sel, extra = selection_from_json(complete_set.lens_selection)
+        cfg = C.get_config()
+        category, sel, extra = selection_from_json(complete_set.lens_selection, cfg)
+        addon_rows = A.resolve_addons(extra["addon_coatings"], cfg, category)[1]
     except (E.SelectionError, ValueError, TypeError) as exc:
         raise LensUnavailable(f"Invalid lens selection: {exc}")
 
@@ -266,7 +294,6 @@ def price(complete_set):
     if version is None:
         raise LensUnavailable(REASON_NO_TABLE)
     catalog = store.catalog_for(version)
-    cfg = C.get_config()
     rx = complete_set.prescription if complete_set.prescription_id else None
 
     if category == E.READERS:
@@ -295,7 +322,8 @@ def price(complete_set):
             od, os_ = eyes_from_prescription(rx)
         else:
             od, os_ = E.EyeRx(), E.EyeRx()
-        q = E.quote(catalog, cfg, category, od, os_, sel, coating_deltas=False)
+        q = E.quote(catalog, cfg, category, od, os_, sel, coating_deltas=False,
+                    ctx=_frame_ctx(complete_set, cfg, rx, category))
         if q.blocked_reason:
             raise LensUnavailable(q.blocked_reason)
         if extra.get("non_rx_clipon"):
@@ -334,8 +362,15 @@ def price(complete_set):
         pricing_rx = {k: v.as_dict() for k, v in q.eyes.items()}
         line_code = card.line
 
-    items = [{"component": "lens", "label": label, "price": float(unit), "tier": line_code,
+    base_unit = unit
+    if addon_rows:
+        addon_sum = A.addon_total(addon_rows)
+        unit = base_unit + addon_sum
+        snapshot.update({"base_unit_price": str(base_unit), "addon_total": str(addon_sum),
+                         "addon_coatings": A.addon_snapshot(addon_rows), "unit_price": str(unit)})
+    items = [{"component": "lens", "label": label, "price": float(base_unit), "tier": line_code,
               "lens_index": snapshot["index"], "free_upgrade": bool(snapshot.get("free_upgrade"))}]
+    items += A.addon_items(addon_rows)
     snapshot.update({"version_id": version.pk, "version_label": version.label,
                      "computed_at": timezone.now().isoformat(), "items": items})
     return {"lens_price": unit, "frozen": False, "snapshot": snapshot, "items": items,
