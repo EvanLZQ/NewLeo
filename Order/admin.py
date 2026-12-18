@@ -68,7 +68,7 @@ class CompleteSetAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
         if not obj.lens_selection:
             return '-'
         from lens_workflow.pricing_v2.labels import selection_labels
-        return selection_labels(obj.lens_selection)['summary']
+        return selection_labels(obj.lens_selection, snapshot=obj.price_snapshot)['summary']
 
 
 class CompleteSetInline(RoleFieldPermissionMixin, admin.TabularInline):
@@ -84,7 +84,7 @@ class CompleteSetInline(RoleFieldPermissionMixin, admin.TabularInline):
         if not obj.lens_selection:
             return '-'
         from lens_workflow.pricing_v2.labels import selection_labels
-        return selection_labels(obj.lens_selection)['summary']
+        return selection_labels(obj.lens_selection, snapshot=obj.price_snapshot)['summary']
     show_change_link = True
 
     @admin.display(description='处方上传件')

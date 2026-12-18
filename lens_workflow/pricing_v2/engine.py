@@ -366,6 +366,19 @@ RECOMMENDABLE = (C.LABEL_RECOMMENDED, C.LABEL_FREE_UPGRADE)
 _POSITIVE_LABELS = RECOMMENDABLE + (C.LABEL_RECOMMENDED_IF_UNAVAILABLE,)
 
 
+# The price file carries this sentence as the RECOMMENDED rationale of every
+# Premium row. Leon 2026-12-17 ("不写了"): Elite shows no such text, so it is
+# dropped from what the API returns (the stored sheet text is left as imported).
+_RETIRED_RATIONALES = {
+    "Conant® branded lenses feature premium hard multi-coating, strict quality checks "
+    "and more reliable optical performance for long-term use."}
+
+
+def public_rationale(text):
+    t = " ".join((text or "").split())
+    return "" if t in _RETIRED_RATIONALES else (text or "")
+
+
 def block_positive_rationale(block):
     """The block's own "why choose this index" text: that of its
     Recommended / Free-Upgrade row (the sheet gives each index one), or ""
@@ -423,11 +436,29 @@ def eye_options(blocks, eye, cfg, force_custom=False):
     return out
 
 
-def eye_recommendation(blocks, opts, eye):
+def _transmission_rank(cfg, delivered):
+    order = [Q(x) for x in (cfg or C.DEFAULTS).get("transmission_order") or C.DEFAULTS["transmission_order"]]
+    d = Q(delivered)
+    return order.index(d) if d in order else len(order)
+
+
+def recommendation_key(cfg, opt):
+    """Sort key of a RECOMMENDABLE option (smaller wins). "transmission":
+    light transmission of the index DELIVERED (1.50 > 1.60 > 1.56 > 1.67 >
+    1.74), then the cheaper, then the lower index. "price": cheaper, then
+    lower index (the earlier rule)."""
+    if (cfg or {}).get("recommendation_strategy", "transmission") == "price":
+        return (opt.price, opt.index)
+    return (_transmission_rank(cfg, opt.delivered), opt.price, opt.index)
+
+
+def eye_recommendation(blocks, opts, eye, cfg=None):
     """(index, how) for one eye (R4); how = "table" | "fallback"; None when
     this line cannot make a lens for the eye.
 
-    R4.1 cheapest Recommended / Free-upgrade option whose range holds m.
+    R4.1 among the Recommended / Free-upgrade options whose range holds m,
+    the one with the best light transmission (config recommendation_strategy;
+    "price" = the cheapest). Available-only indexes are never candidates.
     R4.2 none: start at the lowest index with a Recommended row whose range
     holds m — or, when m falls in no Recommended range, the lowest index
     whose Recommended range starts above m ("next tier") — and go UP to the
@@ -435,9 +466,9 @@ def eye_recommendation(blocks, opts, eye):
     28, 32). m above every Recommended range → this line has no lens."""
     if not opts:
         return None
-    good = [(o.price, o.index) for o in opts.values() if o.label in RECOMMENDABLE]
+    good = [o for o in opts.values() if o.label in RECOMMENDABLE]
     if good:
-        return min(good)[1], "table"
+        return min(good, key=lambda o: recommendation_key(cfg, o)).index, "table"
     rec_rows = (C.LABEL_RECOMMENDED, C.LABEL_FREE_UPGRADE, C.LABEL_RECOMMENDED_IF_UNAVAILABLE)
     start = min((i for i, b in blocks.items()
                  if any(r.covers(eye.m) and r.label in rec_rows for r in b.rows)), default=None)
@@ -471,7 +502,7 @@ class CardOption:
         return {"index": str(self.index), "price": str(self.price), "material": self.material,
                 "recommended": self.recommended, "free_upgrade": self.free_upgrade,
                 "charged_index": str(self.charged_index), "label": self.label,
-                "rationale": self.rationale, "custom_price": self.custom,
+                "rationale": public_rationale(self.rationale), "custom_price": self.custom,
                 "coating_deltas": {k: str(v) for k, v in self.coating_deltas.items()},
                 "blocks": self.blocks,
                 "eye_prices": {k: str(v) for k, v in self.eye_prices.items()}}
@@ -486,6 +517,7 @@ class Card:
     options: list           # [CardOption]: recommended first, then folded (ascending index)
     fallback: str = ""      # "" / "fallback" (R4.2) / "up" / "down" (pair could not share the index)
     priced: dict = field(default_factory=dict)   # delivered index → CardOption, every index both eyes can buy
+    pd_bumped: bool = False  # recommendation moved one index up (large frame + narrow PD)
 
     @property
     def recommended(self):
@@ -502,11 +534,14 @@ class Card:
         return next((o for o in self.options if o.index == index), None) or self.priced.get(index)
 
     def as_dict(self):
-        return {"line": self.line, "display_name": self.display_name, "description": self.description,
-                "recommended_index": str(self.recommended_index), "fallback": self.fallback or None,
-                "recommended": self.recommended.as_dict(),
-                "folded": [o.as_dict() for o in self.folded],
-                "options": [o.as_dict() for o in self.options]}
+        d = {"line": self.line, "display_name": self.display_name, "description": self.description,
+             "recommended_index": str(self.recommended_index), "fallback": self.fallback or None,
+             "recommended": self.recommended.as_dict(),
+             "folded": [o.as_dict() for o in self.folded],
+             "options": [o.as_dict() for o in self.options]}
+        if self.pd_bumped:
+            d["pd_bumped"] = True       # absent unless the switch moved the index
+        return d
 
 
 def _material(catalog, block, delivered):
@@ -542,11 +577,47 @@ def _per_eye(catalog, cfg, line, eyes, sel):
     for name, eye in eyes.items():
         blocks = product_blocks(catalog, cfg, line, eye.rx_type, sel)
         opts = eye_options(blocks, eye, cfg, force_custom=force)
-        out[name] = (blocks, opts, eye_recommendation(blocks, opts, eye))
+        out[name] = (blocks, opts, eye_recommendation(blocks, opts, eye, cfg))
     return out
 
 
-def _card_for_line(catalog, cfg, line, eyes, sel):
+@dataclass
+class FrameCtx:
+    """Optional facts about the order for the PD bump (never needed to quote)."""
+    pd: Decimal = None            # total PD: single PD as given, dual PD = pd_r + pd_l
+    letter_size: str = None       # frame size label (ProductInfo.letter_size); None/blank = no label
+
+
+def pd_bump_cfg(cfg):
+    return {**C.DEFAULTS["pd_bump"], **((cfg or {}).get("pd_bump") or {})}
+
+
+def pd_bump_applies(cfg, category, ctx):
+    """Large frame + narrow PD (Leon 2026-12-17). Frame labelled L: bump when
+    total PD <= max_pd_mm; M/S/XS/XL: never; no label (or unknown frame): PD
+    alone. No PD, or a switch that is off: never."""
+    b = pd_bump_cfg(cfg)
+    if not b.get("enabled") or ctx is None or category not in (b.get("categories") or []):
+        return False
+    if ctx.pd is None:
+        return False
+    label = (ctx.letter_size or "").strip().upper()
+    if label and label != "L":
+        return False
+    return ctx.pd <= Decimal(str(b["max_pd_mm"]))
+
+
+def _bump_target(cfg, target, common):
+    """The next index up in size order if both eyes can have it on this line,
+    else the target (1.74 and unlisted indexes stay)."""
+    order = [Q(x) for x in pd_bump_cfg(cfg)["index_order"]]
+    if target not in order or order.index(target) + 1 >= len(order):
+        return target
+    nxt = order[order.index(target) + 1]
+    return nxt if nxt in common else target
+
+
+def _card_for_line(catalog, cfg, line, eyes, sel, category=None, ctx=None):
     per_eye = _per_eye(catalog, cfg, line.code, eyes, sel)
     if any(v[2] is None for v in per_eye.values()):
         return None
@@ -566,8 +637,15 @@ def _card_for_line(catalog, cfg, line, eyes, sel):
         up = [i for i in common if i > target]
         down = [i for i in common if i < target]
         target, fallback = (up[0], "up") if up else (down[-1], "down")
+    bumped = False
+    if pd_bump_applies(cfg, category, ctx):
+        new = _bump_target(cfg, target, common)
+        bumped, target = new != target, new
 
     rec = _pair_option(catalog, target, o_od, o_os, True, C.LABEL_RECOMMENDED)
+    if bumped:
+        rec.rationale = (PD_BUMP_RATIONALE if (ctx.letter_size or "").strip().upper() == "L"
+                         else PD_BUMP_RATIONALE_PD_ONLY)
     priced = {}
     for i in common:
         opt = rec if i == target else _pair_option(catalog, i, o_od, o_os, False, "")
@@ -577,7 +655,7 @@ def _card_for_line(catalog, cfg, line, eyes, sel):
     # eye (Available, or a Recommended row that lost on price).
     folded = []
     for i in common:
-        if line.code not in (cfg.get("folded_lines") or []):
+        if line.code != "economic" or line.code not in (cfg.get("folded_lines") or []):
             break                     # R6 / deck slides 14-18: other indexes are Value Lens only
         if i == target or not (o_od[i].label or o_os[i].label):
             continue
@@ -588,7 +666,8 @@ def _card_for_line(catalog, cfg, line, eyes, sel):
             continue
         folded.append(opt)
     return Card(line=line.code, display_name=line.display_name, description=line.description,
-                recommended_index=rec.index, options=[rec] + folded, fallback=fallback, priced=priced)
+                recommended_index=rec.index, options=[rec] + folded, fallback=fallback, priced=priced,
+                pd_bumped=bumped)
 
 
 def _add_coating_deltas(catalog, cfg, line, eyes, sel, card):
@@ -641,8 +720,13 @@ def over_max_cyl(cfg, od, os_):
     return abs(Q(od.cyl or 0)) > lim or abs(Q(os_.cyl or 0)) > lim
 
 
-def quote(catalog, cfg, category, od, os_, sel, coating_deltas=True):
-    """Cards (one per line that can make this pair), R4-R7."""
+PD_BUMP_RATIONALE = "A thinner index is suggested for a large frame with a narrow PD."
+PD_BUMP_RATIONALE_PD_ONLY = "A thinner index is suggested for a narrow PD."   # unlabelled / unknown frame
+
+
+def quote(catalog, cfg, category, od, os_, sel, coating_deltas=True, ctx=None):
+    """Cards (one per line that can make this pair), R4-R7. `ctx` (FrameCtx)
+    is optional; without it the result is the same as before the PD bump."""
     if category not in (SV, BIFOCAL, PROGRESSIVE, NON_RX):
         raise SelectionError("use quote_reader for READERS")
     validate_selection(sel)
@@ -652,7 +736,7 @@ def quote(catalog, cfg, category, od, os_, sel, coating_deltas=True):
         q.blocked_reason = REASON_MAX_CYL.format(max_cyl=cfg.get("max_cyl", "6.00"))
         return q
     for line in catalog.lines:
-        card = _card_for_line(catalog, cfg, line, eyes, sel)
+        card = _card_for_line(catalog, cfg, line, eyes, sel, category, ctx)
         if card is not None:
             if coating_deltas:
                 _add_coating_deltas(catalog, cfg, line.code, eyes, sel, card)
@@ -682,13 +766,13 @@ def quote_reader(catalog, cfg, power):
             sel = Selection(lens_type=cfg.get("reader_lens_type", "CLEAR"), coating=coat["code"])
             blocks = product_blocks(catalog, cfg, line.code, eye.rx_type, sel)
             opts = eye_options(blocks, eye, cfg)
-            rec = eye_recommendation(blocks, opts, eye)
+            rec = eye_recommendation(blocks, opts, eye, cfg)
             if rec is None:
                 continue
             o = opts[rec[0]]
             out.append({"coating": coat["code"], "label": coat["label"], "line": line.code,
                         "display_name": line.display_name, "price": o.price, "index": o.delivered,
-                        "charged_index": o.index, "rationale": recommended_rationale(o),
+                        "charged_index": o.index, "rationale": public_rationale(recommended_rationale(o)),
                         "block": o.block.ref()})
     return out
 

@@ -5,7 +5,21 @@ from . import config as C
 from lens_workflow.display import display_index
 
 
-def selection_labels(sel, cfg=None):
+def _addon_rows(sel, snapshot, cfg):
+    """[(label, kind)] of the chosen add-ons: the snapshot's names when given
+    (a paid order keeps what was bought), else the live catalog (safe fallback
+    to the code for a retired row)."""
+    if snapshot is not None and snapshot.get("addon_coatings") is not None:
+        return [(a["label"], a.get("kind", "coating")) for a in snapshot["addon_coatings"]]
+    codes = [c for c in (sel.get("addon_coatings") or []) if isinstance(c, str)]
+    if not codes:
+        return []
+    from lens_workflow.models import LensCoating
+    rows = {r.code: r for r in LensCoating.objects.filter(code__in=codes)}
+    return [(rows[c].v2_label, rows[c].kind) if c in rows else (c, "coating") for c in dict.fromkeys(codes)]
+
+
+def selection_labels(sel, cfg=None, snapshot=None):
     cfg = cfg or C.get_config()
     cats = {c["code"]: c for c in cfg["categories"]}
     cat = cats.get(sel.get("category"), {})
@@ -13,7 +27,7 @@ def selection_labels(sel, cfg=None):
         "lens_type": cat.get("label", sel.get("category")),
         "is_prescription_required": bool(cat.get("rx_required", True)),
         "function_path": None, "tint_type": None, "color_option": None,
-        "index_option": None, "reader_strength": None, "coatings": [],
+        "index_option": None, "reader_strength": None, "coatings": [], "accessories": [],
     }
     bits = [out["lens_type"]]
     if sel.get("category") == "READERS":
@@ -48,5 +62,8 @@ def selection_labels(sel, cfg=None):
             ln = LensLine.objects.filter(code=line).first()
             out["index_option"] = f"{ln.display_name if ln else line} · Index {display_index(sel.get('index'))}"
             bits.append(out["index_option"])
+    for label, kind in _addon_rows(sel, snapshot, cfg):
+        (out["accessories"] if kind == "accessory" else out["coatings"]).append(label)
+        bits.append(label)
     out["summary"] = " / ".join(str(b) for b in bits if b)
     return out

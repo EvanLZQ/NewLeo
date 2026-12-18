@@ -542,8 +542,8 @@ class LensSheetCheckoutTests(TestCase):
 
     def test_blue_light_is_inside_the_cell_and_oleophobic_is_not(self):
         _import_clear_sheet()
-        oleo = LensCoating.objects.create(
-            code='OLEOPHOBIC', label='Oleophobic', price=Decimal('4.95'))
+        oleo = LensCoating.objects.get(code='OLEOPHOBIC')
+        self.assertEqual(oleo.price, Decimal('4.95'))
         complete_set = self._set(function_path=self.blue)
         complete_set.coatings.add(oleo)
         complete_set.refresh_from_db()

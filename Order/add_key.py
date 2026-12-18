@@ -41,7 +41,8 @@ def _canon_selection(sel):
         cat, s, extra = selection_from_json(sel)
         body = {'category': cat,
                 'sel': None if s is None else {k: str(v) for k, v in vars(s).items()},
-                'extra': {k: str(v) for k, v in extra.items()}}
+                'extra': {k: str(v) for k, v in extra.items()
+                          if not (k == 'addon_coatings' and not v)}}
     except Exception:
         body = sel
     return json.loads(json.dumps(body, sort_keys=True, default=str))
