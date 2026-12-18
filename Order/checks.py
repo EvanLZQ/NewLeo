@@ -1,4 +1,5 @@
-"""Deployment checks for PayPal configuration (``manage.py check --deploy``)."""
+"""Configuration checks: PayPal deployment checks (``manage.py check --deploy``) and the
+Oceanpayment fail-closed check (every ``manage.py check`` / start-up)."""
 from django.conf import settings
 from django.core.checks import Error, Warning, Tags, register
 
@@ -33,4 +34,22 @@ def paypal_deploy_checks(app_configs, **kwargs):
             hint='Set ADMIN_ALERT_EMAILS to monitored staff addresses; PayPal webhooks that '
                  'cannot be reported to staff are answered 503 and redelivered.',
             id='order.E003'))
+    return problems
+
+
+@register(Tags.security)
+def oceanpayment_checks(app_configs, **kwargs):
+    """With OCEANPAYMENT_ENABLED=true every required setting must be present and valid; the
+    server then refuses to start (Error) instead of half-working. Values are never printed."""
+    from .oceanpayment import config
+    if not config.enabled():
+        return []
+    problems = [Error(text, id='order.E010',
+                      hint='Set the OCEANPAYMENT_* environment variables, or set '
+                           'OCEANPAYMENT_ENABLED=false.')
+                for text in config.config_problems()]
+    if not getattr(settings, 'ADMINS', None):
+        problems.append(Warning(
+            'ADMIN_ALERT_EMAILS is empty: nobody is told about card payments that need review.',
+            id='order.W010'))
     return problems

@@ -100,3 +100,14 @@ class PaypalAttemptThrottle(ClientRateThrottle):
 class GuardedPaypalAttemptThrottle(SkipOnAccountMismatch, PaypalAttemptThrottle):
     """Signed-in variant: a stale tab's request is answered 409 account_changed by the view's guard
     without being charged to the signed-in account's quota (same pattern as GuardedCreatePendingThrottle)."""
+
+
+class OceanAttemptThrottle(ClientRateThrottle):
+    """Oceanpayment prepare / status (customer-facing; the notice and back callbacks are not throttled)."""
+    scope = 'ocean_attempt'
+    per_user = True
+
+
+class GuardedOceanAttemptThrottle(SkipOnAccountMismatch, OceanAttemptThrottle):
+    """A stale tab's request is answered 409 account_changed by the view's guard without being
+    charged to the signed-in account's quota (same pattern as GuardedPaypalAttemptThrottle)."""
