@@ -167,10 +167,10 @@ class PendingOrderTests(TestCase):
 
     def test_account_checkout_refused_and_previous_pending_order_survives(self):
         a, b = self._pair('FA-OK'), self._pair('FA-B')
-        first = self.c.post('/api/order/create_pending', self._body([a]), format='json')
+        first = self.c.post('/api/order/create_pending', {**self._body([a]), 'paypal_checkout_version': 2}, format='json')
         self.assertEqual(first.status_code, 201, first.content)
         sell_state('FA-B', stock=0)
-        res = self.c.post('/api/order/create_pending', self._body([b]), format='json')
+        res = self.c.post('/api/order/create_pending', {**self._body([b]), 'paypal_checkout_version': 2}, format='json')
         self.assertEqual(res.status_code, 409)
         self.assertEqual(res.data['code'], 'frame_unavailable')
         self.assertEqual(res.data['items'][0]['id'], b)
@@ -186,7 +186,8 @@ class PendingOrderTests(TestCase):
         for pid in (a, b):
             g.post('/api/order/guest_cart', {'action': 'add', 'complete_set_id': pid}, format='json')
         body = {'email': 'g@example.com', 'address_data': _address_fields(),
-                'shipping_method': 'Priority Shipping', 'country': 'United States'}
+                'shipping_method': 'Priority Shipping', 'country': 'United States',
+                'paypal_checkout_version': 2}
         first = g.post('/api/order/create_pending_guest', dict(body, complete_set_ids=[a]), format='json')
         self.assertEqual(first.status_code, 201, first.content)
         sell_state('FA-B', online=False)
@@ -200,7 +201,7 @@ class PendingOrderTests(TestCase):
     def test_payment_confirmation_is_not_blocked_but_logged(self):
         from Order import views
         a = self._pair('FA-OK')
-        order_id = self.c.post('/api/order/create_pending', self._body([a]), format='json').data['order_id']
+        order_id = self.c.post('/api/order/create_pending', {**self._body([a]), 'paypal_checkout_version': 2}, format='json').data['order_id']
         sell_state('FA-OK', online=False)
         with self.assertLogs('elw.errors', level='ERROR') as logs:
             views._log_blocked_frames_after_payment(OrderInfo.objects.get(pk=order_id))

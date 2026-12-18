@@ -394,7 +394,9 @@ class ConcurrentSubscribeTests(TransactionTestCase):
                 connection.close()
 
         with mock.patch('Order.payments._fetch_paypal_order',
-                        side_effect=paypal_for_total(orders[0].total_amount)):
+                        side_effect=paypal_for_total(
+                            orders[0].total_amount,
+                            {'PP-%d' % o.pk: o.order_number for o in orders})):
             ts = [threading.Thread(target=work, args=(o,)) for o in orders]
             [t.start() for t in ts]
             [t.join(60) for t in ts]

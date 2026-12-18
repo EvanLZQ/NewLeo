@@ -41,7 +41,7 @@ class GuestInFlightTests(TestCase):
         return cs
 
     def pending(self, *ids):
-        return self.client.post('/api/order/create_pending_guest', {
+        return self.client.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
             'complete_set_ids': list(ids), 'email': 'g@example.com',
             'address_data': _address_fields(), 'shipping_method': 'Priority Shipping',
             'country': 'United States'}, format='json')
@@ -125,7 +125,7 @@ class CartReadNeverCancelsTests(_Base):
         cs = guest.post('/api/order/createcompleteset', {
             'frame': {'sku': frame.sku}, 'sub_total': '1.00'}, format='json').data['id']
         guest.post('/api/order/guest_cart', {'action': 'add', 'complete_set_id': cs}, format='json')
-        res = guest.post('/api/order/create_pending_guest', {
+        res = guest.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
             'complete_set_ids': [cs], 'email': 'g@example.com',
             'address_data': _address_fields(), 'shipping_method': 'Priority Shipping',
             'country': 'United States'}, format='json')
@@ -133,17 +133,12 @@ class CartReadNeverCancelsTests(_Base):
         guest.post('/api/order/guest_cart', {'action': 'get'}, format='json')
         self.assertEqual(CompleteSet.objects.get(pk=cs).order_id, res.data['order_id'])
 
-    def test_cancel_orders_treats_a_paypal_id_attached_after_the_decision_as_held(self):
+    def test_cancel_orders_judges_the_protection_under_the_row_lock(self):
+        # The decision is taken from the locked row itself, so a PayPal id that
+        # was attached just before the lock is always seen (no stale judgement).
         cs, order = self.hold()
-        real = order_views.payments.payment_in_flight
-
-        def attach_then_judge(o):
-            out = real(o)      # judged "not in flight" ...
-            OrderInfo.objects.filter(pk=o.pk).update(paypal_order_id='PP-LATE')   # ... then it changes
-            return out
-
-        with mock.patch.object(order_views.payments, 'payment_in_flight', attach_then_judge):
-            held = order_views._cancel_orders(OrderInfo.objects.filter(pk=order.pk))
+        OrderInfo.objects.filter(pk=order.pk).update(paypal_order_id='PP-LATE')
+        held = order_views._cancel_orders(OrderInfo.objects.filter(pk=order.pk))
         self.assertEqual(held, [order.pk])
         self.assertEqual(CompleteSet.objects.get(pk=cs.pk).order_id, order.pk)
         order.refresh_from_db()
@@ -255,7 +250,7 @@ def _order_row(customer, number, **kw):
     base = dict(customer=customer, email='x@example.com', order_number=number,
                 order_status='PROCESSING', payment_status='UNPAID', payment_type='paypal',
                 sub_total=1, shipping_cost=0, total_amount=1, refound_status='',
-                refound_amount=0, comment='')
+                refound_amount=0, comment='', paypal_checkout_version=2)
     base.update(kw)
     return OrderInfo.objects.create(**base)
 
@@ -294,15 +289,10 @@ class CleanupOwnershipTests(_Base):
         guest_order = _order_row(None, 'ELW-R4-FLIP')
         CompleteSet.objects.filter(pk=cs.pk).update(order=guest_order)
         acct = User.objects.create_user(username='flip@example.com', password='pw')
-        real = order_views.payments.payment_in_flight
-
-        def flip_then_judge(order):
-            OrderInfo.objects.filter(pk=order.pk).update(customer=acct)   # createFromGuest wins the race
-            return real(order)
-
-        with mock.patch.object(order_views.payments, 'payment_in_flight', side_effect=flip_then_judge):
-            held = order_views._cancel_orders(
-                OrderInfo.objects.filter(pk=guest_order.pk), allowed_customers={None})
+        # createFromGuest wins the race: the owner is judged under the row lock.
+        OrderInfo.objects.filter(pk=guest_order.pk).update(customer=acct)
+        held = order_views._cancel_orders(
+            OrderInfo.objects.filter(pk=guest_order.pk), allowed_customers={None})
         self.assertEqual(held, [guest_order.pk])
         guest_order.refresh_from_db()
         self.assertNotEqual(guest_order.order_status, 'CANCELED')

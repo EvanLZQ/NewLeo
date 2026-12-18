@@ -23,16 +23,23 @@ class Address(models.Model):
         return f"{self.full_name}, {self.address}, {self.city}"
 
     def save(self, *args, **kwargs):
-        with transaction.atomic():
-            # Check if this is the only address for the customer
-            if Address.objects.filter(customer=self.customer).count() == 0:
-                # This is the only address, so set it as default
-                self.default_address = True
-            elif self.default_address:
-                # If this is not the only address but is being set as default,
-                # unset the default for other addresses
-                Address.objects.filter(customer=self.customer, default_address=True).exclude(
-                    id=self.id).update(default_address=False)
+        # Default-address bookkeeping belongs to the address BOOK only. An
+        # unowned row (customer=None: a guest / order snapshot) is never a
+        # default and never touches another unowned row's flag (it used to
+        # count and rewrite every unowned address).
+        if self.customer_id is None:
+            self.default_address = False
+        else:
+            with transaction.atomic():
+                # Check if this is the only address for the customer
+                if Address.objects.filter(customer=self.customer).count() == 0:
+                    # This is the only address, so set it as default
+                    self.default_address = True
+                elif self.default_address:
+                    # If this is not the only address but is being set as default,
+                    # unset the default for other addresses
+                    Address.objects.filter(customer=self.customer, default_address=True).exclude(
+                        id=self.id).update(default_address=False)
 
         super(Address, self).save(*args, **kwargs)
 

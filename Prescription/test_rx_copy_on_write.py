@@ -39,7 +39,7 @@ class CopyOnWriteTests(TestCase):
         return cs
 
     def pending(self, cs):
-        return self.client.post('/api/order/create_pending', {
+        return self.client.post('/api/order/create_pending', {'paypal_checkout_version': 2, 
             'complete_set_ids': [cs.id], 'address_id': self.address.id,
             'shipping_method': 'Priority Shipping', 'country': 'United States'}, format='json')
 
@@ -120,8 +120,7 @@ class CopyOnWriteTests(TestCase):
     def test_edit_is_refused_while_a_payment_may_be_in_flight(self):
         cs = self.item()
         res = self.pending(cs)
-        self.client.post('/api/order/attach_paypal_order', {
-            'order_id': res.data['order_id'], 'paypal_order_id': 'PP-RX-1'}, format='json')
+        OrderInfo.objects.filter(pk=res.data['order_id']).update(paypal_order_id='PP-RX-1')
         with mock.patch(FETCH, return_value={'status': 'COMPLETED'}):
             out = self.patch(self.rx, sphere_r='-3.00')
         self.assertEqual(out.status_code, 409)
@@ -137,7 +136,7 @@ class CopyOnWriteTests(TestCase):
             'frame': {'sku': frame.sku}, 'sub_total': '1.00', 'prescription': {'id': rx.id}},
             format='json').data['id']
         guest.post('/api/order/guest_cart', {'action': 'add', 'complete_set_id': cs}, format='json')
-        res = guest.post('/api/order/create_pending_guest', {
+        res = guest.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
             'complete_set_ids': [cs], 'email': 'g@example.com', 'address_data': _address_fields(),
             'shipping_method': 'Priority Shipping', 'country': 'United States'}, format='json')
         with mock.patch(FETCH, return_value=paypal_order(

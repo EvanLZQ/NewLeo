@@ -202,7 +202,30 @@ class FAQAdmin(admin.ModelAdmin):
     search_fields = ('title', 'content')
 
 
-admin.site.register(Address)
+class AddressAdmin(admin.ModelAdmin):
+    """Address-book rows are editable; UNOWNED rows (customer empty) are the
+    frozen ship-to snapshots of orders and are read-only here (and cannot be
+    deleted while an order uses them). A genuine shipping correction is done
+    deliberately on the order, not by rewriting history through this page."""
+    list_display = ('full_name', 'address', 'city', 'country', 'customer')
+    search_fields = ('full_name', 'address', 'post_code')
+    list_filter = ()
+
+    def get_readonly_fields(self, request, obj=None):
+        names = [f.name for f in self.model._meta.fields]
+        if obj is not None and obj.customer_id is None:
+            return names
+        return ()
+
+    def has_delete_permission(self, request, obj=None):
+        if obj is not None and obj.customer_id is None:
+            from Order.models import OrderInfo
+            if OrderInfo.objects.filter(address=obj).exists():
+                return False
+        return super().has_delete_permission(request, obj)
+
+
+admin.site.register(Address, AddressAdmin)
 admin.site.register(Coupon, CouponAdmin)
 admin.site.register(CouponRedemption, CouponRedemptionAdmin)
 admin.site.register(WelcomeCouponSettings, WelcomeCouponSettingsAdmin)
