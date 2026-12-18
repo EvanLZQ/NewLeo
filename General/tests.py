@@ -190,6 +190,31 @@ class ContentCardAPITest(TestCase):
         self.assertEqual(len(res.json()), 1)
         self.assertEqual(res.json()[0]['title'], 'Banner')
 
+    def test_category_banner_placements_are_isolated_from_shared_banner(self):
+        # Sunglasses / clip-on have their own placements; the shared BOGO
+        # listing_banner must never leak into them (and vice versa).
+        self._make_card(placement='listing_banner', title='Shared')
+        self._make_card(placement='listing_banner_sunglasses', title='Sun')
+        self._make_card(placement='listing_banner_clipon', title='Clip')
+        url = '/api/general/content_cards?placement='
+        self.assertEqual([c['title'] for c in self.client.get(url + 'listing_banner').json()], ['Shared'])
+        self.assertEqual([c['title'] for c in self.client.get(url + 'listing_banner_sunglasses').json()], ['Sun'])
+        self.assertEqual([c['title'] for c in self.client.get(url + 'listing_banner_clipon').json()], ['Clip'])
+
+    def test_category_banner_unset_returns_empty_not_shared(self):
+        self._make_card(placement='listing_banner', title='Shared')
+        for p in ('listing_banner_sunglasses', 'listing_banner_clipon'):
+            self.assertEqual(self.client.get('/api/general/content_cards?placement=' + p).json(), [])
+
+    def test_category_banner_placements_are_admin_choices(self):
+        from General.models import ContentCard
+        keys = [k for k, _ in ContentCard.PLACEMENT_CHOICES]
+        self.assertIn('listing_banner_sunglasses', keys)
+        self.assertIn('listing_banner_clipon', keys)
+        self.assertIn('listing_banner', keys)
+        card = self._make_card(placement='listing_banner_clipon')
+        card.full_clean()  # valid choice (image blank check aside, placement ok)
+
     def test_unknown_placement_returns_empty_list(self):
         self._make_card(placement='listing_banner')
         res = self.client.get('/api/general/content_cards?placement=does_not_exist')
