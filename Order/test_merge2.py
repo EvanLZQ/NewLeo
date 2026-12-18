@@ -54,7 +54,7 @@ class RecoveredGuestOrderReleaseTests(TestCase):
         order = OrderInfo.objects.get(pk=self.oid)
         self.assertEqual(order.order_status, 'CANCELED')
         self.assertIsNone(CompleteSet.objects.get(pk=self.pid).order_id)
-        again = self.acct.post('/api/order/create_pending', {
+        again = self.acct.post('/api/order/create_pending', {'paypal_checkout_version': 2, 
             **BODY, 'complete_set_ids': [self.pid]}, format='json')
         self.assertEqual(again.status_code, 201, again.content)
 
@@ -75,7 +75,7 @@ class RecoveredGuestOrderReleaseTests(TestCase):
         self.assertEqual(CompleteSet.objects.get(pk=pid2).order_id, oid2)
 
     def test_payment_in_flight_still_blocks_the_release(self):
-        with mock.patch.object(order_views.payments, 'payment_in_flight', return_value=True):
+        with mock.patch.object(order_views.payments, 'cancellation_block_reason', return_value='ATTACHED'):
             res = self.acct.delete(f'/api/order/cancel_pending/{self.oid}')
         self.assertEqual((res.status_code, res.data['code']), (409, 'payment_in_progress'))
         self.assertEqual(CompleteSet.objects.get(pk=self.pid).order_id, self.oid)

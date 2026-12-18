@@ -220,7 +220,7 @@ class CheckoutRecheckTests(TestCase):
                 'address_data': {'full_name': 'G', 'phone': '5551234567', 'address': '1 Main', 'city': 'X',
                                  'province_state': 'NY', 'country': 'United States', 'post_code': '10001'}}
         with mock.patch.object(views.CompleteSet.objects, 'select_for_update', side_effect=claim_then_lock):
-            res = c.post('/api/order/create_pending_guest', body, format='json')
+            res = c.post('/api/order/create_pending_guest', {**body, 'paypal_checkout_version': 2}, format='json')
         self.assertEqual(res.status_code, 403, res.content)
 
 

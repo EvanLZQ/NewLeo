@@ -101,8 +101,8 @@ class CheckoutThrottleTests(_Throttled):
         self.assertEqual(res.status_code, 201)
         # Burn the whole create_pending budget, then confirm: must still work.
         for _ in range(70):
-            self.client.post('/api/order/create_pending', {'complete_set_ids': 'x'}, format='json')
-        # (attach/confirm carry no throttle class)
+            self.client.post('/api/order/create_pending', {'paypal_checkout_version': 2, 'complete_set_ids': 'x'}, format='json')
+        # (confirm carries no throttle class; begin/attach have their own generous bucket)
         for _ in range(40):
             self.client.post('/api/order/attach_paypal_order', {}, format='json')
         done = self.confirm(res)
@@ -110,30 +110,40 @@ class CheckoutThrottleTests(_Throttled):
 
     def test_confirm_endpoints_have_no_throttle_class(self):
         from Order import views
-        for name in ('confirmPayment', 'confirmPaymentGuest', 'attachPaypalOrder',
-                     'attachPaypalOrderGuest', 'cancelPendingOrder'):
+        for name in ('confirmPayment', 'confirmPaymentGuest', 'cancelPendingOrder'):
             view = getattr(views, name)
             self.assertEqual(getattr(view.cls, 'throttle_classes', []) and
                              [c for c in view.cls.throttle_classes
                               if c.__module__ == 'Leoptique.throttles'], [], name)
 
+    def test_paypal_attempt_endpoints_have_their_own_generous_bucket(self):
+        from Order import views
+        for name in ('beginPaypalAttempt', 'beginPaypalAttemptGuest', 'attachPaypalOrder',
+                     'attachPaypalOrderGuest', 'paypalAttemptStatus', 'paypalAttemptStatusGuest'):
+            classes = [c for c in getattr(views, name).cls.throttle_classes
+                       if c.__module__ == 'Leoptique.throttles']
+            self.assertEqual([c.scope for c in classes], ['paypal_attempt'], name)
+        from django.conf import settings
+        rate = settings.REST_FRAMEWORK['DEFAULT_THROTTLE_RATES']['paypal_attempt']
+        self.assertGreaterEqual(int(rate.split('/')[0]), 100)
+
     def test_guest_create_pending_is_limited_per_ip(self):
         guest = APIClient()
-        codes = [guest.post('/api/order/create_pending_guest', {}, format='json').status_code
+        codes = [guest.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, }, format='json').status_code
                  for _ in range(61)]
         self.assertEqual(codes[60], 429)
 
     def test_different_ips_have_separate_buckets_and_the_last_hop_wins(self):
         guest = APIClient()
         for _ in range(60):
-            guest.post('/api/order/create_pending_guest', {}, format='json',
+            guest.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, }, format='json',
                        HTTP_X_FORWARDED_FOR='9.9.9.9, 1.1.1.1')
         # A spoofed first hop does not reset the bucket...
-        res = guest.post('/api/order/create_pending_guest', {}, format='json',
+        res = guest.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, }, format='json',
                          HTTP_X_FORWARDED_FOR='5.5.5.5, 1.1.1.1')
         self.assertEqual(res.status_code, 429)
         # ...another real client is unaffected.
-        res = guest.post('/api/order/create_pending_guest', {}, format='json',
+        res = guest.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, }, format='json',
                          HTTP_X_FORWARDED_FOR='2.2.2.2')
         self.assertEqual(res.status_code, 400)
 
@@ -180,14 +190,14 @@ class MalformedInputTests(_Throttled):
             {**good, 'shipping_method': ['a']},
         ]
         for body in variants:
-            res = guest.post('/api/order/create_pending_guest', body, format='json')
+            res = guest.post('/api/order/create_pending_guest', {**body, 'paypal_checkout_version': 2}, format='json')
             self.assertEqual(res.status_code, 400, (body, res.content))
 
     def test_signed_in_create_pending_odd_shapes(self):
         for body in ({'complete_set_ids': 'abc'}, {'complete_set_ids': [None]},
                      {'complete_set_ids': [1], 'shipping_method': ['x']},
                      {'complete_set_ids': [1], 'coupon_code': {'a': 1}}):
-            res = self.client.post('/api/order/create_pending', body, format='json')
+            res = self.client.post('/api/order/create_pending', {**body, 'paypal_checkout_version': 2}, format='json')
             self.assertEqual(res.status_code, 400, (body, res.content))
 
     def test_guest_cart_junk_ids_are_ignored(self):
@@ -287,10 +297,10 @@ class BlacklistOrderTests(_Throttled):
         guest = APIClient()
         body = {'complete_set_ids': [1], 'email': 'BUYER@example.com',
                 'address_data': _address_fields(), 'shipping_method': 'Priority Shipping'}
-        res = guest.post('/api/order/create_pending_guest', body, format='json')
+        res = guest.post('/api/order/create_pending_guest', {**body, 'paypal_checkout_version': 2}, format='json')
         self.assertEqual((res.status_code, res.data['code']), (403, 'account_blocked'))
         body['email'] = 'someone-else@example.com'
-        res = guest.post('/api/order/create_pending_guest', body, format='json')
+        res = guest.post('/api/order/create_pending_guest', {**body, 'paypal_checkout_version': 2}, format='json')
         self.assertNotEqual(res.data.get('code'), 'account_blocked')
 
 
@@ -375,23 +385,32 @@ class StalePendingOrderTests(_Throttled):
         return out.getvalue()
 
     def test_dry_run_changes_nothing(self):
-        _cs, order = self._stale()
-        with mock.patch(FETCH, return_value={'status': 'CREATED'}):
-            out = self._run()
+        _cs, order = self._stale(paypal_id='')     # never started paying
+        out = self._run()
         self.assertIn('WOULD-CANCEL', out)
         self.assertIn('DRY RUN', out)
         order.refresh_from_db()
         self.assertEqual(order.order_status, 'PROCESSING')
 
-    def test_apply_cancels_only_when_paypal_has_no_payment(self):
-        cs, order = self._stale()
-        with mock.patch(FETCH, return_value={'status': 'CREATED'}):
+    def test_apply_cancels_only_orders_that_never_started_paying(self):
+        cs = self.item()
+        cs2 = self.item()
+        order = OrderInfo.objects.get(pk=self.pending(cs).data['order_id'])
+        attached = OrderInfo.objects.get(pk=self.pending(cs2).data['order_id'])
+        OrderInfo.objects.filter(pk=attached.pk).update(paypal_order_id='PP-ATT')
+        OrderInfo.objects.filter(pk__in=[order.pk, attached.pk]).update(
+            created_at=timezone.now() - datetime.timedelta(minutes=120))
+        with mock.patch(FETCH) as fetch:
             out = self._run('--apply')
+        fetch.assert_not_called()          # policy is local: PayPal is never asked
         self.assertIn('CANCELED', out)
+        self.assertIn('KEPT-ATTACHED', out)
         order.refresh_from_db()
+        attached.refresh_from_db()
         cs.refresh_from_db()
         self.assertEqual((order.order_status, order.payment_status), ('CANCELED', 'UNPAID'))
         self.assertIsNone(cs.order_id)       # the pair is back in the cart
+        self.assertEqual(attached.order_status, 'PROCESSING')
 
     def test_captured_or_approved_orders_are_kept(self):
         for status in ('COMPLETED', 'APPROVED'):
@@ -421,24 +440,21 @@ class StalePendingOrderTests(_Throttled):
             o.refresh_from_db()
             self.assertEqual(o.order_status, 'PROCESSING')
 
-    def test_orders_without_a_paypal_id_need_an_explicit_flag(self):
+    def test_legacy_orders_without_a_paypal_id_are_never_cancelled_even_with_the_flag(self):
         cs, order = self._stale(paypal_id='')
+        OrderInfo.objects.filter(pk=order.pk).update(paypal_checkout_version=None)
         with mock.patch(FETCH) as fetch:
             out = self._run('--apply')
-            self.assertIn('UNVERIFIABLE', out)
+            self.assertIn('KEPT-LEGACY', out)
+            self._run('--apply', '--include-unverified')
             fetch.assert_not_called()
         order.refresh_from_db()
         self.assertEqual(order.order_status, 'PROCESSING')
-        with mock.patch(FETCH) as fetch:
-            self._run('--apply', '--include-unverified')
-        order.refresh_from_db()
-        self.assertEqual(order.order_status, 'CANCELED')
 
     def test_default_cutoff_is_30_minutes(self):
-        _cs, old = self._stale(minutes=31)
-        _cs2, young = self._stale(paypal_id='PP-Y', minutes=29)
-        with mock.patch(FETCH, return_value={'status': 'CREATED'}):
-            out = self._run('--apply')
+        _cs, old = self._stale(paypal_id='', minutes=31)
+        _cs2, young = self._stale(paypal_id='', minutes=29)
+        out = self._run('--apply')
         old.refresh_from_db()
         young.refresh_from_db()
         self.assertEqual(old.order_status, 'CANCELED')

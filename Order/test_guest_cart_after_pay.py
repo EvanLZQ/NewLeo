@@ -39,7 +39,7 @@ class GuestCartAfterPayTests(TestCase):
         return cs_id
 
     def pending(self, *ids):
-        res = self.client.post('/api/order/create_pending_guest', {
+        res = self.client.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
             'complete_set_ids': list(ids), 'email': 'g@example.com',
             'address_data': _address_fields(), 'shipping_method': 'Priority Shipping',
             'country': 'United States'}, format='json')

@@ -18,7 +18,7 @@ from Product.test_availability import make_frame
 
 User = get_user_model()
 PENDING = '/api/order/create_pending_guest'
-BODY = {'email': 'g@example.com', 'shipping_method': 'Priority Shipping', 'country': 'United States',
+BODY = {'paypal_checkout_version': 2, 'email': 'g@example.com', 'shipping_method': 'Priority Shipping', 'country': 'United States',
         'address_data': {'full_name': 'G', 'phone': '5551234567', 'address': '1 Main', 'city': 'X',
                          'province_state': 'NY', 'country': 'United States', 'post_code': '10001'}}
 
@@ -45,7 +45,7 @@ class PendingOrderOwnershipTests(TestCase):
             c.post(GUEST_CART, {'action': 'add', 'complete_set_id': self.pid}, format='json')
 
     def pending(self, c):
-        res = c.post(PENDING, {**BODY, 'complete_set_ids': [self.pid]}, format='json')
+        res = c.post(PENDING, {**BODY, 'complete_set_ids': [self.pid], 'paypal_checkout_version': 2}, format='json')
         self.assertEqual(res.status_code, 201, res.content)
         return res.data['order_id']
 
@@ -177,7 +177,7 @@ class ConcurrentPendingOrderAndSignInTests(TransactionTestCase):
             try:
                 with mock.patch.object(views, '_reprice_linked_sets', pause_after_attach):
                     out['pending'] = self.guest.post(
-                        PENDING, {**BODY, 'complete_set_ids': [self.pid]}, format='json')
+                        PENDING, {**BODY, 'complete_set_ids': [self.pid], 'paypal_checkout_version': 2}, format='json')
             finally:
                 connection.close()
 

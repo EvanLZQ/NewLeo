@@ -71,6 +71,20 @@ class OrderInfo(models.Model):
     # webhook, `manage.py reconcile_paypal_orders`). Untrusted until the
     # PayPal API confirms it is bound to this order (custom_id/invoice_id).
     paypal_order_id = models.CharField(max_length=100, blank=True, default='', db_index=True)
+    # Durable payment-attempt marker (PayPal hardening). Written, and committed,
+    # by begin_paypal_attempt BEFORE the browser asks PayPal to create an order,
+    # so "a PayPal order may exist for this checkout" is known locally even when
+    # the PayPal id never reaches us. An order with a marker, a PayPal id, a
+    # payment record or a review flag is never auto-cancelled (see
+    # Order.payments.cancellation_block_reason). The attempt id is an
+    # idempotency/concurrency token, NOT proof of ownership.
+    paypal_attempt_id = models.UUIDField(null=True, blank=True, editable=False)
+    paypal_attempt_started_at = models.DateTimeField(null=True, blank=True, editable=False)
+    # NULL = legacy / unclassified checkout (created before, or by a bundle that
+    # predates, the attempt protocol: protected from cancellation). 2 = created
+    # under the mandatory attempt protocol.
+    paypal_checkout_version = models.PositiveSmallIntegerField(
+        null=True, blank=True, editable=False)
     # Money was captured but the order cannot be shipped as-is (it was
     # cancelled, lost its items, or its total changed). Staff must resolve it
     # by hand: ship, or refund in PayPal. See Order/payments.py.

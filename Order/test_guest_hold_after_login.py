@@ -26,7 +26,7 @@ class GuestHoldAfterLoginTests(TestCase):
         self.cs = self.client.post('/api/order/createcompleteset', {
             'frame': {'sku': frame.sku}, 'sub_total': '1.00'}, format='json').data['id']
         self.client.post('/api/order/guest_cart', {'action': 'add', 'complete_set_id': self.cs}, format='json')
-        res = self.client.post('/api/order/create_pending_guest', {
+        res = self.client.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
             'complete_set_ids': [self.cs], 'email': 'g@example.com',
             'address_data': _address_fields(), 'shipping_method': 'Priority Shipping',
             'country': 'United States'}, format='json')

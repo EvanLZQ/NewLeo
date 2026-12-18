@@ -5,6 +5,9 @@ Where each rule is enforced
 * Order.views._resolve_coupon      -> check_coupon()      (before an order exists)
 * Order.views (create pending /
   validate_coupon)                 -> check_min_order()   (needs the cart items)
+* Order.payments.payable_state_problem
+                                   -> recheck_order_coupon() (again right before
+  PayPal opens: begin_paypal_attempt / attach_paypal_order)
 * Order.payments.settle_order_payment
                                    -> claim_for_paid_order() (the ONLY place a
   use is counted: inside the atomic block that marks the order PAID)
@@ -146,3 +149,24 @@ def claim_for_paid_order(order):
         coupon=coupon, order=order, email=email, customer=customer,
         discount_amount=order.discount or 0)
     return None
+
+
+def recheck_order_coupon(order, now=None):
+    """Re-run the coupon rules for an already-created pending ``order`` right
+    before PayPal is opened (the code may have expired, been switched off or
+    been used up since checkout began). Raises CouponRuleError; does nothing
+    when the order carries no coupon. NOT a reservation: two orders can both
+    pass this, so ``claim_for_paid_order`` stays the final authority and a
+    payment that loses that race is sent to staff review."""
+    from Order.models import CompleteSet
+    coupon = order.coupon_used
+    if coupon is None:
+        return
+    if not coupon.online:
+        raise _generic()
+    if coupon.valid_customer.exists():
+        customer = order.customer
+        if customer is None or not coupon.valid_customer.filter(pk=customer.pk).exists():
+            raise _generic()
+    check_coupon(coupon, order.customer, normalize_email(order.email), now)
+    check_min_order(coupon, CompleteSet.objects.filter(order=order))
