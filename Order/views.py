@@ -15,6 +15,7 @@ from rest_framework.decorators import api_view, authentication_classes, permissi
 from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.authentication import SessionAuthentication
 from rest_framework import status
+from Customer.account_guard import guard_expected_account
 
 from .models import *
 from .serializer import CompleteSetSerializer, OrderSerializer, CompleteSetObjectSerializer
@@ -28,7 +29,8 @@ from .service.order_service import (
 )
 from lens_workflow.pricing import LensNotOffered
 from Leoptique.throttles import (
-    CompleteSetCreateThrottle, CouponBurstThrottle, CouponDayThrottle, CreatePendingThrottle)
+    CompleteSetCreateThrottle, CouponBurstThrottle, CouponDayThrottle, CreatePendingThrottle,
+    GuardedCreatePendingThrottle)
 
 AUTH_CLASSES = [SessionAuthentication]
 
@@ -628,6 +630,7 @@ def getCompleteSet(request):
 @api_view(['DELETE'])
 @authentication_classes(AUTH_CLASSES)
 @permission_classes([AllowAny])
+@guard_expected_account
 def deleteCompleteSet(request, set_id):
     with transaction.atomic():
         # Locked and re-authorized (see updateCompleteSet).
@@ -781,6 +784,12 @@ def createCompleteSet(request):
             'detail': 'Authentication credentials were not provided.',
             'error': 'Your session has expired. Please sign in again.',
         }, status=status.HTTP_403_FORBIDDEN)
+    # P1-5: the page believes in another account than the one this session
+    # now belongs to. Nothing is written and the key is not consumed.
+    from Customer.account_guard import check_expected_account
+    refused = check_expected_account(request)
+    if refused is not None:
+        return refused
 
     serializer = CompleteSetSerializer(
         data=request.data, context={'request': request})
@@ -848,6 +857,7 @@ def getTargetCompleteSet(request, set_id):
 @api_view(['PATCH'])
 @authentication_classes(AUTH_CLASSES)
 @permission_classes([AllowAny])
+@guard_expected_account
 def updateCompleteSet(request, set_id):
     # Locked and re-authorized in one transaction: a claim by an account (which
     # locks the same row) cannot be undone by an edit that read the pair before
@@ -937,6 +947,7 @@ def getCompleteSetLoader(request, set_id):
 @authentication_classes(AUTH_CLASSES)
 @permission_classes([AllowAny])
 @throttle_classes([CouponBurstThrottle, CouponDayThrottle])
+@guard_expected_account
 def validateCoupon(request):
     """
     Real-time coupon-code check for the Checkout page's "Apply Coupon" box.
@@ -1007,7 +1018,8 @@ def validateCoupon(request):
 @api_view(['POST'])
 @authentication_classes(AUTH_CLASSES)
 @permission_classes([IsAuthenticated])
-@throttle_classes([CreatePendingThrottle])
+@throttle_classes([GuardedCreatePendingThrottle])
+@guard_expected_account
 def createPendingOrder(request):
     """
     Create a pending (UNPAID) OrderInfo from the items in the customer's cart.
@@ -1285,6 +1297,7 @@ def createPendingOrder(request):
 @api_view(['POST'])
 @authentication_classes(AUTH_CLASSES)
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def confirmPayment(request):
     """
     Record a completed PayPal payment and mark the order as PAID.
@@ -1328,6 +1341,7 @@ def confirmPayment(request):
 @api_view(['DELETE'])
 @authentication_classes(AUTH_CLASSES)
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def cancelPendingOrder(request, order_id):
     """
     Cancel a pending (UNPAID) order created by createPendingOrder.
@@ -1381,6 +1395,7 @@ def _attach_paypal_order(order_filter, paypal_order_id):
 @api_view(['POST'])
 @authentication_classes(AUTH_CLASSES)
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def attachPaypalOrder(request):
     """POST {order_id, paypal_order_id}: record the PayPal order for our order."""
     try:

@@ -17,6 +17,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 
+from Customer.account_guard import check_expected_account
 from Leoptique.client_ip import get_client_ip
 from Product.models import ProductInfo, ProductInstance, ProductReview
 
@@ -100,6 +101,10 @@ def product_review(request, model):
     if not request.user.is_authenticated:
         return Response({'error': 'Please sign in to write a review.', 'reason': elig.REASON_LOGIN_REQUIRED},
                         status=status.HTTP_401_UNAUTHORIZED)
+    # P1-5: the page's account is not the session's any more (another tab switched): write nothing.
+    refused = check_expected_account(request)
+    if refused is not None:
+        return refused
     product = _current_or_404(ProductInfo.objects, model)
     result = elig.check_account(request.user, product)
     if not result.eligible:

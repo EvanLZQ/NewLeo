@@ -277,6 +277,12 @@ def contact_us(request):
     from django.core.cache import cache
     from Customer.models import CustomerMessage
     from Leoptique.client_ip import get_client_ip
+    from Customer.account_guard import check_expected_account
+
+    # P1-5: refuse before the rate-limit counter and the write when another tab switched the account.
+    refused = check_expected_account(request)
+    if refused is not None:
+        return refused
 
     name = _text(request.data.get('name'))[:100]
     email = _text(request.data.get('email')).lower()

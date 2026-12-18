@@ -90,6 +90,7 @@ CORS_ALLOW_HEADERS = list(default_headers) + [
     "x-csrftoken",
     "x-csrftoken".upper(),
     "x-csrf-token",
+    "x-expected-account",
 ]
 
 SITE_ID = 1
