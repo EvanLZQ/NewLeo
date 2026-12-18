@@ -29,6 +29,50 @@ REASON_NO_TABLE = "Lens prices are being updated. Please try again in a few minu
 REASON_NEED_RX = "A prescription is required to price this lens"
 REASON_ADD = "ADD must be between +{lo} and +{hi} for {kind} lenses"
 REASON_GONE = "This lens option is no longer available for this prescription. Please choose your lenses again."
+REASON_SUNGLASSES_SUN_ONLY = (
+    "Only sun lenses (tinted, polarized, or mirrored) are available for sunglasses frames."
+)
+REASON_NON_RX_SUNGLASSES_ONLY = (
+    "Non-prescription ready-made sun lenses are only available for sunglasses frames."
+)
+REASON_NON_RX_SUNGLASSES_CONFLICT = (
+    "Non-prescription ready-made sunglasses cannot include a prescription, "
+    "prescription upload, prism, or additional lens options."
+)
+REASON_NON_RX_CLIPON_ONLY = (
+    "Non-prescription quick-buy clear lenses are only available for clip-on frames."
+)
+REASON_NON_RX_CLIPON_CONFLICT = (
+    "Non-prescription quick-buy clip-on frames cannot include a prescription, "
+    "prescription upload, prism, or additional lens options."
+)
+REASON_CLIPON_CLEAR_ONLY = (
+    "Non-prescription quick-buy clip-on frames only support clear lenses with standard coating."
+)
+REASON_FRAME_UNAVAILABLE = "This frame is currently unavailable or out of stock."
+
+_NON_RX_SUNGLASSES_ALLOWED_KEYS = frozenset({
+    "category", "lens_type", "non_rx_sunglasses",
+    "tint", "color", "depth", "coating", "line", "index", "power",
+})
+_NON_RX_SUNGLASSES_FORBIDDEN_CONFIG_KEYS = (
+    "tint", "color", "depth", "line", "index", "power",
+)
+_NON_RX_CLIPON_ALLOWED_KEYS = frozenset({
+    "category", "lens_type", "non_rx_clipon",
+    "tint", "color", "depth", "coating", "line", "index", "power",
+})
+_NON_RX_CLIPON_FORBIDDEN_CONFIG_KEYS = (
+    "tint", "color", "depth", "line", "index", "power",
+)
+
+
+def _product_category_of(complete_set):
+    """Return the frame's ProductInfo.category, defaulting missing/unknown to 'optical'."""
+    frame = getattr(complete_set, "frame", None)
+    product = getattr(frame, "product", None) if frame is not None else None
+    raw = (getattr(product, "category", None) or "").strip().lower()
+    return raw if raw in ("optical", "sunglasses", "clipon") else "optical"
 
 
 def is_v2(complete_set):
@@ -55,6 +99,38 @@ def _selection_core(data):
     cat = data.get("category")
     if cat not in E.CATEGORIES:
         raise E.SelectionError(f"category must be one of {', '.join(E.CATEGORIES)}")
+    non_rx_flag = data.get("non_rx_sunglasses")
+    if non_rx_flag is not None and not isinstance(non_rx_flag, bool):
+        raise E.SelectionError("non_rx_sunglasses must be a boolean")
+    non_rx_clipon_flag = data.get("non_rx_clipon")
+    if non_rx_clipon_flag is not None and not isinstance(non_rx_clipon_flag, bool):
+        raise E.SelectionError("non_rx_clipon must be a boolean")
+    if non_rx_flag is True:
+        if cat != E.NON_RX:
+            raise E.SelectionError(REASON_NON_RX_SUNGLASSES_CONFLICT)
+        lens_type = data.get("lens_type")
+        if lens_type not in (None, "", "SUN"):
+            raise E.SelectionError(REASON_SUNGLASSES_SUN_ONLY)
+        if set(data.keys()) - _NON_RX_SUNGLASSES_ALLOWED_KEYS:
+            raise E.SelectionError(REASON_NON_RX_SUNGLASSES_CONFLICT)
+        if any(data.get(k) not in (None, "") for k in _NON_RX_SUNGLASSES_FORBIDDEN_CONFIG_KEYS):
+            raise E.SelectionError(REASON_NON_RX_SUNGLASSES_CONFLICT)
+        if data.get("coating") not in (None, "", "N"):
+            raise E.SelectionError(REASON_NON_RX_SUNGLASSES_CONFLICT)
+        return cat, None, {"non_rx_sunglasses": True}
+    if non_rx_clipon_flag is True:
+        if cat != E.NON_RX:
+            raise E.SelectionError(REASON_NON_RX_CLIPON_CONFLICT)
+        lens_type = data.get("lens_type")
+        if lens_type not in (None, "", "CLEAR"):
+            raise E.SelectionError(REASON_CLIPON_CLEAR_ONLY)
+        if set(data.keys()) - _NON_RX_CLIPON_ALLOWED_KEYS:
+            raise E.SelectionError(REASON_NON_RX_CLIPON_CONFLICT)
+        if any(data.get(k) not in (None, "") for k in _NON_RX_CLIPON_FORBIDDEN_CONFIG_KEYS):
+            raise E.SelectionError(REASON_NON_RX_CLIPON_CONFLICT)
+        if data.get("coating") not in (None, "", "N"):
+            raise E.SelectionError(REASON_NON_RX_CLIPON_CONFLICT)
+        return cat, E.Selection(lens_type="CLEAR", coating="N"), {"non_rx_clipon": True}
     if cat == E.READERS:
         if data.get("power") in (None, ""):
             raise E.SelectionError("power is required for READERS")
@@ -103,6 +179,43 @@ def _frozen(complete_set):
                 and complete_set.price_snapshot)
 
 
+def _has_non_rx_shortcut_conflict(complete_set):
+    """True when a CompleteSet carries Rx, upload, prism, or legacy lens config
+    incompatible with non-Rx direct-buy shortcuts (sunglasses or clip-on)."""
+    from lens_workflow.pricing import _has_prism_row
+
+    if (
+        getattr(complete_set, "prescription_id", None) is not None
+        or getattr(complete_set, "prescription", None) is not None
+    ):
+        return True
+    if (
+        getattr(complete_set, "prescription_upload_id", None) is not None
+        or getattr(complete_set, "prescription_upload", None) is not None
+    ):
+        return True
+    if _has_prism_row(complete_set):
+        return True
+    if any(
+        getattr(complete_set, field, None) is not None
+        for field in (
+            "lens_type_id", "function_path_id", "tint_type_id",
+            "index_option_id", "color_option_id", "reader_strength_id",
+            "lens_type", "function_path", "tint_type",
+            "index_option", "color_option", "reader_strength",
+        )
+    ):
+        return True
+    if (getattr(complete_set, "density", None) or "").strip():
+        return True
+    if getattr(complete_set, "pk", None) and complete_set.coatings.exists():
+        return True
+    return False
+
+
+_has_non_rx_sunglasses_conflict = _has_non_rx_shortcut_conflict
+
+
 def _frame_ctx(complete_set, cfg, rx, category):
     """Same FrameCtx the quote API builds (total PD from the prescription,
     size label of the frame); None when the PD bump is off."""
@@ -131,6 +244,52 @@ def price(complete_set):
         addon_rows = A.resolve_addons(extra["addon_coatings"], cfg, category)[1]
     except (E.SelectionError, ValueError, TypeError) as exc:
         raise LensUnavailable(f"Invalid lens selection: {exc}")
+
+    product_category = _product_category_of(complete_set)
+    if extra.get("non_rx_sunglasses"):
+        if product_category != "sunglasses":
+            raise LensUnavailable(REASON_NON_RX_SUNGLASSES_ONLY)
+        if _has_non_rx_sunglasses_conflict(complete_set):
+            raise LensUnavailable(REASON_NON_RX_SUNGLASSES_CONFLICT)
+        frame = getattr(complete_set, "frame", None)
+        if frame is None or not getattr(frame, "online", False) or (getattr(frame, "stock", 0) or 0) <= 0:
+            raise LensUnavailable(REASON_FRAME_UNAVAILABLE)
+        version = store.active_version()
+        unit = Decimal("0.00")
+        label = "Non-prescription Sun Lenses"
+        items = [{"component": "lens", "label": label, "price": 0.0, "tier": "included",
+                  "lens_index": "", "free_upgrade": False}]
+        snapshot = {
+            "category": category,
+            "non_rx_sunglasses": True,
+            "line": "",
+            "index": "",
+            "charged_index": "",
+            "free_upgrade": False,
+            "unit_price": "0.00",
+            "blocks": [],
+            "selection": {"lens_type": "SUN", "tint": None, "color": None, "depth": None, "coating": "N"},
+            "version_id": version.pk if version else None,
+            "version_label": version.label if version else "",
+            "computed_at": timezone.now().isoformat(),
+            "items": items,
+        }
+        return {"lens_price": unit, "frozen": False, "snapshot": snapshot, "items": items,
+                "version": version, "line": "", "pricing_rx": {}}
+
+    if extra.get("non_rx_clipon"):
+        if product_category != "clipon":
+            raise LensUnavailable(REASON_NON_RX_CLIPON_ONLY)
+        if _has_non_rx_shortcut_conflict(complete_set):
+            raise LensUnavailable(REASON_NON_RX_CLIPON_CONFLICT)
+        frame = getattr(complete_set, "frame", None)
+        if frame is None or not getattr(frame, "online", False) or (getattr(frame, "stock", 0) or 0) <= 0:
+            raise LensUnavailable(REASON_FRAME_UNAVAILABLE)
+
+    if product_category == "sunglasses":
+        if category == E.READERS or (sel is not None and sel.lens_type != "SUN"):
+            raise LensUnavailable(REASON_SUNGLASSES_SUN_ONLY)
+
     version = store.active_version()
     if version is None:
         raise LensUnavailable(REASON_NO_TABLE)
@@ -167,10 +326,16 @@ def price(complete_set):
                     ctx=_frame_ctx(complete_set, cfg, rx, category))
         if q.blocked_reason:
             raise LensUnavailable(q.blocked_reason)
-        card = q.card(extra["line"])
-        opt = card.option(extra["index"]) if card else None
-        if opt is None:
-            raise LensUnavailable(REASON_GONE if q.cards else E.REASON_NO_RX)
+        if extra.get("non_rx_clipon"):
+            if not q.cards:
+                raise LensUnavailable(E.REASON_NO_RX)
+            card = q.cards[0]
+            opt = card.recommended
+        else:
+            card = q.card(extra["line"])
+            opt = card.option(extra["index"]) if card else None
+            if opt is None:
+                raise LensUnavailable(REASON_GONE if q.cards else E.REASON_NO_RX)
         unit = opt.price
         bits = [f"{card.display_name} · Index {opt.index}"]
         bits.append(cfg["lens_type_labels"].get(sel.lens_type, sel.lens_type))
@@ -192,6 +357,8 @@ def price(complete_set):
                     "recommended_index": str(card.recommended_index),
                     "selection": sel.as_dict(), "material": opt.material,
                     "custom_price": opt.custom}
+        if extra.get("non_rx_clipon"):
+            snapshot["non_rx_clipon"] = True
         pricing_rx = {k: v.as_dict() for k, v in q.eyes.items()}
         line_code = card.line
 

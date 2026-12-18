@@ -1,0 +1,644 @@
+{% extends "admin/base_site.html" %}
+{% load i18n %}
+
+{% block breadcrumbs %}
+<div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">{% trans 'Home' %}</a>
+    &rsaquo; <a href="{% url 'admin:Product_productinfo_changelist' %}">{{ opts.verbose_name_plural|capfirst }}</a>
+    &rsaquo; 旧网站链接导入
+</div>
+{% endblock %}
+
+{% block extrastyle %}{{ block.super }}
+<style>
+  .lg-box { border-radius:6px; padding:14px 18px; margin:16px 0; }
+  .lg-ok { background:#e8f5e9; border:1px solid #a5d6a7; }
+  .lg-bad { background:#ffebee; border:1px solid #ef9a9a; }
+  .lg-warn { background:#fff8e1; border:1px solid #ffe082; }
+  .lg-info { background:#f5f5f5; border:1px solid #ddd; }
+  .lg-card { border:1px solid #ccc; border-radius:6px; padding:16px; margin:18px 0; background:#fff; }
+  .lg-row { border:1px solid #e0e0e0; border-radius:6px; padding:12px; margin:12px 0; background:#fafafa; }
+  .lg-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(220px, 1fr)); gap:10px 14px; margin:10px 0; }
+  .lg-field label { display:block; font-weight:600; font-size:12px; margin-bottom:3px; color:#333; }
+  .lg-field input[type="text"], .lg-field input[type="number"], .lg-field select, .lg-field textarea {
+    width:100%; box-sizing:border-box; padding:5px 7px; font-size:12px;
+  }
+  .lg-old { font-size:11px; color:#666; margin-top:2px; }
+  .lg-thumbs { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0; }
+  .lg-thumb { border:1px solid #ddd; border-radius:4px; padding:4px; background:#F5F3F6; text-align:center; width:130px; font-size:11px; }
+  .lg-thumb img { max-width:120px; max-height:70px; display:block; margin:0 auto 4px; }
+  .lg-thumb-white img { mix-blend-mode:multiply; }
+  .lg-thumb-tryon { background:repeating-conic-gradient(#ddd 0% 25%,#fff 0% 50%) 0 0 / 12px 12px; }
+  .lg-badge { display:inline-block; padding:1px 6px; border-radius:10px; font-size:11px; font-weight:600; }
+  .lg-badge-white { background:#e8f5e9; color:#1b5e20; }
+  .lg-badge-grey { background:#eeeeee; color:#555; }
+  .lg-swatch-list { display:flex; flex-wrap:wrap; gap:6px; max-height:140px; overflow-y:auto; border:1px solid #ddd; padding:6px; background:#fff; border-radius:4px; }
+  .lg-swatch-opt { display:inline-flex; align-items:center; gap:4px; border:1px solid #ddd; border-radius:4px; padding:2px 6px; font-size:11px; cursor:pointer; }
+  .lg-swatch-opt img { width:20px; height:20px; object-fit:cover; border-radius:50%; }
+  .lg-table { width:100%; border-collapse:collapse; margin:10px 0; }
+  .lg-table th, .lg-table td { padding:5px 8px; border-bottom:1px solid #eee; font-size:12px; text-align:left; }
+  .lg-tags { display:flex; flex-wrap:wrap; gap:8px; }
+  .lg-tags label { font-weight:normal; display:inline-flex; align-items:center; gap:4px; font-size:12px; }
+</style>
+{% endblock %}
+
+{% block content %}
+<div id="content-main" style="max-width:1260px;">
+  <h1>{{ title }}</h1>
+
+  <div class="lg-box lg-info">
+    <ol style="margin:0; padding-left:20px; line-height:1.7;">
+      <li>每行粘贴一条旧站链接（支持完整 URL、<code>/sku/add?...</code> 或纯参数串，单次最多 50 条）。系统仅本地解析参数，不会访问旧站后台。</li>
+      <li>图片仅从白名单 <code>https://cdn.leoptique.com/uploads/</code> 下载；自动检测轮播图是否纯白底（<code>white_background</code>），试戴图必须含透明通道，列表图不导入。</li>
+      <li>支持全部三类商品（光学眼镜 / 太阳镜 / 夹片套镜）；新建商品一律默认<strong>下架（online=False）</strong>供审核；已有颜色默认<strong>跳过</strong>，可选<strong>只换图片</strong>或<strong>更新资料</strong>。</li>
+      <li>写入在一个事务内完成，记录为导入批次，支持在导入历史中回滚（含新建商品与图片替换）。</li>
+    </ol>
+  </div>
+
+  {% if errors %}
+  <div class="lg-box lg-bad">
+    <strong>有 {{ errors|length }} 个问题需要修正：</strong>
+    <ul style="margin:6px 0 0 18px;">
+      {% for e in errors %}<li>{{ e }}</li>{% endfor %}
+    </ul>
+  </div>
+  {% endif %}
+
+  {% if apply_result and applied_batch %}
+  <div class="lg-box lg-ok">
+    <strong>导入成功（批次 #{{ applied_batch.pk }}）</strong>
+    <p style="margin:6px 0;">
+      新建型号：<strong>{{ apply_result.summary.models_create }}</strong>，
+      更新型号：<strong>{{ apply_result.summary.models_update }}</strong>，
+      新建颜色 SKU：<strong>{{ apply_result.summary.skus_create }}</strong>，
+      只换图片：<strong>{{ apply_result.summary.skus_replace_images }}</strong>，
+      更新颜色：<strong>{{ apply_result.summary.skus_update }}</strong>，
+      轮播图：<strong>{{ apply_result.summary.images_carousel }}</strong>，
+      试戴图：<strong>{{ apply_result.summary.images_tryon }}</strong>。
+    </p>
+    <p style="margin:6px 0 0;">
+      <a href="{% url 'admin:Product_productinfo_import_rollback' applied_batch.pk %}" class="button">回滚本批次…</a>
+      <a href="{% url 'admin:Product_productinfo_import_legacy' %}" class="button" style="margin-left:8px;">继续导入其他链接</a>
+    </p>
+  </div>
+
+  <table class="lg-table">
+    <tr><th>操作</th><th>型号</th><th>分类</th><th>SKU</th><th>颜色</th><th>状态</th><th>图片</th></tr>
+    {% for item in apply_result.items %}
+    <tr>
+      <td>{{ item.action }}</td>
+      <td><a href="{% url 'admin:Product_productinfo_change' item.product_id %}">{{ item.model_number }} {{ item.product_name }}</a></td>
+      <td>{{ item.category }}</td>
+      <td><a href="{% url 'admin:Product_productinstance_change' item.instance_id %}">{{ item.sku }}</a></td>
+      <td>{{ item.color_display_name }}</td>
+      <td>{% if item.online %}已上架{% else %}已下架（待审核）{% endif %}</td>
+      <td>轮播 {{ item.carousel_count }} 张{% if item.has_tryon %} + 试戴图{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% endif %}
+
+  {% if preview and token %}
+  <h2>第二步：确认字段映射并选择操作</h2>
+  <form method="post" id="legacy-apply-form">
+    {% csrf_token %}
+    <input type="hidden" name="step" value="apply">
+    <input type="hidden" name="token" value="{{ token }}">
+    <input type="hidden" name="payload_json" id="id_legacy_payload_json" value="">
+
+    {% for m in preview.models %}
+    <div class="lg-card" data-model-key="{{ m.model_key }}">
+      <h3 style="margin-top:0;">
+        型号组：{{ m.raw_sku_code }}
+        {% if m.existing_product_id %}
+          <span class="lg-badge" style="background:#e3f2fd;color:#0d47a1;">
+            已匹配新站型号 #{{ m.existing_product_id }}（{{ m.model_number }}{% if m.existing_product_name %} / {{ m.existing_product_name }}{% endif %}）
+          </span>
+        {% else %}
+          <span class="lg-badge lg-badge-white">新型号（将新建，默认下架）</span>
+        {% endif %}
+      </h3>
+
+      {% if m.model_field_warnings or m.warnings %}
+      <div class="lg-box lg-warn lg-model-warnings" data-model-key="{{ m.model_key }}" style="margin:8px 0; padding:8px 12px;{% if not m.requires_model_fields %} display:none;{% endif %}">
+        <strong>型号提示：</strong>
+        <ul style="margin:4px 0 0 18px;">
+          {% for w in m.model_field_warnings|default:m.warnings %}<li>{{ w }}</li>{% endfor %}
+        </ul>
+      </div>
+      {% endif %}
+
+      <div class="lg-box lg-info lg-model-optional-hint" data-model-key="{{ m.model_key }}" style="margin:8px 0; padding:6px 10px; font-size:12px;{% if m.requires_model_fields %} display:none;{% endif %}">
+        当前型号未选择“新建型号”或“更新资料”，供应商、鼻托等型号级字段不会被修改，无需填写。
+      </div>
+
+      <div class="lg-grid">
+        <div class="lg-field">
+          <label>新型号编号 model_number（≤20字）</label>
+          <input type="text" name="m_{{ m.model_key }}_model_number" value="{{ m.model_number }}" maxlength="20">
+          <div class="lg-old">旧 sku_code：{{ m.raw_sku_code }}</div>
+        </div>
+        <div class="lg-field">
+          <label>英文款名 name</label>
+          <input type="text" name="m_{{ m.model_key }}_name" value="{{ m.name }}" maxlength="100">
+          <div class="lg-old">{% if m.existing_product_id %}已有型号保留原款名{% else %}新型号默认保留旧名，可改{% endif %}</div>
+        </div>
+        <div class="lg-field">
+          <label>商品分类 category <span class="lg-req lg-model-req"{% if not m.requires_model_fields %} style="display:none;"{% endif %}>*</span></label>
+          <select name="m_{{ m.model_key }}_category">
+            <option value="">-- 请选择 --</option>
+            {% for val, label in category_choices %}
+            <option value="{{ val }}" {% if m.category == val %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+          <div class="lg-old">旧 c_id：{{ m.c_id_label }}</div>
+        </div>
+        <div class="lg-field">
+          <label>供应商 supplier <span class="lg-req lg-model-req"{% if not m.requires_model_fields %} style="display:none;"{% endif %}>*</span></label>
+          <select name="m_{{ m.model_key }}_supplier_id">
+            <option value="">-- 请选择新站供应商 --</option>
+            {% for s in suppliers %}
+            <option value="{{ s.pk }}" {% if m.supplier_id == s.pk|stringformat:"s" %}selected{% endif %}>{{ s.name }}</option>
+            {% endfor %}
+          </select>
+          <div class="lg-old">旧 p_id：{{ m.p_id_raw|default:"空" }}</div>
+        </div>
+        <div class="lg-field">
+          <label>销售价 USD price <span class="lg-req lg-model-req"{% if not m.requires_model_fields %} style="display:none;"{% endif %}>*</span></label>
+          <input type="text" name="m_{{ m.model_key }}_price" value="{{ m.price }}">
+          <div class="lg-old">旧 sku_sale_price：{{ m.price }}</div>
+        </div>
+        <div class="lg-field">
+          <label>成本价（币种未确认，可能是人民币）</label>
+          <input type="text" name="m_{{ m.model_key }}_rmb_price" value="{{ m.rmb_price }}">
+          <div class="lg-old">旧 original_price → rmb_price：{{ m.rmb_price }}</div>
+        </div>
+        <div class="lg-field">
+          <label>尺码 letter_size <span class="lg-req lg-model-req"{% if not m.requires_model_fields %} style="display:none;"{% endif %}>*</span></label>
+          <select name="m_{{ m.model_key }}_letter_size">
+            <option value="">-- 请选择 --</option>
+            {% for val, label in letter_size_choices %}
+            <option value="{{ val }}" {% if m.letter_size == val %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+          <div class="lg-old">旧 size：{{ m.letter_size_raw|default:"空" }}</div>
+        </div>
+        <div class="lg-field">
+          <label>性别 gender <span class="lg-req lg-model-req"{% if not m.requires_model_fields %} style="display:none;"{% endif %}>*</span></label>
+          <select name="m_{{ m.model_key }}_gender">
+            <option value="">-- 请选择 --</option>
+            {% for val, label in gender_choices %}
+            <option value="{{ val }}" {% if m.gender == val %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+          <div class="lg-old">旧 gender：{{ m.gender_raw }}</div>
+        </div>
+        <div class="lg-field">
+          <label>鼻托类型 nose_pad <span class="lg-req lg-model-req"{% if not m.requires_model_fields %} style="display:none;"{% endif %}>*</span></label>
+          <select name="m_{{ m.model_key }}_nose_pad">
+            <option value="">-- 请选择 --</option>
+            {% for val, label in nosepad_choices %}
+            <option value="{{ val }}" {% if m.nose_pad == val %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+          <div class="lg-old">旧 nosepad_type：{{ m.nose_pad_raw }}</div>
+        </div>
+        <div class="lg-field">
+          <label>框型 frame_style <span class="lg-req lg-model-req"{% if not m.requires_model_fields %} style="display:none;"{% endif %}>*</span></label>
+          <select name="m_{{ m.model_key }}_frame_style">
+            <option value="">-- 请选择 --</option>
+            {% for val, label in frame_style_choices %}
+            <option value="{{ val }}" {% if m.frame_style == val %}selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+          <div class="lg-old">旧 rim：{{ m.frame_style_raw|default:"空" }}</div>
+        </div>
+        <div class="lg-field">
+          <label>镜片宽 / 鼻梁 / 镜腿（mm）</label>
+          <div style="display:flex; gap:4px;">
+            <input type="number" name="m_{{ m.model_key }}_lens_width" value="{{ m.lens_width }}" title="lens_width">
+            <input type="number" name="m_{{ m.model_key }}_bridge" value="{{ m.bridge }}" title="bridge">
+            <input type="number" name="m_{{ m.model_key }}_temple_length" value="{{ m.temple_length }}" title="temple_length">
+          </div>
+          <div class="lg-old">string_size：{{ m.string_size|default:"自动生成" }}</div>
+        </div>
+        <div class="lg-field">
+          <label>镜框宽 / 镜片高 / 框重(g)</label>
+          <div style="display:flex; gap:4px;">
+            <input type="number" name="m_{{ m.model_key }}_frame_width" value="{{ m.frame_width }}" title="frame_width">
+            <input type="number" name="m_{{ m.model_key }}_lens_height" value="{{ m.lens_height }}" title="lens_height">
+            <input type="number" name="m_{{ m.model_key }}_frame_weight" value="{{ m.frame_weight }}" title="frame_weight">
+          </div>
+        </div>
+        <div class="lg-field">
+          <label>瞳距范围 PD（下限 - 上限）</label>
+          <div style="display:flex; gap:4px;">
+            <input type="number" name="m_{{ m.model_key }}_pd_lower_range" value="{{ m.pd_lower_range }}">
+            <input type="number" name="m_{{ m.model_key }}_pd_upper_range" value="{{ m.pd_upper_range }}">
+          </div>
+          <div class="lg-old">旧 pd_range：{{ m.pd_range_raw|default:"空" }}</div>
+        </div>
+        <div class="lg-field">
+          <label>适合脸宽（下限 - 上限，请确认）</label>
+          <div style="display:flex; gap:4px;">
+            <input type="number" name="m_{{ m.model_key }}_lower_wearable_width" value="{{ m.lower_wearable_width }}">
+            <input type="number" name="m_{{ m.model_key }}_upper_wearable_width" value="{{ m.upper_wearable_width }}">
+          </div>
+          <div class="lg-old">旧值：{{ m.wearable_raw }}</div>
+        </div>
+        <div class="lg-field">
+          <label>多焦点/双光 bifocal</label>
+          <input type="hidden" name="m_{{ m.model_key }}_bifocal_present" value="1">
+          <label style="font-weight:normal;">
+            <input type="checkbox" name="m_{{ m.model_key }}_bifocal" value="1" {% if m.bifocal %}checked{% endif %}> 支持多焦点/双光
+          </label>
+          <div class="lg-old">旧 featrue：{{ m.featrue_raw|default:"空" }}</div>
+        </div>
+      </div>
+
+      <input type="hidden" name="m_{{ m.model_key }}_tags_present" value="1">
+      <div class="lg-grid" style="grid-template-columns:1fr 1fr;">
+        <div class="lg-field">
+          <label>材质标签 Material（旧值：{{ m.material_raw|join:", "|default:"无" }}）</label>
+          <div class="lg-tags">
+            {% for t in material_tags %}
+            <label><input type="checkbox" name="m_{{ m.model_key }}_material_tags" value="{{ t.pk }}" {% if t.pk in m.material_tag_ids %}checked{% endif %}> {{ t.name }}</label>
+            {% endfor %}
+          </div>
+        </div>
+        <div class="lg-field">
+          <label>形状标签 Shape（旧值：{{ m.shape_raw|join:", "|default:"无" }}）</label>
+          <div class="lg-tags">
+            {% for t in shape_tags %}
+            <label><input type="checkbox" name="m_{{ m.model_key }}_shape_tags" value="{{ t.pk }}" {% if t.pk in m.shape_tag_ids %}checked{% endif %}> {{ t.name }}</label>
+            {% endfor %}
+          </div>
+        </div>
+      </div>
+
+      <div class="lg-field" style="margin-top:8px;">
+        <label>英文描述 description（sku_desc 优先，空时用 sku_introduction）</label>
+        <textarea name="m_{{ m.model_key }}_description" rows="3">{{ m.description }}</textarea>
+      </div>
+
+      <h4 style="margin:14px 0 6px;">颜色 / SKU（{{ m.rows|length }} 条链接）</h4>
+      {% for r in m.rows %}
+      <div class="lg-row" data-model-key="{{ m.model_key }}" data-row-key="{{ r.row_key }}">
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px;">
+          <div>
+            <strong>第 {{ r.line_no }} 行：{{ r.sku_name }}</strong>
+            {% if r.sku_original_color %}<span style="color:#666; font-size:12px;">（原厂色号：{{ r.sku_original_color }}）</span>{% endif %}
+            {% if r.matched_sku %}
+              <span class="lg-badge" style="background:#fff3e0; color:#e65100;">
+                已匹配已有颜色：{{ r.matched_sku }}（{{ r.matched_color_display }}，{% if r.matched_online %}在线{% else %}下架{% endif %}）
+              </span>
+            {% endif %}
+          </div>
+          <div>
+            <label style="font-weight:600; font-size:12px;">本行操作：</label>
+            <select name="r_{{ r.row_key }}_action" class="lg-action-select" data-model-key="{{ m.model_key }}" data-row-key="{{ r.row_key }}" style="font-size:12px; padding:4px;">
+              {% if m.existing_product_id %}
+                <option value="skip" {% if r.action == "skip" %}selected{% endif %}>跳过（不修改）</option>
+                {% if r.matched_instance_id or m.existing_skus %}
+                <option value="replace_images" {% if r.action == "replace_images" %}selected{% endif %}>只换图片（仅替换轮播图+试戴图）</option>
+                <option value="update" {% if r.action == "update" %}selected{% endif %}>更新资料</option>
+                {% endif %}
+                <option value="add_color" {% if r.action == "add_color" %}selected{% endif %}>新增颜色 SKU（下架）</option>
+              {% else %}
+                <option value="create" {% if r.action == "create" %}selected{% endif %}>新建型号+颜色（下架）</option>
+                <option value="skip" {% if r.action == "skip" %}selected{% endif %}>跳过</option>
+              {% endif %}
+            </select>
+            {% if m.existing_skus %}
+            <select name="r_{{ r.row_key }}_target_instance_id" class="lg-target-select" data-row-key="{{ r.row_key }}" style="font-size:12px; padding:4px;" title="目标已有 SKU">
+              <option value="">-- 目标已有 SKU --</option>
+              {% for es in m.existing_skus %}
+              <option value="{{ es.id }}" data-online="{% if es.online %}1{% else %}0{% endif %}" data-reduced-price="{{ es.reduced_price }}" {% if r.matched_instance_id == es.id %}selected{% endif %}>{{ es.sku }} ({{ es.color_display_name }}{% if es.online %} / 在线{% endif %})</option>
+              {% endfor %}
+            </select>
+            {% endif %}
+          </div>
+        </div>
+
+        <div class="lg-box lg-bad lg-online-warn" data-row-key="{{ r.row_key }}" style="margin:6px 0; padding:6px 10px; font-weight:600; color:#b71c1c;{% if not r.matched_online %} display:none;{% endif %}">
+          ⚠ 该颜色正在销售，更新会立即生效（执行“更新资料”不会下架该 SKU）
+        </div>
+
+        {% if r.errors %}
+        <div class="lg-box lg-bad" style="margin:6px 0; padding:6px 10px;">
+          {% for e in r.errors %}<div>错误：{{ e }}</div>{% endfor %}
+        </div>
+        {% endif %}
+        {% if r.warnings %}
+        <div class="lg-box lg-warn" style="margin:6px 0; padding:6px 10px;">
+          {% for w in r.warnings %}<div>提示：{{ w }}</div>{% endfor %}
+        </div>
+        {% endif %}
+
+        <div class="lg-box lg-info lg-row-optional-hint" data-row-key="{{ r.row_key }}" style="margin:6px 0; padding:6px 10px; font-size:12px;{% if r.requires_row_fields %} display:none;{% endif %}">
+          {% if r.action == "replace_images" %}当前操作为“只换图片”，仅替换轮播图和试戴图；供应商、鼻托、色块、颜色名、价格与库存均无需填写且保持不变。{% else %}当前操作为“跳过”，本行不会写入数据库，所有字段均无需填写。{% endif %}
+        </div>
+
+        <div class="lg-grid">
+          <div class="lg-field">
+            <label>新 SKU（≤20字）</label>
+            <input type="text" name="r_{{ r.row_key }}_sku" value="{{ r.sku }}" maxlength="20">
+          </div>
+          <div class="lg-field">
+            <label>颜色英文名 color_display_name</label>
+            <input type="text" name="r_{{ r.row_key }}_color_display_name" value="{{ r.color_display_name }}" maxlength="100">
+          </div>
+          <div class="lg-field">
+            <label>基础色 color_base_name <span class="lg-req lg-row-req"{% if not r.requires_row_fields %} style="display:none;"{% endif %}>*</span></label>
+            <select name="r_{{ r.row_key }}_color_base_name">
+              <option value="">-- 请选择基础色 --</option>
+              {% for val, label in color_base_choices %}
+              <option value="{{ val }}" {% if r.color_base_name == val %}selected{% endif %}>{{ label }} ({{ val }})</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="lg-field">
+            <label>颜色售价 USD</label>
+            <input type="text" name="r_{{ r.row_key }}_price" value="{{ r.price }}">
+          </div>
+          <div class="lg-field">
+            <label>折后价 reduced_price（0=不打折）</label>
+            <input type="text" name="r_{{ r.row_key }}_reduced_price" class="lg-reduced-price" data-row-key="{{ r.row_key }}" value="{{ r.reduced_price }}">
+            <input type="hidden" name="r_{{ r.row_key }}_reduced_price_edited" class="lg-reduced-price-edited" data-row-key="{{ r.row_key }}" value="{% if r.reduced_price_edited %}1{% else %}0{% endif %}">
+            <div class="lg-old">
+              {% if r.sunglasses_discount_notice %}
+                {{ r.sunglasses_discount_notice }}
+              {% else %}
+                旧 sku_discount={{ r.sku_discount_raw|default:"0" }}
+                {% if r.discount_suggestion %}（参考折后价 {{ r.discount_suggestion }}，默认未导入，请确认）{% else %}（未导入）{% endif %}
+              {% endif %}
+            </div>
+          </div>
+          <div class="lg-field">
+            <label>库存 stock（0~100）</label>
+            <input type="number" name="r_{{ r.row_key }}_stock" value="{{ r.stock }}" min="0" max="100">
+            <div class="lg-old">旧 cur_stock_num：{{ r.stock_raw|default:"空" }}</div>
+          </div>
+        </div>
+
+        <div class="lg-field" style="margin-top:6px;">
+          <label>色块 color_img <span class="lg-req lg-row-req"{% if not r.requires_row_fields %} style="display:none;"{% endif %}>*</span><span class="lg-swatch-hint" data-legacy-color="{{ r.color_id_legacy|default:'空' }}">{% if r.requires_row_fields %}（必选，旧 color_id={{ r.color_id_legacy|default:"空" }}，请从新站色块选择）{% elif r.action == "replace_images" %}（只换图片时无需选择，保持原色块不变）{% else %}（跳过时无需选择）{% endif %}</span></label>
+          <div class="lg-swatch-list">
+            {% for ci in color_imgs %}
+            <label class="lg-swatch-opt">
+              <input type="radio" name="r_{{ r.row_key }}_color_img_id" value="{{ ci.pk }}" {% if r.color_img_id == ci.pk|stringformat:"s" %}checked{% endif %}>
+              {% if ci.color_img %}<img src="{{ ci.color_img.url }}" alt="">{% endif %}
+              <span>{{ ci.title }}</span>
+            </label>
+            {% endfor %}
+          </div>
+        </div>
+
+        <div style="margin-top:8px;">
+          <strong style="font-size:12px;">已下载图片预览（轮播 {{ r.carousel_images|length }} 张{% if r.tryon_image %} + 试戴图 1 张{% endif %}）：</strong>
+          <div class="lg-thumbs">
+            {% for img in r.carousel_images %}
+            <div class="lg-thumb {% if img.white_background %}lg-thumb-white{% endif %}">
+              <img src="{% url 'admin:Product_productinfo_import_legacy_preview' token img.staged_file %}" alt="">
+              <div>#{{ forloop.counter }} {{ img.width }}×{{ img.height }}</div>
+              {% if img.white_background %}
+                <span class="lg-badge lg-badge-white">白底 ✓</span>
+              {% else %}
+                <span class="lg-badge lg-badge-grey">非白底</span>
+              {% endif %}
+            </div>
+            {% endfor %}
+            {% if r.tryon_image %}
+            <div class="lg-thumb lg-thumb-tryon">
+              <img src="{% url 'admin:Product_productinfo_import_legacy_preview' token r.tryon_image.staged_file %}" alt="">
+              <div>试戴 {{ r.tryon_image.width }}×{{ r.tryon_image.height }}</div>
+              <span class="lg-badge lg-badge-white">透明 ✓</span>
+            </div>
+            {% endif %}
+          </div>
+        </div>
+
+        <details style="margin-top:8px;">
+          <summary style="cursor:pointer; font-size:12px; color:#555;">未导入的旧站字段（{{ r.unmapped|length }} 项）</summary>
+          <table class="lg-table">
+            <tr><th>参数名</th><th>说明</th><th>原值</th></tr>
+            {% for u in r.unmapped %}
+            <tr><td><code>{{ u.key }}</code></td><td>{{ u.label }}</td><td>{{ u.value|default:"(空)" }}</td></tr>
+            {% endfor %}
+          </table>
+        </details>
+      </div>
+      {% endfor %}
+    </div>
+    {% endfor %}
+
+    <div class="submit-row">
+      <input type="submit" value="确认写入数据库" class="default" data-testid="legacy-import-apply">
+    </div>
+  </form>
+  <script>
+  (function () {
+    var form = document.getElementById('legacy-apply-form');
+    if (!form) return;
+
+    // Sync red online warning (and optionally refresh displayed discount) from selected target SKU
+    function syncTargetRow(sel, refreshDiscount) {
+      var rk = sel.getAttribute('data-row-key');
+      var opt = sel.options[sel.selectedIndex];
+      var isOnline = opt && opt.getAttribute('data-online') === '1';
+      var banner = form.querySelector('.lg-online-warn[data-row-key="' + rk + '"]');
+      if (banner) {
+        banner.style.display = isOnline ? '' : 'none';
+      }
+      if (refreshDiscount) {
+        var rpInput = form.querySelector('input.lg-reduced-price[data-row-key="' + rk + '"]');
+        var rpEdited = form.querySelector('input.lg-reduced-price-edited[data-row-key="' + rk + '"]');
+        if (rpInput) {
+          var card = sel.closest('.lg-card[data-model-key]');
+          var catSel = card ? card.querySelector('select[name$="_category"]') : null;
+          var isSunglasses = catSel && catSel.value === 'sunglasses';
+          var targetDiscount = isSunglasses ? '0' : ((opt && opt.getAttribute('data-reduced-price')) || '0');
+          rpInput.value = targetDiscount;
+        }
+        if (rpEdited) {
+          rpEdited.value = '0';
+        }
+      }
+    }
+
+    var selects = form.querySelectorAll('select.lg-target-select');
+    for (var i = 0; i < selects.length; i++) {
+      syncTargetRow(selects[i], false);
+      selects[i].addEventListener('change', function (ev) {
+        syncTargetRow(ev.target, true);
+      });
+    }
+
+    // Sync required markers and optional hints when row actions change
+    function syncModelRequirements(card) {
+      var actionSelects = card.querySelectorAll('select.lg-action-select');
+      var modelNeedsFields = false;
+      for (var i = 0; i < actionSelects.length; i++) {
+        var sel = actionSelects[i];
+        var act = sel.value;
+        var rowNeedsFields = (act === 'create' || act === 'add_color' || act === 'update');
+        if (act === 'create' || act === 'update') {
+          modelNeedsFields = true;
+        }
+        var rowEl = sel.closest('.lg-row');
+        if (rowEl) {
+          var rowReqs = rowEl.querySelectorAll('.lg-row-req');
+          for (var j = 0; j < rowReqs.length; j++) {
+            rowReqs[j].style.display = rowNeedsFields ? '' : 'none';
+          }
+          var swatchHint = rowEl.querySelector('.lg-swatch-hint');
+          if (swatchHint) {
+            var legacyColor = swatchHint.getAttribute('data-legacy-color') || '空';
+            if (rowNeedsFields) {
+              swatchHint.textContent = '（必选，旧 color_id=' + legacyColor + '，请从新站色块选择）';
+            } else if (act === 'replace_images') {
+              swatchHint.textContent = '（只换图片时无需选择，保持原色块不变）';
+            } else {
+              swatchHint.textContent = '（跳过时无需选择）';
+            }
+          }
+          var rowHint = rowEl.querySelector('.lg-row-optional-hint');
+          if (rowHint) {
+            if (rowNeedsFields) {
+              rowHint.style.display = 'none';
+            } else {
+              rowHint.textContent = act === 'replace_images'
+                ? '当前操作为“只换图片”，仅替换轮播图和试戴图；供应商、鼻托、色块、颜色名、价格与库存均无需填写且保持不变。'
+                : '当前操作为“跳过”，本行不会写入数据库，所有字段均无需填写。';
+              rowHint.style.display = '';
+            }
+          }
+        }
+      }
+      var modelReqs = card.querySelectorAll('.lg-model-req');
+      for (var m = 0; m < modelReqs.length; m++) {
+        modelReqs[m].style.display = modelNeedsFields ? '' : 'none';
+      }
+      var modelHint = card.querySelector('.lg-model-optional-hint');
+      if (modelHint) {
+        modelHint.style.display = modelNeedsFields ? 'none' : '';
+      }
+      var modelWarnings = card.querySelector('.lg-model-warnings');
+      if (modelWarnings) {
+        modelWarnings.style.display = modelNeedsFields ? '' : 'none';
+      }
+    }
+
+    var modelCards = form.querySelectorAll('.lg-card[data-model-key]');
+    for (var c = 0; c < modelCards.length; c++) {
+      (function (card) {
+        syncModelRequirements(card);
+        var actSels = card.querySelectorAll('select.lg-action-select');
+        for (var a = 0; a < actSels.length; a++) {
+          actSels[a].addEventListener('change', function () {
+            syncModelRequirements(card);
+          });
+        }
+      })(modelCards[c]);
+    }
+
+    // Track explicit admin edits to reduced_price so untouched discounts preserve locked DB values
+    var rpInputs = form.querySelectorAll('input.lg-reduced-price');
+    for (var k = 0; k < rpInputs.length; k++) {
+      (function (inp) {
+        var markEdited = function () {
+          var rk = inp.getAttribute('data-row-key');
+          var rpEdited = form.querySelector('input.lg-reduced-price-edited[data-row-key="' + rk + '"]');
+          if (rpEdited) {
+            rpEdited.value = '1';
+          }
+        };
+        inp.addEventListener('input', markEdited);
+        inp.addEventListener('change', markEdited);
+      })(rpInputs[k]);
+    }
+
+    // Pack all m_* and r_* fields into a single JSON payload so 50-model
+    // submissions stay well under Django's DATA_UPLOAD_MAX_NUMBER_FIELDS limit.
+    form.addEventListener('submit', function (ev) {
+      if (!window.confirm('确认执行所选操作？会在一个事务内写入，并可从历史回滚。')) {
+        ev.preventDefault();
+        return;
+      }
+      var payload = { models: {}, rows: {} };
+      var controls = form.querySelectorAll('input, select, textarea');
+      var toDisable = [];
+      for (var i = 0; i < controls.length; i++) {
+        var el = controls[i];
+        var name = el.name || '';
+        if (!name || name === 'csrfmiddlewaretoken' || name === 'step' || name === 'token' || name === 'payload_json') {
+          continue;
+        }
+        var mMatch = name.match(/^m_(\d+)_(.+)$/);
+        if (mMatch) {
+          var mk = mMatch[1];
+          var field = mMatch[2];
+          if (!payload.models[mk]) payload.models[mk] = {};
+          if (field === 'bifocal_present') {
+            if (typeof payload.models[mk].bifocal === 'undefined') payload.models[mk].bifocal = false;
+          } else if (field === 'bifocal') {
+            payload.models[mk].bifocal = !!el.checked;
+          } else if (field === 'tags_present') {
+            if (!payload.models[mk].material_tags) payload.models[mk].material_tags = [];
+            if (!payload.models[mk].shape_tags) payload.models[mk].shape_tags = [];
+          } else if (field === 'material_tags' || field === 'shape_tags') {
+            if (!payload.models[mk][field]) payload.models[mk][field] = [];
+            if (el.checked) payload.models[mk][field].push(el.value);
+          } else {
+            payload.models[mk][field] = el.value;
+          }
+          toDisable.push(el);
+          continue;
+        }
+        var rMatch = name.match(/^r_(\d+_\d+)_(.+)$/);
+        if (rMatch) {
+          var rk = rMatch[1];
+          var rField = rMatch[2];
+          if (!payload.rows[rk]) payload.rows[rk] = {};
+          if (el.type === 'radio') {
+            if (el.checked) payload.rows[rk][rField] = el.value;
+          } else if (el.type === 'checkbox') {
+            payload.rows[rk][rField] = !!el.checked;
+          } else {
+            payload.rows[rk][rField] = el.value;
+          }
+          toDisable.push(el);
+        }
+      }
+      var hidden = document.getElementById('id_legacy_payload_json');
+      if (hidden) {
+        hidden.value = JSON.stringify(payload);
+        for (var j = 0; j < toDisable.length; j++) {
+          toDisable[j].disabled = true;
+        }
+      }
+    });
+  })();
+  </script>
+  <hr>
+  {% endif %}
+
+  <h2>{% if preview %}重新粘贴链接{% else %}第一步：粘贴旧站链接{% endif %}</h2>
+  <form method="post" enctype="multipart/form-data">
+    {% csrf_token %}
+    <input type="hidden" name="step" value="parse">
+    <p>
+      <label for="id_links_text" style="display:block; font-weight:600; margin-bottom:4px;">旧站商品链接（一行一条，最多 50 条）：</label>
+      <textarea id="id_links_text" name="links_text" rows="8" style="width:100%; font-family:monospace; font-size:12px;"
+                placeholder="/sku/add?sku_name=JQ1015+Matte+Gray&sku_code=JQ1015&...">{{ links_text }}</textarea>
+    </p>
+    <p>
+      <label for="id_links_file">或上传 UTF-8 文本文件（.txt，选填）：</label>
+      <input type="file" id="id_links_file" name="links_file" accept=".txt,text/plain">
+    </p>
+    <div class="submit-row">
+      <input type="submit" value="解析并下载图片预览（不写入）" class="default" data-testid="legacy-import-parse">
+    </div>
+  </form>
+</div>
+{% endblock %}

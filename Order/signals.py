@@ -87,3 +87,4 @@ def recalculate_subtotal_on_coatings_change(sender, instance, action, **kwargs):
         return
     if instance.sub_total != new_total:
         CompleteSet.objects.filter(pk=instance.pk).update(sub_total=new_total)
+        instance.sub_total = new_total

@@ -95,7 +95,7 @@ class CopyProductForm(forms.Form):
 
 
 _COPY_PRODUCT_FIELDS = [
-    'supplier_id', 'name', 'rmb_price', 'price', 'description',
+    'supplier_id', 'name', 'category', 'rmb_price', 'price', 'description',
     'letter_size', 'string_size', 'frame_weight', 'bifocal',
     'frame_width', 'lens_width', 'bridge', 'temple_length',
     'lens_height', 'upper_wearable_width', 'lower_wearable_width',

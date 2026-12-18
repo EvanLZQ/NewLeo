@@ -19,7 +19,7 @@ from .apply import apply_plan
 from .issues import Issues
 from .parse import ZipIndex, index_zip, read_sheet
 from .plan import Options, Plan, build_plan
-from .rollback import RollbackRefused, blockers, latest_applied, rollback_batch
+from .rollback import RollbackRefused, acquire_import_lock, blockers, latest_applied, rollback_batch
 from .validate import Validated, validate
 
 __all__ = ['check', 'apply', 'Options', 'CheckResult', 'rollback_batch', 'RollbackRefused',
@@ -79,6 +79,7 @@ def apply(result: CheckResult, user=None):
     if result.issues.errors:
         raise ValueError(f'检查有 {len(result.issues.errors)} 个错误，不能导入')
     with transaction.atomic():
+        acquire_import_lock()
         issues = Issues()
         zindex = result.zindex if result.zindex and result.zindex.zf else None
         fresh = build_plan(result.validated, zindex, result.plan.options, issues)

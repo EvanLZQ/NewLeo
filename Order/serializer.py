@@ -125,10 +125,39 @@ class CompleteSetSerializer(serializers.ModelSerializer):
                 getattr(self.instance, name + '_id', None) if self.instance is not None else None)
         has_lens = bool(selection) or any(eff(n) for n in
                                           ('lens_type', 'function_path', 'index_option', 'reader_strength'))
-        if not has_lens and any(not c.is_included for c in coatings):
+        # On a sunglasses frame the pricing layer gives the more specific
+        # "sun lenses only" refusal, so leave that case to it.
+        if not has_lens and any(not c.is_included for c in coatings) \
+                and not self._is_sunglasses_frame():
             raise serializers.ValidationError(
                 {'coatings': 'Coatings need a lens configuration (lens type, index or reader strength).'})
         return attrs
+
+    def _is_sunglasses_frame(self):
+        frame = getattr(self.instance, 'frame', None) if self.instance is not None else None
+        if frame is None:
+            req = self.context.get('request')
+            payload = getattr(req, 'data', None) or {}
+            raw = payload.get('frame') if hasattr(payload, 'get') else None
+            sku = raw.get('sku') if isinstance(raw, dict) else None
+            if sku:
+                from Product.models import ProductInstance
+                frame = ProductInstance.objects.select_related('product').filter(sku=sku).first()
+        product = getattr(frame, 'product', None)
+        return (getattr(product, 'category', '') or '').strip().lower() == 'sunglasses'
+
+    def _is_sunglasses_frame(self):
+        frame = getattr(self.instance, 'frame', None) if self.instance is not None else None
+        if frame is None:
+            req = self.context.get('request')
+            payload = getattr(req, 'data', None) or {}
+            raw = payload.get('frame') if hasattr(payload, 'get') else None
+            sku = raw.get('sku') if isinstance(raw, dict) else None
+            if sku:
+                from Product.models import ProductInstance
+                frame = ProductInstance.objects.select_related('product').filter(sku=sku).first()
+        product = getattr(frame, 'product', None)
+        return (getattr(product, 'category', '') or '').strip().lower() == 'sunglasses'
 
     def validate_lens_selection(self, value):
         if value in (None, {}):
@@ -187,7 +216,11 @@ class CompleteSetSerializer(serializers.ModelSerializer):
         )
         if obj.lens_selection:
             from lens_workflow.pricing_v2.labels import selection_labels
-            labels = selection_labels(obj.lens_selection, snapshot=obj.price_snapshot if obj.order_id else None)
+            # Paid orders keep the names that were bought; open clip-on carts
+            # need the snapshot's line/index (not in the selection itself).
+            keep_snapshot = obj.order_id or obj.lens_selection.get('non_rx_clipon') is True
+            labels = selection_labels(obj.lens_selection,
+                                      snapshot=obj.price_snapshot if keep_snapshot else None)
             rep.update({k: v for k, v in labels.items() if k != 'summary'})
             rep['lens_summary'] = labels['summary']
         # Open carts show the price checkout will charge. A pair already on

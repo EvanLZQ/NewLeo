@@ -662,6 +662,47 @@ class ApiTests(_Imported):
                                      "os": {"sph": "-1"}})
         self.assertEqual(r.data["unavailable_reason"], "Max CYL is 6.00D")
 
+    def test_sunglasses_api_only_allows_sun_lenses(self):
+        from Order.tests import _frame
+        sun_frame = _frame("API-SUN-1", "24.95")
+        sun_frame.product.category = "sunglasses"
+        sun_frame.product.save(update_fields=["category"])
+
+        # Optical / missing category returns CLEAR, PHOTOCHROMIC, SUN
+        base_rx = {"category": "SINGLE_VISION", "od": {"sph": "-1.00"}, "os": {"sph": "-1.00"}}
+        r_opt = self.post("selections", base_rx)
+        self.assertEqual(r_opt.status_code, 200)
+        self.assertEqual({s["lens_type"] for s in r_opt.data["selections"]}, {"CLEAR", "PHOTOCHROMIC", "SUN"})
+
+        # Sunglasses by product_category or sku returns ONLY SUN
+        for extra in ({"product_category": "sunglasses"}, {"sku": sun_frame.sku}):
+            r_sun = self.post("selections", {**base_rx, **extra})
+            self.assertEqual(r_sun.status_code, 200)
+            self.assertTrue(r_sun.data["selections"])
+            self.assertEqual({s["lens_type"] for s in r_sun.data["selections"]}, {"SUN"})
+
+            # Quote rejects CLEAR and PHOTOCHROMIC
+            r_clear = self.post("quote", {**base_rx, **extra, "selection": {"lens_type": "CLEAR", "coating": "N"}})
+            self.assertEqual(r_clear.status_code, 400)
+            self.assertIn("sun lenses", r_clear.data["detail"].lower())
+
+            r_photo = self.post("quote", {
+                **base_rx, **extra, "selection": {"lens_type": "PHOTOCHROMIC", "color": "gray", "coating": "N"},
+            })
+            self.assertEqual(r_photo.status_code, 400)
+
+            # Quote allows SUN
+            r_ok = self.post("quote", {
+                **base_rx, **extra,
+                "selection": {"lens_type": "SUN", "tint": "SOLID", "color": "gray", "depth": 80, "coating": "N"},
+            })
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertTrue(r_ok.data["cards"])
+
+            # Reader quote rejected for sunglasses
+            r_reader = self.post("reader-quote", {"power": "1.50", **extra})
+            self.assertEqual(r_reader.status_code, 400)
+
 
 # ── database: cart / order ───────────────────────────────────────────────────
 
@@ -778,3 +819,902 @@ class CartTests(_Imported):
         r = self.c.post("/api/order/createcompleteset", {"frame": {"sku": self.frame.sku}}, format="json")
         self.assertEqual(r.status_code, 201, r.content)
         self.assertEqual(r.data["sub_total"], "20.00")
+
+    def test_sunglasses_cart_rejects_clear_photochromic_readers_and_allows_sun(self):
+        from Order.tests import _frame
+        sun_frame = _frame("CART-SUN-1", "24.95")
+        sun_frame.product.category = "sunglasses"
+        sun_frame.product.save(update_fields=["category"])
+        sun_frame.online = True
+        sun_frame.stock = 5
+        sun_frame.save(update_fields=["online", "stock"])
+        rx = self._rx(sphere_r=-1.5, sphere_l=-1.5)
+
+        for bad_sel in (
+            {"category": "SINGLE_VISION", "lens_type": "CLEAR", "coating": "N", "line": "economic", "index": "1.56"},
+            {"category": "SINGLE_VISION", "lens_type": "PHOTOCHROMIC", "color": "gray", "coating": "N",
+             "line": "economic", "index": "1.56"},
+            {"category": "READERS", "power": "1.50", "coating": "N", "line": "economic"},
+        ):
+            body = {"frame": {"sku": sun_frame.sku}, "lens_selection": bad_sel}
+            if bad_sel["category"] != "READERS":
+                body["prescription"] = {"id": rx.id}
+            res = self.c.post("/api/order/createcompleteset", body, format="json")
+            self.assertEqual(res.status_code, 400, (bad_sel, res.content))
+            self.assertIn("sun lenses", str(res.content).lower())
+
+        # Prescription SUN lens succeeds on sunglasses frame
+        ok_sel = {
+            "category": "SINGLE_VISION", "lens_type": "SUN", "tint": "SOLID",
+            "color": "gray", "depth": 80, "coating": "N", "line": "economic", "index": "1.56",
+        }
+        res_ok = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": sun_frame.sku}, "lens_selection": ok_sel, "prescription": {"id": rx.id}},
+            format="json",
+        )
+        self.assertEqual(res_ok.status_code, 201, res_ok.content)
+        self.assertEqual(res_ok.data["sub_total"], "44.90")  # 24.95 frame + 19.95 SUN lens (PR #31 price table)
+
+    def test_sunglasses_non_rx_direct_add_server_priced_and_enforces_stock_and_category(self):
+        from Order.tests import _frame
+        sun_frame = _frame("CART-SUN-NONRX", "24.95")
+        sun_frame.product.category = "sunglasses"
+        sun_frame.product.save(update_fields=["category"])
+        sun_frame.online = True
+        sun_frame.stock = 3
+        sun_frame.save(update_fields=["online", "stock"])
+
+        sel = {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True}
+
+        # Client tampered price ($0.01) is ignored; server prices at frame price + $0.00
+        res = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": sun_frame.sku},
+                "lens_selection": sel,
+                "sub_total": 0.01,
+                "frontend_price_snapshot": {"frame": 0.01, "lens": 0, "coatings": {}},
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201, res.content)
+        self.assertEqual(res.data["sub_total"], "24.95")
+        self.assertFalse(res.data["price_check"]["match"])
+        self.assertEqual(res.data["price_check"]["backend_sub_total"], 24.95)
+        self.assertIs(res.data["is_prescription_required"], False)
+        self.assertEqual(res.data["lens_type"], "Non-prescription")
+        self.assertIn("Sun Lenses (Included)", res.data["lens_summary"])
+
+        # Rejects optical frame attempting to use $0 non_rx_sunglasses
+        self.frame.online = True
+        self.frame.stock = 5
+        self.frame.save(update_fields=["online", "stock"])
+        res_opt = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": self.frame.sku}, "lens_selection": sel},
+            format="json",
+        )
+        self.assertEqual(res_opt.status_code, 400)
+
+        # Rejects offline sunglasses frame (409 frame_unavailable at API edge + LensUnavailable in cart.price)
+        from Order.models import CompleteSet
+        from lens_workflow.pricing_v2 import cart as cart_v2
+        from lens_workflow.pricing_v2.cart import LensUnavailable
+        sun_frame.online = False
+        sun_frame.save(update_fields=["online"])
+        res_offline = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": sun_frame.sku}, "lens_selection": sel},
+            format="json",
+        )
+        self.assertEqual(res_offline.status_code, 409)
+        self.assertEqual(res_offline.data.get("code"), "frame_unavailable")
+        with self.assertRaises(LensUnavailable):
+            cart_v2.price(CompleteSet(frame=sun_frame, lens_selection=sel))
+
+        # Rejects zero-stock sunglasses frame
+        sun_frame.online = True
+        sun_frame.stock = 0
+        sun_frame.save(update_fields=["online", "stock"])
+        res_oos = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": sun_frame.sku}, "lens_selection": sel},
+            format="json",
+        )
+        self.assertEqual(res_oos.status_code, 409)
+        self.assertEqual(res_oos.data.get("code"), "frame_unavailable")
+        with self.assertRaises(LensUnavailable):
+            cart_v2.price(CompleteSet(frame=sun_frame, lens_selection=sel))
+
+    def test_sunglasses_legacy_lens_ids_enforce_sun_only_on_create_edit_and_preserve_paid_and_optical(self):
+        from decimal import Decimal
+        from Order.models import CompleteSet, OrderInfo
+        from Order.tests import _frame
+        from lens_workflow.models import (
+            LensCoating,
+            LensColorOption,
+            LensFunctionPath,
+            LensIndexOption,
+            LensReaderStrength,
+            LensType,
+        )
+        from lens_workflow.pricing import (
+            lens_total_for_complete_set,
+            line_items_for_complete_set,
+        )
+
+        sun_frame = _frame("CART-SUN-LEG", "24.95")
+        sun_frame.product.category = "sunglasses"
+        sun_frame.product.save(update_fields=["category"])
+        sun_frame.online = True
+        sun_frame.stock = 5
+        sun_frame.save(update_fields=["online", "stock"])
+
+        svd = LensType.objects.create(code="LEG_SVD", label="Single Vision", is_prescription_required=True)
+        reader_lt = LensType.objects.create(
+            code="LEG_READER", label="Readers", is_prescription_required=False, is_reader=True,
+        )
+        clear_fp = LensFunctionPath.objects.create(
+            lens_type=svd, function_code="CLEAR", function_label="Clear",
+        )
+        photo_fp = LensFunctionPath.objects.create(
+            lens_type=svd, function_code="PHOTOCHROMIC", function_label="Photochromic",
+        )
+        blue_fp = LensFunctionPath.objects.create(
+            lens_type=svd, function_code="BLUE_LIGHT_FILTERING", function_label="Blue Light",
+        )
+        sun_fp = LensFunctionPath.objects.create(
+            lens_type=svd, function_code="SUN", function_label="Sun",
+        )
+        sun_solid = LensFunctionPath.objects.create(
+            lens_type=svd, function_code="SUN", sun_type="SOLID", function_label="Solid Tint", extra_price=Decimal("10.00"),
+        )
+        photo_color = LensColorOption.objects.create(function_path=photo_fp, color_name="Photo Gray")
+        sun_color = LensColorOption.objects.create(function_path=sun_solid, color_name="80% Gray")
+        idx_156 = LensIndexOption.objects.create(
+            lens_type=svd, tier="standard", option_label="1.56", index_value=Decimal("1.56"), price=Decimal("15.00"),
+        )
+        reader_str = LensReaderStrength.objects.create(
+            strength_value=Decimal("1.50"), label="+1.50", price=Decimal("9.95"),
+        )
+        blue_coat, _ = LensCoating.objects.get_or_create(
+            code=LensCoating.Code.BLUE_LIGHT_FILTERING,
+            defaults={"label": "Blue Light", "price": Decimal("5.00")},
+        )
+        rx = self._rx(sphere_r=-1.5, sphere_l=-1.5)
+
+        # Create: legacy non-SUN configurations on sunglasses are rejected (400, same SUN-only message)
+        for bad_payload in (
+            {"frame": {"sku": sun_frame.sku}, "lens_type": svd.id, "function_path": clear_fp.id,
+             "index_option": idx_156.id, "prescription": {"id": rx.id}},
+            {"frame": {"sku": sun_frame.sku}, "lens_type": svd.id, "function_path": photo_fp.id,
+             "color_option": photo_color.id, "index_option": idx_156.id, "prescription": {"id": rx.id}},
+            {"frame": {"sku": sun_frame.sku}, "lens_type": svd.id, "function_path": blue_fp.id,
+             "index_option": idx_156.id, "prescription": {"id": rx.id}},
+            {"frame": {"sku": sun_frame.sku}, "lens_type": reader_lt.id, "reader_strength": reader_str.id},
+            {"frame": {"sku": sun_frame.sku}, "reader_strength": reader_str.id},
+            {"frame": {"sku": sun_frame.sku}, "lens_type": svd.id, "index_option": idx_156.id,
+             "prescription": {"id": rx.id}},
+            {"frame": {"sku": sun_frame.sku}, "lens_type": svd.id, "function_path": sun_fp.id,
+             "color_option": photo_color.id, "index_option": idx_156.id, "prescription": {"id": rx.id}},
+            {"frame": {"sku": sun_frame.sku}, "coatings": [blue_coat.id]},
+        ):
+            res = self.c.post("/api/order/createcompleteset", bad_payload, format="json")
+            self.assertEqual(res.status_code, 400, (bad_payload, res.content))
+            self.assertIn("sun lenses", str(res.content).lower())
+
+        # Create: valid legacy SUN configuration on sunglasses succeeds
+        ok_legacy = {
+            "frame": {"sku": sun_frame.sku},
+            "lens_type": svd.id,
+            "function_path": sun_fp.id,
+            "tint_type": sun_solid.id,
+            "color_option": sun_color.id,
+            "index_option": idx_156.id,
+            "prescription": {"id": rx.id},
+        }
+        res_ok = self.c.post("/api/order/createcompleteset", ok_legacy, format="json")
+        self.assertEqual(res_ok.status_code, 201, res_ok.content)
+        sun_set_id = res_ok.data["id"]
+
+        # Edit (PATCH): switching a sunglasses set to legacy CLEAR or READER is rejected and DB stays intact
+        for bad_patch in (
+            {"function_path": clear_fp.id, "tint_type": None, "color_option": None},
+            {"function_path": photo_fp.id, "tint_type": None, "color_option": photo_color.id},
+            {"lens_type": reader_lt.id, "function_path": None, "tint_type": None,
+             "color_option": None, "index_option": None, "reader_strength": reader_str.id},
+        ):
+            res_patch = self.c.patch(
+                f"/api/order/updatecompleteset/{sun_set_id}", bad_patch, format="json",
+            )
+            self.assertEqual(res_patch.status_code, 400, (bad_patch, res_patch.content))
+            self.assertIn("sun lenses", str(res_patch.content).lower())
+        still_sun = CompleteSet.objects.get(pk=sun_set_id)
+        self.assertEqual(still_sun.function_path_id, sun_fp.id)
+        self.assertEqual(still_sun.tint_type_id, sun_solid.id)
+
+        # Edit (PATCH): clearing v2 lens_selection and switching to legacy CLEAR is also rejected
+        v2_sun = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": sun_frame.sku},
+                "lens_selection": {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True},
+            },
+            format="json",
+        )
+        self.assertEqual(v2_sun.status_code, 201, v2_sun.content)
+        res_v2_to_clear = self.c.patch(
+            f"/api/order/updatecompleteset/{v2_sun.data['id']}",
+            {"lens_selection": None, "lens_type": svd.id, "function_path": clear_fp.id, "index_option": idx_156.id},
+            format="json",
+        )
+        self.assertEqual(res_v2_to_clear.status_code, 400, res_v2_to_clear.content)
+        self.assertIn("sun lenses", str(res_v2_to_clear.content).lower())
+
+        # Optical frame with legacy CLEAR and READER still succeeds unchanged
+        res_opt_clear = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": self.frame.sku}, "lens_type": svd.id, "function_path": clear_fp.id,
+             "index_option": idx_156.id, "prescription": {"id": rx.id}},
+            format="json",
+        )
+        self.assertEqual(res_opt_clear.status_code, 201, res_opt_clear.content)
+        res_opt_reader = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": self.frame.sku}, "lens_type": reader_lt.id, "reader_strength": reader_str.id},
+            format="json",
+        )
+        self.assertEqual(res_opt_reader.status_code, 201, res_opt_reader.content)
+
+        # Paid/frozen order containing a pre-existing legacy sunglasses set does not break
+        paid_order = OrderInfo.objects.create(email="paid@example.com", payment_status="PAID", refound_amount=0)
+        frozen_set = CompleteSet(
+            order=paid_order, frame=sun_frame, lens_type=svd, function_path=clear_fp,
+            index_option=idx_156, prescription=rx,
+        )
+        self.assertEqual(lens_total_for_complete_set(frozen_set), Decimal("15.00"))
+        self.assertIsNone(line_items_for_complete_set(frozen_set))
+
+        # Open-cart pre-existing legacy non-SUN set on a frame recategorized to sunglasses
+        # surfaces an unavailable line item instead of crashing cart GET
+        open_bad = CompleteSet(
+            frame=sun_frame, lens_type=svd, function_path=clear_fp, index_option=idx_156,
+        )
+        items = line_items_for_complete_set(open_bad)
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0]["unavailable"])
+        self.assertIn("sun lenses", items[0]["label"].lower())
+
+    def test_sunglasses_non_rx_shortcut_rejects_conflicting_inputs(self):
+        from decimal import Decimal
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from Order.tests import _frame
+        from Prescription.models import PrescriptionPrism, PrescriptionUpload
+        from lens_workflow.models import LensCoating, LensFunctionPath, LensType
+
+        sun_frame = _frame("CART-SUN-CONFLICT", "24.95")
+        sun_frame.product.category = "sunglasses"
+        sun_frame.product.save(update_fields=["category"])
+        sun_frame.online = True
+        sun_frame.stock = 5
+        sun_frame.save(update_fields=["online", "stock"])
+
+        base_sel = {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True}
+        rx = self._rx(sphere_r=-1.5, sphere_l=-1.5)
+        rx_prism = self._rx(sphere_r=-1.0, sphere_l=-1.0)
+        PrescriptionPrism.objects.create(
+            prescription=rx_prism,
+            horizontal_value_r=Decimal("1.00"),
+            horizontal_direction_r="IN",
+        )
+
+        # Create a session-owned prescription upload using this session's cart_owner_token
+        seed = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": sun_frame.sku}, "lens_selection": base_sel},
+            format="json",
+        )
+        self.assertEqual(seed.status_code, 201, seed.content)
+        session_token = self.c.session["cart_owner_token"]
+        upload = PrescriptionUpload.objects.create(
+            guest_token=session_token,
+            file=SimpleUploadedFile("rx.pdf", b"%PDF-1.4\n", content_type="application/pdf"),
+            original_name="rx.pdf",
+            content_type="application/pdf",
+            size=9,
+        )
+
+        svd = LensType.objects.create(code="CONF_SVD", label="Single Vision", is_prescription_required=True)
+        sun_fp = LensFunctionPath.objects.create(lens_type=svd, function_code="SUN", function_label="Sun")
+        blue_coat, _ = LensCoating.objects.get_or_create(
+            code=LensCoating.Code.BLUE_LIGHT_FILTERING,
+            defaults={"label": "Blue Light", "price": Decimal("5.00")},
+        )
+
+        # 1. Attached prescription (with and without prism) rejected
+        for bad_rx in (rx, rx_prism):
+            res = self.c.post(
+                "/api/order/createcompleteset",
+                {"frame": {"sku": sun_frame.sku}, "lens_selection": base_sel, "prescription": {"id": bad_rx.id}},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 400, res.content)
+            self.assertIn("cannot include", str(res.content).lower())
+
+        # 2. Attached prescription upload rejected
+        res_up = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": sun_frame.sku},
+                "lens_selection": base_sel,
+                "prescription_upload": str(upload.id),
+            },
+            format="json",
+        )
+        self.assertEqual(res_up.status_code, 400, res_up.content)
+        self.assertIn("cannot include", str(res_up.content).lower())
+
+        # 3. Additional incompatible lens_selection configuration rejected
+        for bad_sel in (
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "tint": "POLARIZED"},
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "color": "gray"},
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "depth": 80},
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "coating": "BLUE"},
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "line": "economic"},
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "index": "1.60"},
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "power": "1.50"},
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True, "prism": True},
+            {"category": "SINGLE_VISION", "lens_type": "SUN", "non_rx_sunglasses": True},
+        ):
+            res = self.c.post(
+                "/api/order/createcompleteset",
+                {"frame": {"sku": sun_frame.sku}, "lens_selection": bad_sel},
+                format="json",
+            )
+            self.assertEqual(res.status_code, 400, (bad_sel, res.content))
+
+        # 4. Additional legacy lens configuration alongside non_rx_sunglasses rejected
+        for extra_fields in (
+            {"lens_type": svd.id},
+            {"function_path": sun_fp.id},
+            {"density": "80%"},
+            {"coatings": [blue_coat.id]},
+        ):
+            payload = {"frame": {"sku": sun_frame.sku}, "lens_selection": base_sel}
+            payload.update(extra_fields)
+            res = self.c.post("/api/order/createcompleteset", payload, format="json")
+            self.assertEqual(res.status_code, 400, (extra_fields, res.content))
+
+        # 5. PATCH from an Rx sunglasses set to non_rx_sunglasses without clearing Rx/upload fails,
+        #    and succeeds once Rx & upload are explicitly cleared.
+        rx_sun = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": sun_frame.sku},
+                "lens_selection": {
+                    "category": "SINGLE_VISION", "lens_type": "SUN", "tint": "SOLID",
+                    "color": "gray", "depth": 80, "coating": "N", "line": "economic", "index": "1.56",
+                },
+                "prescription": {"id": rx.id},
+                "prescription_upload": str(upload.id),
+            },
+            format="json",
+        )
+        self.assertEqual(rx_sun.status_code, 201, rx_sun.content)
+        rx_set_id = rx_sun.data["id"]
+
+        res_patch_conflict = self.c.patch(
+            f"/api/order/updatecompleteset/{rx_set_id}",
+            {"lens_selection": base_sel},
+            format="json",
+        )
+        self.assertEqual(res_patch_conflict.status_code, 400, res_patch_conflict.content)
+
+        res_patch_clean = self.c.patch(
+            f"/api/order/updatecompleteset/{rx_set_id}",
+            {"lens_selection": base_sel, "prescription": None, "prescription_upload": None},
+            format="json",
+        )
+        self.assertEqual(res_patch_clean.status_code, 200, res_patch_clean.content)
+        self.assertEqual(res_patch_clean.data["sub_total"], "24.95")
+
+        # 6. Coatings PATCH P2: switching a coated Rx sunglasses set to non_rx_sunglasses
+        #    in ONE PATCH with coatings: [] succeeds atomically; omitted/nonempty coatings
+        #    and direct ORM saves remain rejected; failed PATCH rolls back coatings & Rx.
+        from Order.models import CompleteSet
+        from lens_workflow.pricing import LensNotOffered
+        oleo_coat, _ = LensCoating.objects.get_or_create(
+            code="oleo_p2", defaults={"label": "Oleophobic", "price": Decimal("15.00")},
+        )
+        coated_rx = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": sun_frame.sku},
+                "lens_selection": {
+                    "category": "SINGLE_VISION", "lens_type": "SUN", "tint": "SOLID",
+                    "color": "gray", "depth": 80, "coating": "N", "line": "economic", "index": "1.56",
+                },
+                "prescription": {"id": rx.id},
+                "prescription_upload": str(upload.id),
+            },
+            format="json",
+        )
+        self.assertEqual(coated_rx.status_code, 201, coated_rx.content)
+        coated_id = coated_rx.data["id"]
+        # Legacy coatings can no longer be sent next to a v2 selection through
+        # the API (PR #31), so seed the stale legacy-coated v2 row directly.
+        CompleteSet.objects.get(pk=coated_id).coatings.add(blue_coat)
+        orig_obj = CompleteSet.objects.get(pk=coated_id)
+        orig_subtotal = orig_obj.sub_total
+        self.assertEqual(list(orig_obj.coatings.values_list("id", flat=True)), [blue_coat.id])
+
+        # Omitted coatings → 400
+        res_omit = self.c.patch(
+            f"/api/order/updatecompleteset/{coated_id}",
+            {"lens_selection": base_sel, "prescription": None, "prescription_upload": None},
+            format="json",
+        )
+        self.assertEqual(res_omit.status_code, 400, res_omit.content)
+
+        # Nonempty coatings → 400
+        res_nonempty = self.c.patch(
+            f"/api/order/updatecompleteset/{coated_id}",
+            {
+                "lens_selection": base_sel,
+                "prescription": None,
+                "prescription_upload": None,
+                "coatings": [blue_coat.id],
+            },
+            format="json",
+        )
+        self.assertEqual(res_nonempty.status_code, 400, res_nonempty.content)
+
+        # Invalid selection / un-cleared Rx alongside coatings: [] → 400 and rolls back coatings, Rx, subtotal
+        res_rollback = self.c.patch(
+            f"/api/order/updatecompleteset/{coated_id}",
+            {
+                "lens_selection": base_sel,
+                "prescription_upload": None,
+                "coatings": [],
+            },
+            format="json",
+        )
+        self.assertEqual(res_rollback.status_code, 400, res_rollback.content)
+        after_rb = CompleteSet.objects.get(pk=coated_id)
+        self.assertEqual(list(after_rb.coatings.values_list("id", flat=True)), [blue_coat.id])
+        self.assertEqual(after_rb.prescription_id, rx.id)
+        self.assertEqual(after_rb.prescription_upload_id, upload.id)
+        self.assertEqual(after_rb.sub_total, orig_subtotal)
+
+        # Direct ORM save with coatings still attached → rejected
+        direct_cs = CompleteSet.objects.get(pk=coated_id)
+        direct_cs.lens_selection = base_sel
+        direct_cs.prescription = None
+        direct_cs.prescription_upload = None
+        with self.assertRaises(LensNotOffered):
+            direct_cs.save()
+
+        # Normal nonempty coating replacement still works (on v2 set: M2M updated; on legacy set: M2M + subtotal updated)
+        res_replace = self.c.patch(
+            f"/api/order/updatecompleteset/{coated_id}",
+            {"coatings": [oleo_coat.id]},
+            format="json",
+        )
+        # PR #31: legacy coatings next to a v2 selection are refused.
+        self.assertEqual(res_replace.status_code, 400, res_replace.content)
+        replaced = CompleteSet.objects.get(pk=coated_id)
+        self.assertEqual(list(replaced.coatings.values_list("id", flat=True)), [blue_coat.id])
+        self.assertEqual(replaced.sub_total, orig_subtotal)
+
+        # One PATCH clearing Rx, upload, and coatings: [] → 200, empty M2M, frame-only $24.95
+        res_clear = self.c.patch(
+            f"/api/order/updatecompleteset/{coated_id}",
+            {
+                "lens_selection": base_sel,
+                "prescription": None,
+                "prescription_upload": None,
+                "coatings": [],
+            },
+            format="json",
+        )
+        self.assertEqual(res_clear.status_code, 200, res_clear.content)
+        self.assertEqual(res_clear.data["sub_total"], "24.95")
+        self.assertEqual(res_clear.data["coatings"], [])
+        cleared = CompleteSet.objects.get(pk=coated_id)
+        self.assertEqual(list(cleared.coatings.all()), [])
+        self.assertIsNone(cleared.prescription_id)
+        self.assertIsNone(cleared.prescription_upload_id)
+        self.assertEqual(cleared.sub_total, Decimal("24.95"))
+
+        # Legacy coated sunglasses set: normal coating replacement updates subtotal,
+        # and switching to non_rx_sunglasses in ONE PATCH with coatings: [] succeeds.
+        legacy_coated = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": sun_frame.sku},
+                "lens_type": svd.id,
+                "function_path": sun_fp.id,
+                "coatings": [blue_coat.id],
+            },
+            format="json",
+        )
+        self.assertEqual(legacy_coated.status_code, 201, legacy_coated.content)
+        legacy_id = legacy_coated.data["id"]
+        legacy_orig_total = CompleteSet.objects.get(pk=legacy_id).sub_total
+
+        res_leg_rep = self.c.patch(
+            f"/api/order/updatecompleteset/{legacy_id}",
+            {"coatings": [oleo_coat.id]},
+            format="json",
+        )
+        self.assertEqual(res_leg_rep.status_code, 200, res_leg_rep.content)
+        leg_after_rep = CompleteSet.objects.get(pk=legacy_id)
+        self.assertEqual(list(leg_after_rep.coatings.values_list("id", flat=True)), [oleo_coat.id])
+        self.assertEqual(leg_after_rep.sub_total, legacy_orig_total - blue_coat.price + oleo_coat.price)
+
+        res_leg_to_nonrx = self.c.patch(
+            f"/api/order/updatecompleteset/{legacy_id}",
+            {
+                "lens_selection": base_sel,
+                "lens_type": None,
+                "function_path": None,
+                "coatings": [],
+            },
+            format="json",
+        )
+        self.assertEqual(res_leg_to_nonrx.status_code, 200, res_leg_to_nonrx.content)
+        self.assertEqual(res_leg_to_nonrx.data["sub_total"], "24.95")
+        self.assertEqual(res_leg_to_nonrx.data["coatings"], [])
+        self.assertEqual(list(CompleteSet.objects.get(pk=legacy_id).coatings.all()), [])
+
+    def test_equal_price_coating_replacement_preserves_subtotal(self):
+        """Replacing one coating with a different equal-price coating must not
+        leave the intermediate post_remove subtotal persisted in the DB."""
+        from decimal import Decimal
+        from Order.models import CompleteSet
+        from lens_workflow.models import LensCoating, LensFunctionPath, LensType
+
+        svd = LensType.objects.create(code="EQ_SVD", label="Single Vision", is_prescription_required=False)
+        clear_fp = LensFunctionPath.objects.create(lens_type=svd, function_code="CLEAR", function_label="Clear")
+        coat_a, _ = LensCoating.objects.get_or_create(
+            code="eq_coat_a", defaults={"label": "Coating A", "price": Decimal("15.00")},
+        )
+        coat_b, _ = LensCoating.objects.get_or_create(
+            code="eq_coat_b", defaults={"label": "Coating B", "price": Decimal("15.00")},
+        )
+
+        created = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": self.frame.sku},
+                "lens_type": svd.id,
+                "function_path": clear_fp.id,
+                "coatings": [coat_a.id],
+            },
+            format="json",
+        )
+        self.assertEqual(created.status_code, 201, created.content)
+        cs_id = created.data["id"]
+        expected_total = Decimal(str(self.frame.price)) + Decimal("15.00")
+        self.assertEqual(Decimal(created.data["sub_total"]), expected_total)
+        self.assertEqual(CompleteSet.objects.get(pk=cs_id).sub_total, expected_total)
+
+        # Equal-price coating replacement via PATCH
+        patched = self.c.patch(
+            f"/api/order/updatecompleteset/{cs_id}",
+            {"coatings": [coat_b.id]},
+            format="json",
+        )
+        self.assertEqual(patched.status_code, 200, patched.content)
+        self.assertEqual(patched.data["coatings"], [coat_b.label])
+        self.assertEqual(Decimal(patched.data["sub_total"]), expected_total)
+        refreshed = CompleteSet.objects.get(pk=cs_id)
+        self.assertEqual(list(refreshed.coatings.values_list("id", flat=True)), [coat_b.id])
+        self.assertEqual(refreshed.sub_total, expected_total)
+
+        # Equal-price coating replacement via direct ORM .set()
+        refreshed.coatings.set([coat_a])
+        self.assertEqual(refreshed.sub_total, expected_total)
+        self.assertEqual(CompleteSet.objects.get(pk=cs_id).sub_total, expected_total)
+
+    def test_clipon_non_rx_direct_add_priced_as_normal_clear_and_guards(self):
+        from decimal import Decimal
+        from Order.models import CompleteSet, OrderInfo
+        from Order.tests import _frame
+        from Prescription.models import PrescriptionUpload
+        from lens_workflow.models import LensCoating, LensFunctionPath, LensType
+        from lens_workflow.pricing_v2 import cart as cart_v2
+        from lens_workflow.pricing_v2.cart import LensUnavailable, REASON_NO_TABLE
+
+        clip_frame = _frame("CART-CLIP-NONRX", "29.95")
+        clip_frame.product.category = "clipon"
+        clip_frame.product.save(update_fields=["category"])
+        clip_frame.online = True
+        clip_frame.stock = 4
+        clip_frame.save(update_fields=["online", "stock"])
+
+        sun_frame = _frame("CART-CLIP-VS-SUN", "24.95")
+        sun_frame.product.category = "sunglasses"
+        sun_frame.product.save(update_fields=["category"])
+        sun_frame.online = True
+        sun_frame.stock = 4
+        sun_frame.save(update_fields=["online", "stock"])
+
+        self.frame.online = True
+        self.frame.stock = 5
+        self.frame.save(update_fields=["online", "stock"])
+
+        clip_sel = {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True}
+        sun_sel = {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True}
+
+        # 1. Server prices clip-on direct buy identically to normal NON_RX CLEAR (standard coating N)
+        #    using the lens flow's top-ordered recommended card (premium / Conant Lens 1.56 = $14.95).
+        normal_res = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": clip_frame.sku},
+                "lens_selection": {
+                    "category": "NON_RX", "lens_type": "CLEAR", "coating": "N",
+                    "line": "premium", "index": "1.56",
+                },
+            },
+            format="json",
+        )
+        self.assertEqual(normal_res.status_code, 201, normal_res.content)
+        self.assertEqual(normal_res.data["sub_total"], "44.90")  # 29.95 + 14.95
+
+        # Tampered client price ($0.01 / $0 lens) is ignored; server charges $44.90 (NOT $0 lens fee)
+        res = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": clip_frame.sku},
+                "lens_selection": clip_sel,
+                "sub_total": 0.01,
+                "frontend_price_snapshot": {"frame": 0.01, "lens": 0, "coatings": {}},
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201, res.content)
+        self.assertEqual(res.data["sub_total"], normal_res.data["sub_total"])
+        self.assertEqual(res.data["sub_total"], "44.90")
+        self.assertFalse(res.data["price_check"]["match"])
+        self.assertEqual(res.data["price_check"]["backend_sub_total"], 44.90)
+        self.assertIs(res.data["is_prescription_required"], False)
+        self.assertEqual(res.data["lens_type"], "Non-prescription")
+        self.assertEqual(res.data["function_path"], "Clear")
+        self.assertIn("Digital Relax Elite · Index 1.57", res.data["lens_summary"])
+        cs_open = CompleteSet.objects.get(pk=res.data["id"])
+        self.assertEqual(cs_open.lens_line, "premium")
+        self.assertEqual(cs_open.price_snapshot["unit_price"], "14.95")
+        self.assertTrue(cs_open.price_snapshot["non_rx_clipon"])
+
+        # Admin CompleteSetAdmin and CompleteSetInline pass price_snapshot so shortcut labels match serializer
+        from django.contrib.admin.sites import AdminSite
+        from Order.admin import CompleteSetAdmin, CompleteSetInline
+        site = AdminSite()
+        cs_admin = CompleteSetAdmin(CompleteSet, site)
+        cs_inline = CompleteSetInline(OrderInfo, site)
+        self.assertEqual(cs_admin.lens_summary(cs_open), res.data["lens_summary"])
+        self.assertEqual(cs_inline.lens_summary(cs_open), res.data["lens_summary"])
+        self.assertIn("Digital Relax Elite · Index 1.57", cs_admin.lens_summary(cs_open))
+        self.assertIn("Digital Relax Elite · Index 1.57", cs_inline.lens_summary(cs_open))
+
+        # Accurate frontend snapshot matches cleanly (no bogus Price Updated prompt)
+        res_match = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": clip_frame.sku},
+                "lens_selection": clip_sel,
+                "sub_total": 44.90,
+                "frontend_price_snapshot": {"frame": 29.95, "lens": 14.95, "coatings": {}},
+            },
+            format="json",
+        )
+        self.assertEqual(res_match.status_code, 201, res_match.content)
+        self.assertTrue(res_match.data["price_check"]["match"])
+
+        # 2. Category isolation:
+        #    - non_rx_clipon rejected for optical and sunglasses
+        for wrong_sku in (self.frame.sku, sun_frame.sku):
+            bad_cat = self.c.post(
+                "/api/order/createcompleteset",
+                {"frame": {"sku": wrong_sku}, "lens_selection": clip_sel},
+                format="json",
+            )
+            self.assertEqual(bad_cat.status_code, 400, (wrong_sku, bad_cat.content))
+        #    - sunglasses $0 shortcut STILL rejected for clip-on
+        bad_sun_on_clip = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": clip_frame.sku}, "lens_selection": sun_sel},
+            format="json",
+        )
+        self.assertEqual(bad_sun_on_clip.status_code, 400, bad_sun_on_clip.content)
+
+        # 3. Conflicting inputs rejected (payload keys/values, Rx, prism, upload, legacy lens config)
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from Prescription.models import PrescriptionPrism
+        rx = self._rx(sphere_r=-1.5, sphere_l=-1.5)
+        rx_prism = self._rx(sphere_r=-1.0, sphere_l=-1.0)
+        PrescriptionPrism.objects.create(
+            prescription=rx_prism,
+            horizontal_value_r=Decimal("1.00"),
+            horizontal_direction_r="IN",
+        )
+        session_token = self.c.session["cart_owner_token"]
+        upload = PrescriptionUpload.objects.create(
+            guest_token=session_token,
+            file=SimpleUploadedFile("rx.pdf", b"%PDF-1.4\n", content_type="application/pdf"),
+            original_name="rx.pdf",
+            content_type="application/pdf",
+            size=9,
+        )
+        for bad_rx in (rx, rx_prism):
+            res_with_rx = self.c.post(
+                "/api/order/createcompleteset",
+                {"frame": {"sku": clip_frame.sku}, "lens_selection": clip_sel, "prescription": {"id": bad_rx.id}},
+                format="json",
+            )
+            self.assertEqual(res_with_rx.status_code, 400)
+        res_with_upload = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": clip_frame.sku}, "lens_selection": clip_sel, "prescription_upload": str(upload.id)},
+            format="json",
+        )
+        self.assertEqual(res_with_upload.status_code, 400)
+
+        for bad_sel in (
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_clipon": True},
+            {"category": "NON_RX", "lens_type": "PHOTOCHROMIC", "non_rx_clipon": True},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "coating": "BLUE"},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "tint": "SOLID"},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "color": "gray"},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "depth": 80},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "line": "economic"},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "index": "1.56"},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "power": "1.50"},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "non_rx_sunglasses": True},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "prism": True},
+            {"category": "SINGLE_VISION", "lens_type": "CLEAR", "non_rx_clipon": True},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": "true"},
+        ):
+            r_bad = self.c.post(
+                "/api/order/createcompleteset",
+                {"frame": {"sku": clip_frame.sku}, "lens_selection": bad_sel},
+                format="json",
+            )
+            self.assertEqual(r_bad.status_code, 400, (bad_sel, r_bad.content))
+
+        svd = LensType.objects.create(code="CLIP_SVD", label="Single Vision", is_prescription_required=False)
+        clear_fp = LensFunctionPath.objects.create(lens_type=svd, function_code="CLEAR", function_label="Clear")
+        blue_coat, _ = LensCoating.objects.get_or_create(
+            code="clip_blue_coat", defaults={"label": "Blue", "price": Decimal("10.00")},
+        )
+        r_legacy_conflict = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": clip_frame.sku}, "lens_selection": clip_sel, "lens_type": svd.id},
+            format="json",
+        )
+        self.assertEqual(r_legacy_conflict.status_code, 400)
+
+        # 4. PATCH from Rx + coated clip-on set: fails without clearing conflicts, succeeds when cleared
+        rx_clip = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": clip_frame.sku},
+                "lens_selection": {
+                    "category": "SINGLE_VISION", "lens_type": "CLEAR", "coating": "BLUE",
+                    "line": "economic", "index": "1.56",
+                },
+                "prescription": {"id": rx.id},
+            },
+            format="json",
+        )
+        self.assertEqual(rx_clip.status_code, 201, rx_clip.content)
+        rx_clip_id = rx_clip.data["id"]
+        # PR #31 refuses legacy coatings next to a v2 selection over the API,
+        # so seed the stale coated row directly.
+        CompleteSet.objects.get(pk=rx_clip_id).coatings.add(blue_coat)
+
+        patch_fail = self.c.patch(
+            f"/api/order/updatecompleteset/{rx_clip_id}",
+            {"lens_selection": clip_sel},
+            format="json",
+        )
+        self.assertEqual(patch_fail.status_code, 400)
+
+        patch_ok = self.c.patch(
+            f"/api/order/updatecompleteset/{rx_clip_id}",
+            {"lens_selection": clip_sel, "prescription": None, "coatings": []},
+            format="json",
+        )
+        self.assertEqual(patch_ok.status_code, 200, patch_ok.content)
+        self.assertEqual(patch_ok.data["sub_total"], "44.90")
+        self.assertEqual(patch_ok.data["coatings"], [])
+
+        # 5. Open-cart re-pricing follows active catalog/line ordering dynamically
+        prem_line = LensLine.objects.get(code="premium")
+        prem_line.is_active = False
+        prem_line.save(update_fields=["is_active"])
+        store.clear_cache()
+        try:
+            get_reprice = self.c.get(f"/api/order/completeset/{cs_open.pk}")
+            self.assertEqual(get_reprice.status_code, 200, get_reprice.content)
+            # Falls back to economic Value Lens 1.56 ($4.95) → 29.95 + 4.95 = 34.90
+            self.assertEqual(get_reprice.data["sub_total"], "34.90")
+            self.assertIn("Digital Relax Core · Index 1.57", get_reprice.data["lens_summary"])
+        finally:
+            prem_line.is_active = True
+            prem_line.save(update_fields=["is_active"])
+            store.clear_cache()
+
+        # 6. Stock & offline guard (API 409 + cart.price LensUnavailable)
+        clip_frame.online = False
+        clip_frame.save(update_fields=["online"])
+        r_off = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": clip_frame.sku}, "lens_selection": clip_sel},
+            format="json",
+        )
+        self.assertEqual(r_off.status_code, 409)
+        self.assertEqual(r_off.data.get("code"), "frame_unavailable")
+        with self.assertRaises(LensUnavailable):
+            cart_v2.price(CompleteSet(frame=clip_frame, lens_selection=clip_sel))
+
+        clip_frame.online = True
+        clip_frame.stock = 0
+        clip_frame.save(update_fields=["online", "stock"])
+        r_oos = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": clip_frame.sku}, "lens_selection": clip_sel},
+            format="json",
+        )
+        self.assertEqual(r_oos.status_code, 409)
+        self.assertEqual(r_oos.data.get("code"), "frame_unavailable")
+        with self.assertRaises(LensUnavailable):
+            cart_v2.price(CompleteSet(frame=clip_frame, lens_selection=clip_sel))
+
+        clip_frame.online = True
+        clip_frame.stock = 4
+        clip_frame.save(update_fields=["online", "stock"])
+
+        # 7. Paid/frozen order keeps snapshot intact even when price table is missing or frame goes offline
+        paid_order = OrderInfo.objects.create(payment_status="PAID", refound_amount=Decimal("0.00"))
+        paid_cs = CompleteSet.objects.get(pk=res_match.data["id"])
+        paid_cs.order = paid_order
+        paid_cs.save(update_fields=["order"])
+
+        # 8. Missing active price table: clean 400 error (no crash) on create & open cart, paid stays frozen
+        active_ver = store.active_version()
+        PriceTableVersion.objects.filter(pk=active_ver.pk).update(status=PriceTableVersion.Status.DRAFT)
+        store.clear_cache()
+        try:
+            r_no_table = self.c.post(
+                "/api/order/createcompleteset",
+                {"frame": {"sku": clip_frame.sku}, "lens_selection": clip_sel},
+                format="json",
+            )
+            self.assertEqual(r_no_table.status_code, 400, r_no_table.content)
+            self.assertIn(REASON_NO_TABLE, str(r_no_table.data))
+
+            get_open_no_table = self.c.get(f"/api/order/completeset/{cs_open.pk}")
+            self.assertEqual(get_open_no_table.status_code, 200, get_open_no_table.content)
+            self.assertEqual(get_open_no_table.data["lens_unavailable"], REASON_NO_TABLE)
+            self.assertIsNone(get_open_no_table.data["sub_total"])
+
+            # Paid/frozen snapshot still returns frozen price even with no active table and offline frame
+            clip_frame.online = False
+            clip_frame.stock = 0
+            clip_frame.save(update_fields=["online", "stock"])
+            paid_cs.refresh_from_db()
+            frozen_res = cart_v2.price(paid_cs)
+            self.assertTrue(frozen_res["frozen"])
+            self.assertEqual(frozen_res["lens_price"], Decimal("14.95"))
+        finally:
+            PriceTableVersion.objects.filter(pk=active_ver.pk).update(status=PriceTableVersion.Status.ACTIVE)
+            store.clear_cache()
+            clip_frame.online = True
+            clip_frame.stock = 4
+            clip_frame.save(update_fields=["online", "stock"])
+        # Silence unused local warning check
+        self.assertIsNotNone(clear_fp)

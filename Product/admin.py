@@ -1,7 +1,9 @@
 from django import forms  # Admin 上传表单
 from django.contrib import admin, messages  # admin + 消息提示
 from django.core.exceptions import PermissionDenied
-from django.http import HttpRequest, HttpResponse  # 类型注解
+from django.http import Http404, HttpRequest, HttpResponse  # 类型注解
+import mimetypes
+import os
 from django.template.response import TemplateResponse  # 渲染模板
 from django.urls import path, reverse
 from django.shortcuts import redirect  # 通用重定向
@@ -45,10 +47,19 @@ class ProductInfoAdminForm(forms.ModelForm):
         label='数值尺码',
         help_text='留空时自动按"镜片宽-鼻梁宽-腿长"推导（如 48-20-142）。',
     )
+    category = forms.ChoiceField(
+        choices=ProductInfo.CATEGORY_CHOICES,
+        required=False,
+        initial=ProductInfo.CATEGORY_OPTICAL,
+        label='商品分类',
+    )
 
     class Meta:
         model = ProductInfo
         fields = '__all__'
+
+    def clean_category(self):
+        return self.cleaned_data.get('category') or ProductInfo.CATEGORY_OPTICAL
 
     def clean(self):
         cleaned = super().clean()
@@ -176,7 +187,7 @@ class CarouselDetailImageInline(RoleFieldPermissionMixin, admin.TabularInline):
     verbose_name = '轮播/详情图'
     verbose_name_plural = '轮播/详情图'
     readonly_fields = ['_preview']
-    fields = ['image', 'alt', 'image_type', 'sort_order', '_preview']
+    fields = ['image', 'alt', 'image_type', 'sort_order', 'white_background', '_preview']
 
     def get_queryset(self, request):
         return super().get_queryset(request).filter(
@@ -360,7 +371,8 @@ class ProductInfoAdmin(
     def online_skus(self, obj):
         return obj.productInstance.filter(online=True).count()
 
-    list_display = ["display_model_number", "name", "price", "supplier", "online_skus", "created_at"]
+    list_display = ["display_model_number", "name", "category", "price", "supplier", "online_skus", "created_at"]
+    list_filter = ["category"]
     search_fields = ["model_number", "name"]
 
     change_list_template = "product_import/productinfo_change_list.html"  # 关键：指向你当前模板真实路径
@@ -383,6 +395,11 @@ class ProductInfoAdmin(
                  name="%s_%s_import_template" % info),
             path("import/<int:batch_id>/rollback/", view(self.import_rollback_view),
                  name="%s_%s_import_rollback" % info),
+            path("import-legacy/", view(self.legacy_import_view),
+                 name="%s_%s_import_legacy" % info),
+            path("import-legacy/preview/<str:token>/<str:filename>",
+                 view(self.legacy_import_preview_view),
+                 name="%s_%s_import_legacy_preview" % info),
         ]
         # ProductInfoCreateMixin.get_urls() adds copy URL
         return custom + super().get_urls()
@@ -539,13 +556,108 @@ class ProductInfoAdmin(
             return redirect("..")
         problems = pi.blockers(batch)
         if request.method == "POST" and not problems:
-            pi.rollback_batch(batch, user=request.user)
+            try:
+                pi.rollback_batch(batch, user=request.user)
+            except pi.RollbackRefused as exc:
+                messages.error(request, f"无法回滚：{exc}")
+                return redirect(reverse("admin:Product_productinfo_import"))
             messages.success(request, f"批次 #{batch.pk} 已回滚")
             return redirect(reverse("admin:Product_productinfo_import"))
         items = batch.items.all()
         return TemplateResponse(request, "product_import/rollback.html", self._import_context(
             request, title=f"回滚导入批次 #{batch.pk}", batch=batch, problems=problems,
             counts={a: items.filter(action=a).count() for a in ("create", "update", "retire")}))
+
+    def _legacy_choices_context(self):
+        from django.apps import apps
+        SupplierInfo = apps.get_model("Supplier", "SupplierInfo")
+        return {
+            "suppliers": list(SupplierInfo.objects.all().order_by("name")),
+            "color_imgs": list(ProductColorImg.objects.all().order_by("title", "id")),
+            "category_choices": ProductInfo.CATEGORY_CHOICES,
+            "letter_size_choices": ProductInfo._meta.get_field("letter_size").choices,
+            "gender_choices": ProductInfo._meta.get_field("gender").choices,
+            "nosepad_choices": ProductInfo._meta.get_field("nose_pad").choices,
+            "frame_style_choices": ProductInfo._meta.get_field("frame_style").choices,
+            "color_base_choices": ProductInstance.COLOR_CHOICES,
+            "material_tags": list(ProductTag.objects.filter(category="Material").order_by("name")),
+            "shape_tags": list(ProductTag.objects.filter(category="Shape").order_by("name")),
+        }
+
+    def legacy_import_view(self, request: HttpRequest) -> HttpResponse:
+        """Import products from legacy Leoptique /sku/add?... links. Superuser only."""
+        if not request.user.is_superuser:
+            raise PermissionDenied
+        from Product.services.product_import import legacy
+
+        ctx = {
+            "title": "旧网站链接导入",
+            "links_text": "",
+            "errors": [],
+            "preview": None,
+            "token": "",
+            "apply_result": None,
+            "applied_batch": None,
+        }
+
+        if request.method == "POST":
+            step = request.POST.get("step", "parse")
+            if step == "apply":
+                token = request.POST.get("token", "")
+                try:
+                    batch, result = legacy.apply_legacy_batch(token, request.POST, user=request.user)
+                    ctx["applied_batch"] = batch
+                    ctx["apply_result"] = result
+                    messages.success(request, f"旧站链接导入完成（批次 #{batch.pk}）")
+                except legacy.LegacyImportError as exc:
+                    ctx["errors"] = exc.errors
+                    ctx["preview"] = exc.preview
+                    ctx["token"] = token
+            else:
+                raw_text = request.POST.get("links_text", "")
+                uploaded = request.FILES.get("links_file")
+                if not raw_text.strip() and uploaded:
+                    raw_text = uploaded.read().decode("utf-8", errors="replace")
+                ctx["links_text"] = raw_text
+                try:
+                    token, meta = legacy.stage_legacy_batch(raw_text, user_id=request.user.pk)
+                    ctx["token"] = token
+                    ctx["preview"] = meta
+                except legacy.LegacyImportError as exc:
+                    ctx["errors"] = exc.errors
+
+        if ctx["preview"] is not None:
+            ctx.update(self._legacy_choices_context())
+
+        return TemplateResponse(
+            request,
+            "product_import/legacy_import.html",
+            self._import_context(request, **ctx),
+        )
+
+    def legacy_import_preview_view(self, request: HttpRequest, token: str, filename: str) -> HttpResponse:
+        """Serve staged legacy image thumbnails privately to the owning superuser."""
+        if not request.user.is_superuser:
+            raise PermissionDenied
+        from Product.services.product_import import legacy
+
+        if not filename or os.path.basename(filename) != filename or ".." in filename:
+            raise Http404("Invalid filename")
+        found = legacy.load_legacy_staging(token, request.user.pk)
+        if found is None:
+            raise Http404("Staged preview not found")
+        folder, meta = found
+        ctype = legacy.staged_preview_content_type(meta, filename)
+        if not ctype:
+            raise Http404("Preview image not found")
+        path = (folder / "files" / filename).resolve()
+        files_root = (folder / "files").resolve()
+        if files_root not in path.parents or not path.is_file():
+            raise Http404("Preview image not found")
+        resp = HttpResponse(path.read_bytes(), content_type=ctype)
+        resp["X-Content-Type-Options"] = "nosniff"
+        resp["Cache-Control"] = "private, max-age=300"
+        return resp
 
 
 def pi_latest_applied():

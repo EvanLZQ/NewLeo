@@ -464,6 +464,7 @@ FIELDS: dict = {
     "Product.ProductInfo.supplier":             "供应商",
     "Product.ProductInfo.model_number":         "型号",
     "Product.ProductInfo.name":                 "名称",
+    "Product.ProductInfo.category":             "商品分类",
     "Product.ProductInfo.rmb_price":            "人民币进价",
     "Product.ProductInfo.price":                "售价（美元）",
     "Product.ProductInfo.description":          "描述",
@@ -519,6 +520,7 @@ FIELDS: dict = {
     "Product.ProductImage.alt":             "Alt 文本",
     "Product.ProductImage.image_type":      "图片类型",
     "Product.ProductImage.sort_order":      "排序",
+    "Product.ProductImage.white_background": "白底图",
     "Product.ProductImage.created_at":      "创建时间",
     "Product.ProductImage.updated_at":      "更新时间",
     # ─── Product.ProductReview ────────────────────────────────────────────
@@ -983,6 +985,11 @@ CHOICES: dict = {
         "failed":     "失败",
     },
     # Product.ProductInfo
+    "Product.ProductInfo.category": {
+        "optical":    "光学眼镜",
+        "sunglasses": "太阳镜",
+        "clipon":     "夹片套镜",
+    },
     "Product.ProductInfo.letter_size": {
         "XS": "XS",
         "S":  "S",
