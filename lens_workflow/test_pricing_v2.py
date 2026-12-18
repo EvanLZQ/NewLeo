@@ -1408,3 +1408,291 @@ class CartTests(_Imported):
         refreshed.coatings.set([coat_a])
         self.assertEqual(refreshed.sub_total, expected_total)
         self.assertEqual(CompleteSet.objects.get(pk=cs_id).sub_total, expected_total)
+
+    def test_clipon_non_rx_direct_add_priced_as_normal_clear_and_guards(self):
+        from decimal import Decimal
+        from Order.models import CompleteSet, OrderInfo
+        from Order.tests import _frame
+        from Prescription.models import PrescriptionUpload
+        from lens_workflow.models import LensCoating, LensFunctionPath, LensType
+        from lens_workflow.pricing_v2 import cart as cart_v2
+        from lens_workflow.pricing_v2.cart import LensUnavailable, REASON_NO_TABLE
+
+        clip_frame = _frame("CART-CLIP-NONRX", "29.95")
+        clip_frame.product.category = "clipon"
+        clip_frame.product.save(update_fields=["category"])
+        clip_frame.online = True
+        clip_frame.stock = 4
+        clip_frame.save(update_fields=["online", "stock"])
+
+        sun_frame = _frame("CART-CLIP-VS-SUN", "24.95")
+        sun_frame.product.category = "sunglasses"
+        sun_frame.product.save(update_fields=["category"])
+        sun_frame.online = True
+        sun_frame.stock = 4
+        sun_frame.save(update_fields=["online", "stock"])
+
+        self.frame.online = True
+        self.frame.stock = 5
+        self.frame.save(update_fields=["online", "stock"])
+
+        clip_sel = {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True}
+        sun_sel = {"category": "NON_RX", "lens_type": "SUN", "non_rx_sunglasses": True}
+
+        # 1. Server prices clip-on direct buy identically to normal NON_RX CLEAR (standard coating N)
+        #    using the lens flow's top-ordered recommended card (premium / Conant Lens 1.56 = $14.95).
+        normal_res = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": clip_frame.sku},
+                "lens_selection": {
+                    "category": "NON_RX", "lens_type": "CLEAR", "coating": "N",
+                    "line": "premium", "index": "1.56",
+                },
+            },
+            format="json",
+        )
+        self.assertEqual(normal_res.status_code, 201, normal_res.content)
+        self.assertEqual(normal_res.data["sub_total"], "44.90")  # 29.95 + 14.95
+
+        # Tampered client price ($0.01 / $0 lens) is ignored; server charges $44.90 (NOT $0 lens fee)
+        res = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": clip_frame.sku},
+                "lens_selection": clip_sel,
+                "sub_total": 0.01,
+                "frontend_price_snapshot": {"frame": 0.01, "lens": 0, "coatings": {}},
+            },
+            format="json",
+        )
+        self.assertEqual(res.status_code, 201, res.content)
+        self.assertEqual(res.data["sub_total"], normal_res.data["sub_total"])
+        self.assertEqual(res.data["sub_total"], "44.90")
+        self.assertFalse(res.data["price_check"]["match"])
+        self.assertEqual(res.data["price_check"]["backend_sub_total"], 44.90)
+        self.assertIs(res.data["is_prescription_required"], False)
+        self.assertEqual(res.data["lens_type"], "Non-prescription")
+        self.assertEqual(res.data["function_path"], "Clear")
+        self.assertIn("Conant Lens · Index 1.57", res.data["lens_summary"])
+        cs_open = CompleteSet.objects.get(pk=res.data["id"])
+        self.assertEqual(cs_open.lens_line, "premium")
+        self.assertEqual(cs_open.price_snapshot["unit_price"], "14.95")
+        self.assertTrue(cs_open.price_snapshot["non_rx_clipon"])
+
+        # Accurate frontend snapshot matches cleanly (no bogus Price Updated prompt)
+        res_match = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": clip_frame.sku},
+                "lens_selection": clip_sel,
+                "sub_total": 44.90,
+                "frontend_price_snapshot": {"frame": 29.95, "lens": 14.95, "coatings": {}},
+            },
+            format="json",
+        )
+        self.assertEqual(res_match.status_code, 201, res_match.content)
+        self.assertTrue(res_match.data["price_check"]["match"])
+
+        # 2. Category isolation:
+        #    - non_rx_clipon rejected for optical and sunglasses
+        for wrong_sku in (self.frame.sku, sun_frame.sku):
+            bad_cat = self.c.post(
+                "/api/order/createcompleteset",
+                {"frame": {"sku": wrong_sku}, "lens_selection": clip_sel},
+                format="json",
+            )
+            self.assertEqual(bad_cat.status_code, 400, (wrong_sku, bad_cat.content))
+        #    - sunglasses $0 shortcut STILL rejected for clip-on
+        bad_sun_on_clip = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": clip_frame.sku}, "lens_selection": sun_sel},
+            format="json",
+        )
+        self.assertEqual(bad_sun_on_clip.status_code, 400, bad_sun_on_clip.content)
+
+        # 3. Conflicting inputs rejected (payload keys/values, Rx, prism, upload, legacy lens config)
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from Prescription.models import PrescriptionPrism
+        rx = self._rx(sphere_r=-1.5, sphere_l=-1.5)
+        rx_prism = self._rx(sphere_r=-1.0, sphere_l=-1.0)
+        PrescriptionPrism.objects.create(
+            prescription=rx_prism,
+            horizontal_value_r=Decimal("1.00"),
+            horizontal_direction_r="IN",
+        )
+        session_token = self.c.session["cart_owner_token"]
+        upload = PrescriptionUpload.objects.create(
+            guest_token=session_token,
+            file=SimpleUploadedFile("rx.pdf", b"%PDF-1.4\n", content_type="application/pdf"),
+            original_name="rx.pdf",
+            content_type="application/pdf",
+            size=9,
+        )
+        for bad_rx in (rx, rx_prism):
+            res_with_rx = self.c.post(
+                "/api/order/createcompleteset",
+                {"frame": {"sku": clip_frame.sku}, "lens_selection": clip_sel, "prescription": {"id": bad_rx.id}},
+                format="json",
+            )
+            self.assertEqual(res_with_rx.status_code, 400)
+        res_with_upload = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": clip_frame.sku}, "lens_selection": clip_sel, "prescription_upload": str(upload.id)},
+            format="json",
+        )
+        self.assertEqual(res_with_upload.status_code, 400)
+
+        for bad_sel in (
+            {"category": "NON_RX", "lens_type": "SUN", "non_rx_clipon": True},
+            {"category": "NON_RX", "lens_type": "PHOTOCHROMIC", "non_rx_clipon": True},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "coating": "BLUE"},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "tint": "SOLID"},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "color": "gray"},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "depth": 80},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "line": "economic"},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "index": "1.56"},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "power": "1.50"},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "non_rx_sunglasses": True},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": True, "prism": True},
+            {"category": "SINGLE_VISION", "lens_type": "CLEAR", "non_rx_clipon": True},
+            {"category": "NON_RX", "lens_type": "CLEAR", "non_rx_clipon": "true"},
+        ):
+            r_bad = self.c.post(
+                "/api/order/createcompleteset",
+                {"frame": {"sku": clip_frame.sku}, "lens_selection": bad_sel},
+                format="json",
+            )
+            self.assertEqual(r_bad.status_code, 400, (bad_sel, r_bad.content))
+
+        svd = LensType.objects.create(code="CLIP_SVD", label="Single Vision", is_prescription_required=False)
+        clear_fp = LensFunctionPath.objects.create(lens_type=svd, function_code="CLEAR", function_label="Clear")
+        blue_coat, _ = LensCoating.objects.get_or_create(
+            code="clip_blue_coat", defaults={"label": "Blue", "price": Decimal("10.00")},
+        )
+        r_legacy_conflict = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": clip_frame.sku}, "lens_selection": clip_sel, "lens_type": svd.id},
+            format="json",
+        )
+        self.assertEqual(r_legacy_conflict.status_code, 400)
+
+        # 4. PATCH from Rx + coated clip-on set: fails without clearing conflicts, succeeds when cleared
+        rx_clip = self.c.post(
+            "/api/order/createcompleteset",
+            {
+                "frame": {"sku": clip_frame.sku},
+                "lens_selection": {
+                    "category": "SINGLE_VISION", "lens_type": "CLEAR", "coating": "BLUE",
+                    "line": "economic", "index": "1.56",
+                },
+                "prescription": {"id": rx.id},
+                "coatings": [blue_coat.id],
+            },
+            format="json",
+        )
+        self.assertEqual(rx_clip.status_code, 201, rx_clip.content)
+        rx_clip_id = rx_clip.data["id"]
+
+        patch_fail = self.c.patch(
+            f"/api/order/updatecompleteset/{rx_clip_id}",
+            {"lens_selection": clip_sel},
+            format="json",
+        )
+        self.assertEqual(patch_fail.status_code, 400)
+
+        patch_ok = self.c.patch(
+            f"/api/order/updatecompleteset/{rx_clip_id}",
+            {"lens_selection": clip_sel, "prescription": None, "coatings": []},
+            format="json",
+        )
+        self.assertEqual(patch_ok.status_code, 200, patch_ok.content)
+        self.assertEqual(patch_ok.data["sub_total"], "44.90")
+        self.assertEqual(patch_ok.data["coatings"], [])
+
+        # 5. Open-cart re-pricing follows active catalog/line ordering dynamically
+        prem_line = LensLine.objects.get(code="premium")
+        prem_line.is_active = False
+        prem_line.save(update_fields=["is_active"])
+        store.clear_cache()
+        try:
+            get_reprice = self.c.get(f"/api/order/completeset/{cs_open.pk}")
+            self.assertEqual(get_reprice.status_code, 200, get_reprice.content)
+            # Falls back to economic Value Lens 1.56 ($4.95) → 29.95 + 4.95 = 34.90
+            self.assertEqual(get_reprice.data["sub_total"], "34.90")
+            self.assertIn("Value Lens · Index 1.57", get_reprice.data["lens_summary"])
+        finally:
+            prem_line.is_active = True
+            prem_line.save(update_fields=["is_active"])
+            store.clear_cache()
+
+        # 6. Stock & offline guard (API 409 + cart.price LensUnavailable)
+        clip_frame.online = False
+        clip_frame.save(update_fields=["online"])
+        r_off = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": clip_frame.sku}, "lens_selection": clip_sel},
+            format="json",
+        )
+        self.assertEqual(r_off.status_code, 409)
+        self.assertEqual(r_off.data.get("code"), "frame_unavailable")
+        with self.assertRaises(LensUnavailable):
+            cart_v2.price(CompleteSet(frame=clip_frame, lens_selection=clip_sel))
+
+        clip_frame.online = True
+        clip_frame.stock = 0
+        clip_frame.save(update_fields=["online", "stock"])
+        r_oos = self.c.post(
+            "/api/order/createcompleteset",
+            {"frame": {"sku": clip_frame.sku}, "lens_selection": clip_sel},
+            format="json",
+        )
+        self.assertEqual(r_oos.status_code, 409)
+        self.assertEqual(r_oos.data.get("code"), "frame_unavailable")
+        with self.assertRaises(LensUnavailable):
+            cart_v2.price(CompleteSet(frame=clip_frame, lens_selection=clip_sel))
+
+        clip_frame.online = True
+        clip_frame.stock = 4
+        clip_frame.save(update_fields=["online", "stock"])
+
+        # 7. Paid/frozen order keeps snapshot intact even when price table is missing or frame goes offline
+        paid_order = OrderInfo.objects.create(payment_status="PAID", refound_amount=Decimal("0.00"))
+        paid_cs = CompleteSet.objects.get(pk=res_match.data["id"])
+        paid_cs.order = paid_order
+        paid_cs.save(update_fields=["order"])
+
+        # 8. Missing active price table: clean 400 error (no crash) on create & open cart, paid stays frozen
+        active_ver = store.active_version()
+        PriceTableVersion.objects.filter(pk=active_ver.pk).update(status=PriceTableVersion.Status.DRAFT)
+        store.clear_cache()
+        try:
+            r_no_table = self.c.post(
+                "/api/order/createcompleteset",
+                {"frame": {"sku": clip_frame.sku}, "lens_selection": clip_sel},
+                format="json",
+            )
+            self.assertEqual(r_no_table.status_code, 400, r_no_table.content)
+            self.assertIn(REASON_NO_TABLE, str(r_no_table.data))
+
+            get_open_no_table = self.c.get(f"/api/order/completeset/{cs_open.pk}")
+            self.assertEqual(get_open_no_table.status_code, 200, get_open_no_table.content)
+            self.assertEqual(get_open_no_table.data["lens_unavailable"], REASON_NO_TABLE)
+            self.assertIsNone(get_open_no_table.data["sub_total"])
+
+            # Paid/frozen snapshot still returns frozen price even with no active table and offline frame
+            clip_frame.online = False
+            clip_frame.stock = 0
+            clip_frame.save(update_fields=["online", "stock"])
+            paid_cs.refresh_from_db()
+            frozen_res = cart_v2.price(paid_cs)
+            self.assertTrue(frozen_res["frozen"])
+            self.assertEqual(frozen_res["lens_price"], Decimal("14.95"))
+        finally:
+            PriceTableVersion.objects.filter(pk=active_ver.pk).update(status=PriceTableVersion.Status.ACTIVE)
+            store.clear_cache()
+            clip_frame.online = True
+            clip_frame.stock = 4
+            clip_frame.save(update_fields=["online", "stock"])
+        # Silence unused local warning check
+        self.assertIsNotNone(clear_fp)

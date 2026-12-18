@@ -5,7 +5,7 @@ from . import config as C
 from lens_workflow.display import display_index
 
 
-def selection_labels(sel, cfg=None):
+def selection_labels(sel, cfg=None, snapshot=None):
     cfg = cfg or C.get_config()
     cats = {c["code"]: c for c in cfg["categories"]}
     cat = cats.get(sel.get("category"), {})
@@ -19,6 +19,21 @@ def selection_labels(sel, cfg=None):
     if sel.get("category") == "NON_RX" and sel.get("non_rx_sunglasses") is True:
         out["function_path"] = "Sun Lenses (Included)"
         bits.append(out["function_path"])
+        out["summary"] = " / ".join(str(b) for b in bits if b)
+        return out
+    if sel.get("category") == "NON_RX" and sel.get("non_rx_clipon") is True:
+        lens_type_code = sel.get("lens_type") or "CLEAR"
+        out["function_path"] = cfg["lens_type_labels"].get(lens_type_code, lens_type_code)
+        bits.append(out["function_path"])
+        snap = snapshot if isinstance(snapshot, dict) else {}
+        line = sel.get("line") or snap.get("line")
+        idx = sel.get("index") or snap.get("index")
+        if line:
+            from lens_workflow.models import LensLine
+            ln = LensLine.objects.filter(code=line).first()
+            name = ln.display_name if ln else line
+            out["index_option"] = f"{name} · Index {display_index(idx)}" if idx else name
+            bits.append(out["index_option"])
         out["summary"] = " / ".join(str(b) for b in bits if b)
         return out
     if sel.get("category") == "READERS":

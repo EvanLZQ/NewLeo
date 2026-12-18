@@ -155,7 +155,7 @@ class CompleteSetSerializer(serializers.ModelSerializer):
         )
         if obj.lens_selection:
             from lens_workflow.pricing_v2.labels import selection_labels
-            labels = selection_labels(obj.lens_selection)
+            labels = selection_labels(obj.lens_selection, snapshot=obj.price_snapshot)
             rep.update({k: v for k, v in labels.items() if k != 'summary'})
             rep['lens_summary'] = labels['summary']
         # Open carts show the price checkout will charge. A pair already on
