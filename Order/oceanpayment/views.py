@@ -3,8 +3,10 @@
 * capabilities / prepare / status: JSON, session auth (member or guest), throttled.
 * notice / back: Oceanpayment's own callbacks: csrf-exempt, no session auth, plain Django views
   (the notice body is XML, which DRF's default parsers refuse).
-Everything fails closed (503) while OCEANPAYMENT_ENABLED is false or the configuration is
-incomplete; ``capabilities`` still answers 200 with ``enabled: false``.
+OCEANPAYMENT_ENABLED is the kill switch for NEW payments only (capabilities / prepare fail
+closed while it is false). notice / back / status keep working for attempts already in flight as
+long as the credentials are configured (503 only when they are not), so turning checkout off
+never strands a payment a customer already made. ``capabilities`` always answers 200.
 """
 import logging
 
@@ -84,7 +86,7 @@ def prepare(request):
 @guard_expected_account
 def status(request, attempt_id):
     """Minimal, ownership-checked status of one attempt (read only; never settles anything)."""
-    if not config.ready():
+    if not config.processing_ready():
         return Response(DISABLED_BODY, status=http.HTTP_503_SERVICE_UNAVAILABLE)
     attempt = OceanPaymentAttempt.objects.select_related('order').filter(pk=attempt_id).first()
     if attempt is None or not OrderInfo.objects.filter(
@@ -101,8 +103,9 @@ def status(request, attempt_id):
 def notice(request):
     """Oceanpayment webhook (``noticeUrl``). Answers exactly ``receive-ok`` once the message has
     been dealt with (including forged / unusable ones, which are dropped), and 500 when a
-    verified message could not be processed (database trouble), so Oceanpayment redelivers."""
-    if not config.ready():
+    verified message could not be processed (database trouble), so Oceanpayment redelivers.
+    A verified notice is evidence only: it is settled through a server-to-server status query."""
+    if not config.processing_ready():
         return _plain('disabled', 503)
     if int(request.META.get('CONTENT_LENGTH') or 0) > 64 * 1024:
         logger.warning('Oceanpayment notice rejected: body too large')
@@ -127,7 +130,7 @@ def back(request):
     """Browser return (``backUrl`` POST after 3-D Secure). Informational only: it verifies and
     records, never marks an order paid, and redirects (303) to the storefront result page, which
     polls ``status``. The redirect target comes from settings, never from the request."""
-    if not config.ready():
+    if not config.processing_ready():
         return _plain('disabled', 503)
     fields = {k: v for k, v in request.POST.items()}
     try:

@@ -294,6 +294,21 @@ class OceanPaymentAttemptAdmin(_ReadOnlyAdmin):
     search_fields = ('merchant_ref', 'payment_id', 'order__order_number')
     # the billing snapshot holds customer PII: kept out of the admin
     exclude = ('billing_snapshot',)
+    actions = ['release_unpaid']
+
+    def has_release_permission(self, request):
+        return request.user.is_superuser
+
+    @admin.action(description='Release unpaid card attempts (only after checking Oceanpayment)',
+                  permissions=['release'])
+    def release_unpaid(self, request, queryset):
+        """Manual release (automatic release is off by default): only evidence-free, unpaid
+        attempts; the order becomes payable / cancellable again."""
+        from Order.oceanpayment import service
+        done = sum(1 for pk in queryset.values_list('pk', flat=True)
+                   if service.manual_release(pk, request.user.get_username()))
+        self.message_user(request, 'Released %d of %d attempt(s); the rest have a payment id, '
+                                   'payment evidence or are not open.' % (done, queryset.count()))
 
 
 @admin.register(OceanPaymentEvent)

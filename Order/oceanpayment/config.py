@@ -48,8 +48,18 @@ def config_problems():
 
 
 def ready():
-    """Enabled AND configured: the only state in which payments may be prepared."""
+    """Enabled AND configured: the only state in which NEW payments may be prepared."""
     return enabled() and not config_problems()
+
+
+def processing_ready():
+    """Configured (flag on or off): notice / back / status / reconcile keep working for
+    attempts already in flight even after the OCEANPAYMENT_ENABLED kill switch is turned off."""
+    return not config_problems()
+
+
+def auto_release_enabled():
+    return bool(getattr(settings, 'OCEANPAYMENT_AUTO_RELEASE_ENABLED', False))
 
 
 def account():

@@ -6,21 +6,28 @@ missed, and apply the answer with the SAME rules as the webhook.
     python manage.py reconcile_oceanpayment --min-age-minutes 15 --late-days 7 --limit 200
 
 Looks at (a) every live attempt (INITIATING / READY / PENDING / UNKNOWN) older than
---min-age-minutes, however old, and (b) FAILED / CLOSED attempts younger than --late-days, so a
-payment that succeeds LATE is still found. payment_results:
+--min-age-minutes, however old, and (b) FAILED / CLOSED attempts that were closed less than
+--late-days ago (counted from closed_at, not creation), so a payment that succeeds LATE is still
+found. Each run takes the LEAST RECENTLY CHECKED attempts first (never-checked first; a failed
+lookup also counts as a check) and reserves a quarter of --limit for late attempts, so neither
+group can starve the other. payment_results:
 
   1  PAID-AT-GATEWAY  signed success: --apply settles it like a notice (a cancelled / changed /
                       wrong-amount order is recorded + needs_review + staff e-mail; never dropped)
  -1  PENDING          not final: attempt marked PENDING, try again later
   0  FAILED           definitive failure (never downgrades a success)
-  2  NOT-FOUND        Oceanpayment has no such transaction. Counted. An UNPAID attempt is released
-                      (CLOSED) only when older than OCEANPAYMENT_ATTEMPT_TTL_HOURS (3) AND two
-                      consecutive signed not-found answers were seen, with no payment evidence
+  2  NOT-FOUND        Not documented as definitive non-existence. Counted only here (never from the
+                      browser / notice), only for an evidence-free attempt older than
+                      OCEANPAYMENT_ATTEMPT_TTL_HOURS (3), answers spaced at least
+                      OCEANPAYMENT_NOT_FOUND_MIN_SPACING_MINUTES (30) apart. After two, the attempt
+                      is released (CLOSED) ONLY when OCEANPAYMENT_AUTO_RELEASE_ENABLED=true (default
+                      false: staff are e-mailed once and release it by hand in the admin)
   6 / other           UNKNOWN-CODE: logged, nothing money-related changes (still protected)
   query failed        LOOKUP-FAILED: bad signature / network / XML -> change nothing, retry
 
-Runs whether or not OCEANPAYMENT_ENABLED is on (a kill switch must not strand payments in
-flight) but needs the account / terminal / secure code settings. Safe to run repeatedly.
+Runs whether or not OCEANPAYMENT_ENABLED is on (the kill switch stops NEW payments only; it must
+not strand payments in flight) but needs the account / terminal / secure code settings. Safe to
+run repeatedly.
 
 Scheduling (NOT installed by this change). Every 10-15 minutes, dry-run first for a few days:
     */15 * * * * cd /path/to/NewLeo && docker-compose exec -T eyeloveware \
@@ -29,6 +36,8 @@ Scheduling (NOT installed by this change). Every 10-15 minutes, dry-run first fo
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand, CommandError
+from django.db.models import F
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 
 from Order.models import OceanPaymentAttempt
@@ -54,15 +63,21 @@ class Command(BaseCommand):
         now = timezone.now()
         young = now - timedelta(minutes=max(opts['min_age_minutes'], 0))
         late_from = now - timedelta(days=max(opts['late_days'], 0))
+        least_recent = (F('last_checked_at').asc(nulls_first=True), 'created_at')
         live = OceanPaymentAttempt.objects.filter(
             state__in=(OceanPaymentAttempt.INITIATING, OceanPaymentAttempt.READY,
                        OceanPaymentAttempt.PENDING, OceanPaymentAttempt.UNKNOWN),
-            created_at__lte=young)
+            created_at__lte=young).order_by(*least_recent)
         late = OceanPaymentAttempt.objects.filter(
-            state__in=(OceanPaymentAttempt.FAILED, OceanPaymentAttempt.CLOSED),
-            created_at__gte=late_from)
-        attempts = list(live.order_by('created_at')[:opts['limit']])
-        attempts += list(late.order_by('created_at')[:max(opts['limit'] - len(attempts), 0)])
+            state__in=(OceanPaymentAttempt.FAILED, OceanPaymentAttempt.CLOSED)).annotate(
+            ended_at=Coalesce('closed_at', 'updated_at')).filter(
+            ended_at__gte=late_from).order_by(*least_recent)
+        limit = max(opts['limit'], 0)
+        live_list, late_list = list(live[:limit]), list(late[:limit])
+        reserve = limit // 4                      # capacity kept for late attempts
+        take_late = min(len(late_list), max(reserve, limit - len(live_list)))
+        take_live = min(len(live_list), limit - take_late)
+        attempts = live_list[:take_live] + late_list[:take_late]
         counts = {}
         for attempt in attempts:
             label = self._one(attempt, opts['apply'])
@@ -76,12 +91,14 @@ class Command(BaseCommand):
         try:
             fields = query_order(attempt.merchant_ref)
         except QueryError as exc:
+            if apply:       # still a "check": rotate it behind the attempts not yet looked at
+                service._touch(attempt.pk, last_checked_at=timezone.now())
             return 'LOOKUP-FAILED(%s)' % str(exc)[:60]
         label = CLASSIFY.get(str(fields.get('payment_results', '')).strip(), 'UNKNOWN-CODE')
         if not apply:
             return label
         try:
-            outcome = service.apply_query_result(attempt.pk, fields)
+            outcome = service.apply_query_result(attempt.pk, fields, source='reconcile')
         except Exception as exc:    # one bad attempt must not stop the run
             self.stderr.write('error on %s: %s' % (attempt.merchant_ref, type(exc).__name__))
             return 'ERROR'

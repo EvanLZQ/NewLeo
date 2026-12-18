@@ -1,6 +1,6 @@
 """Oceanpayment SHA-256 signatures (pure functions, no Django, no I/O).
 
-Formulas (docs: zh_payment_sign.md, zh_webhook_payments_checkout.md, zh_orders_sign_orders.md);
+Formulas (docs: zh_payment_sign.md, zh_webhook_payments_checkout.md, zh_compliance-and-security_sign_orders.md);
 every structure is "fields concatenated in this exact order + secureCode", SHA-256, hex:
 
 * embedded request   : account terminal order_number order_currency order_amount
@@ -16,8 +16,11 @@ every structure is "fields concatenated in this exact order + secureCode", SHA-2
 Empty fields count as empty strings (the vendor samples concatenate every field).
 
 Normalisation (vendor ``OceanHtmlSpecialChars``): trim, then replace each of ``< > ' "`` with ONE
-space. Applied identically to the values that are signed AND to the values actually sent as form
-fields (otherwise a name such as ``O'Brien`` is signed in one form and received in another).
+space. That single pass is NOT idempotent (``"x"`` -> `` x ``, which the vendor trims to ``x``
+when it re-normalises what we sent). Outbound values therefore use ``canonical()`` (the fixed
+point: trim, replace, trim): the sent value, the signed value and the vendor's own normalisation
+of the sent value are all the same string. ``normalize()`` stays the exact single vendor pass and
+is only used to verify messages that Oceanpayment signed.
 """
 import hashlib
 import hmac
@@ -42,15 +45,22 @@ _HEX64 = re.compile(r'^[0-9a-fA-F]{64}$')
 
 
 def normalize(value):
-    """trim, then replace < > ' " with a single space each. None -> ''."""
+    """The vendor's single pass: trim, then replace < > ' " with a single space each.
+    None -> ''. (Not idempotent: see ``canonical``.)"""
     if value is None:
         return ''
     return str(value).strip(_TRIM).translate(_REPLACE)
 
 
+def canonical(value):
+    """Idempotent form for OUTBOUND values: ``canonical(canonical(x)) == canonical(x)`` and the
+    vendor's ``normalize`` leaves it unchanged, so what we sign is exactly what is sent."""
+    return normalize(value).strip(_TRIM)
+
+
 def normalize_fields(fields):
-    """A copy of ``fields`` with every value normalised (use for BOTH signing and sending)."""
-    return {k: normalize(v) for k, v in fields.items()}
+    """A copy of ``fields`` with every value canonicalised (use for BOTH signing and sending)."""
+    return {k: canonical(v) for k, v in fields.items()}
 
 
 def _digest(parts, secure_code):
@@ -58,17 +68,18 @@ def _digest(parts, secure_code):
     return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 
-def sign(field_names, values, secure_code, *, normalized=True):
+def sign(field_names, values, secure_code, *, normalized=True, normalizer=None):
     """Hex SHA-256 over ``values[name]`` for ``field_names`` (missing = '') + secure code."""
-    parts = [(normalize(values.get(n)) if normalized else str(values.get(n) or ''))
+    norm = normalizer or normalize
+    parts = [(norm(values.get(n)) if normalized else str(values.get(n) or ''))
              for n in field_names]
     return _digest(parts, secure_code)
 
 
 def sign_request(values, secure_code):
-    """signValue for the embedded checkout. ``values`` must already be normalised (the same
-    dict that is sent); normalising again is idempotent."""
-    return sign(REQUEST_FIELDS, values, secure_code)
+    """signValue for the embedded checkout. ``values`` should already be canonical (the same
+    dict that is sent); canonicalising again changes nothing."""
+    return sign(REQUEST_FIELDS, values, secure_code, normalizer=canonical)
 
 
 def sign_query(values, secure_code):

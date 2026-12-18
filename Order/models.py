@@ -392,13 +392,19 @@ class OceanPaymentAttempt(models.Model):
     Oceanpayment transaction may exist for this order" is known locally even if the browser
     never reports back. A LIVE attempt (see LIVE_STATES) protects the order from every cancel
     path and excludes a PayPal attempt (Order.payments); at most one live attempt exists per
-    order (partial unique constraint below, plus the OrderInfo row lock)."""
+    order (partial unique constraint over ACTIVE_STATES, plus the OrderInfo row lock); a REVIEW
+    attempt is live (protects the order) but never blocks one."""
     INITIATING, READY, PENDING, FAILED = 'INITIATING', 'READY', 'PENDING', 'FAILED'
     SUCCEEDED, REVIEW, UNKNOWN, CLOSED = 'SUCCEEDED', 'REVIEW', 'UNKNOWN', 'CLOSED'
     STATES = [(s, s.title()) for s in (
         INITIATING, READY, PENDING, FAILED, SUCCEEDED, REVIEW, UNKNOWN, CLOSED)]
-    # States in which money may still appear (or staff still have to decide).
+    # States in which money may still appear (or staff still have to decide). Protects the order
+    # from cancel / PayPal / a new card prepare (Order.payments.live_ocean_attempt_exists).
     LIVE_STATES = (INITIATING, READY, PENDING, UNKNOWN, REVIEW)
+    # States that occupy the single "active attempt" slot of the order (partial unique
+    # constraint). REVIEW is deliberately NOT here: a verified late payment that must be parked
+    # for staff may never collide with a replacement attempt (that would roll the payment back).
+    ACTIVE_STATES = (INITIATING, READY, PENDING, UNKNOWN)
     METHODS = [('card', 'Card'), ('applepay', 'Apple Pay'), ('googlepay', 'Google Pay')]
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
@@ -417,6 +423,7 @@ class OceanPaymentAttempt(models.Model):
     billing_snapshot = models.JSONField(default=dict, blank=True)
     not_found_count = models.PositiveSmallIntegerField(default=0)
     last_checked_at = models.DateTimeField(null=True, blank=True)
+    last_not_found_at = models.DateTimeField(null=True, blank=True)
     note = models.CharField(max_length=500, blank=True, default='')
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -427,7 +434,7 @@ class OceanPaymentAttempt(models.Model):
         constraints = [
             models.UniqueConstraint(
                 fields=['order'], name='uniq_live_ocean_attempt_per_order',
-                condition=models.Q(state__in=('INITIATING', 'READY', 'PENDING', 'UNKNOWN', 'REVIEW'))),
+                condition=models.Q(state__in=('INITIATING', 'READY', 'PENDING', 'UNKNOWN'))),
             models.UniqueConstraint(
                 fields=['order', 'idempotency_key'], name='uniq_ocean_attempt_idem_key'),
         ]

@@ -39,13 +39,21 @@ ISO2 = re.compile(r'^[A-Za-z]{2}$')
 IDEM_KEY = re.compile(r'^[A-Za-z0-9_-]{8,64}$')
 _COUNTRY_ISO = {'United States': 'US', 'Canada': 'CA'}
 
-# Whitelisted, non-secret fields kept on an event (the card number is masked by Oceanpayment).
+# Whitelisted, non-secret fields kept on a VERIFIED event. ``card_number`` is only ever kept in
+# the masked form (first 6 + *** + last 4); see _mask_card.
 EVENT_FIELDS = (
     'notice_type', 'push_dateTime', 'response_type', 'account', 'terminal', 'methods',
     'order_number', 'order_currency', 'order_amount', 'card_number', 'card_type', 'card_country',
     'payment_country', 'payment_id', 'payment_status', 'payment_authType', 'payment_details',
     'payment_solutions', 'payment_risk', 'payment_amount', 'payment_exchangeRate',
-    'payment_results', 'auth_status', 'payment_dateTime')
+    'payment_results', 'auth_status', 'payment_dateTime',
+    'refund_status', 'chargeBack_status', 'duplicate_status')
+# An UNVERIFIED message (refund / dispute notices are not signature-checked) keeps only this.
+UNVERIFIED_FIELDS = ('notice_type', 'push_dateTime', 'order_number', 'order_currency',
+                     'order_amount', 'payment_id', 'payment_status')
+MAX_UNVERIFIED_EVENTS_PER_ATTEMPT = 20
+FINANCIAL_FLAGS = ('refund_status', 'chargeBack_status', 'duplicate_status')
+_MASKED_CARD = re.compile(r'^\d{6}\*{1,9}\d{4}$')
 
 
 class ServiceError(Exception):
@@ -64,11 +72,11 @@ class ServiceError(Exception):
 # ── prepare ───────────────────────────────────────────────────────────────────
 
 def _clean(value, limit):
-    return signatures.normalize(value)[:limit] if value is not None else ''
+    return signatures.canonical(value)[:limit] if value is not None else ''
 
 
 def _split_name(full_name):
-    parts = signatures.normalize(full_name).split()
+    parts = signatures.canonical(full_name).split()
     if len(parts) < 2:
         return (parts[0] if parts else ''), ''
     return parts[0], ' '.join(parts[1:])
@@ -199,7 +207,7 @@ def _problem(problem):
 def prepare_attempt(owned_q, order_id, data, client_ip):
     """Create (or replay) the card attempt for the caller's order. Returns the 200 body.
     ``owned_q``: Q over OrderInfo describing what the caller may pay for (access.py)."""
-    if not config.ready():
+    if not config.ready():      # the kill switch stops NEW payments only
         raise ServiceError(503, 'oceanpayment_disabled', 'Card payments are not available.')
     key = data.get('idempotency_key')
     if not isinstance(key, str) or not IDEM_KEY.match(key):
@@ -219,23 +227,14 @@ def prepare_attempt(owned_q, order_id, data, client_ip):
 
         same_key = OceanPaymentAttempt.objects.filter(order=order, idempotency_key=key).first()
         if same_key is not None:
-            return _replay(order, same_key)
+            return _replay(order, same_key, data.get('billing'), client_ip, same_key=True)
 
-        problem = payments.payable_state_problem(order, check_quote=False, allow_ocean_attempt=True)
-        if problem:
-            raise _problem(problem)
-        if order.paypal_attempt_id or order.paypal_attempt_started_at or order.paypal_order_id:
-            # PayPal may hold an order for this checkout: the marker is permanent (staff release).
-            raise _in_progress(order)
-        if order.paypal_checkout_version != payments.CHECKOUT_VERSION:
-            raise ServiceError(409, 'order_not_payable',
-                               'This checkout is out of date. Please start it again.',
-                               payment_state='none')
+        _require_payable(order)
 
         live = OceanPaymentAttempt.objects.select_for_update().filter(
             order=order, state__in=OceanPaymentAttempt.LIVE_STATES).first()
         if live is not None:
-            return _replay(order, live)
+            return _replay(order, live, data.get('billing'), client_ip, same_key=False)
 
         problem = payments.payable_state_problem(order, allow_ocean_attempt=True)
         if problem:                              # items, quote, coupon rules
@@ -259,20 +258,50 @@ def prepare_attempt(owned_q, order_id, data, client_ip):
     # Committed: the attempt exists before the browser ever sees the signed parameters.
     OceanPaymentAttempt.objects.filter(
         pk=created.pk, state=OceanPaymentAttempt.INITIATING).update(
-        state=OceanPaymentAttempt.READY)
+        state=OceanPaymentAttempt.READY, updated_at=timezone.now())
     created.refresh_from_db()
     logger.info('Oceanpayment attempt %s prepared for order %s', created.id, order.pk)
     return _prepare_body(created)
 
 
-def _replay(order, attempt):
+def _require_payable(order):
+    """Eligibility of the (locked) order for handing out / continuing card parameters."""
+    problem = payments.payable_state_problem(order, check_quote=False, allow_ocean_attempt=True)
+    if problem:
+        raise _problem(problem)
+    if order.paypal_attempt_id or order.paypal_attempt_started_at or order.paypal_order_id:
+        # PayPal may hold an order for this checkout: the marker is permanent (staff release).
+        raise _in_progress(order)
+    if order.paypal_checkout_version != payments.CHECKOUT_VERSION:
+        raise ServiceError(409, 'order_not_payable',
+                           'This checkout is out of date. Please start it again.',
+                           payment_state='none')
+
+
+BILLING_KEYS = ('first_name', 'last_name', 'email', 'country', 'state', 'city', 'address',
+                'zip', 'phone')
+
+
+def _replay(order, attempt, billing, client_ip, *, same_key):
     """Answer for an attempt that already exists (same idempotency key, or the order's one live
-    attempt): the same signed fields while it has not been used, else a clear refusal."""
+    attempt). Unused parameters (INITIATING / READY) are only handed out again when the order is
+    STILL payable, the amount is unchanged and the request describes the SAME billing details as
+    the stored snapshot; we cannot know whether the browser already submitted them to
+    Oceanpayment, so anything different is refused rather than silently swapped."""
     if attempt.state in (OceanPaymentAttempt.INITIATING, OceanPaymentAttempt.READY):
+        _require_payable(order)
         if attempt.expected_amount != payments.expected_amount(order.total_amount):
             raise ServiceError(409, 'checkout_changed',
                                'Your checkout changed. Please review it and try again.',
                                payment_state='unresolved')
+        wanted = resolve_billing(order, billing, client_ip)
+        stored = attempt.billing_snapshot or {}
+        if any(wanted.get(k) != stored.get(k) for k in BILLING_KEYS):
+            if same_key:
+                raise ServiceError(409, 'idempotency_conflict',
+                                   'This request key was already used with different details.',
+                                   attempt_id=str(attempt.id))
+            raise _in_progress(order, attempt_id=str(attempt.id))
         return _prepare_body(attempt)
     if attempt.state in (OceanPaymentAttempt.PENDING, OceanPaymentAttempt.UNKNOWN,
                          OceanPaymentAttempt.REVIEW):
@@ -287,13 +316,26 @@ def _replay(order, attempt):
 
 # ── events ────────────────────────────────────────────────────────────────────
 
-def _event_payload(fields):
-    return {k: str(fields.get(k, ''))[:200] for k in EVENT_FIELDS if k in fields}
+def _mask_card(value):
+    """Only Oceanpayment's own mask (6 digits + stars + 4 digits) is kept; anything else (an
+    unmasked number from a forged message, free text) is reduced to the last four digits."""
+    value = str(value or '').strip()
+    if _MASKED_CARD.match(value):
+        return value
+    digits = re.sub(r'\D', '', value)
+    return ('***' + digits[-4:]) if len(digits) >= 4 else ''
 
 
-def _record_event(attempt, source, fields, *, verified, outcome=''):
+def _event_payload(fields, allowed=EVENT_FIELDS):
+    payload = {k: str(fields.get(k, ''))[:200] for k in allowed if k in fields}
+    if 'card_number' in payload:
+        payload['card_number'] = _mask_card(payload['card_number'])
+    return payload
+
+
+def _record_event(attempt, source, fields, *, verified, outcome='', allowed=EVENT_FIELDS):
     """Store the whitelisted message once (a redelivery of the same message is a no-op)."""
-    payload = _event_payload(fields)
+    payload = _event_payload(fields, allowed)
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     event, created = OceanPaymentEvent.objects.get_or_create(
         source=source, payload_hash=digest,
@@ -307,16 +349,22 @@ def _record_event(attempt, source, fields, *, verified, outcome=''):
     return event, created
 
 
-def _alert(subject, body, dedupe_key):
-    """Staff e-mail, deduplicated for a day and rate-limited (a public endpoint must not be a
-    mail cannon). Failure to send never breaks processing."""
+# Hourly caps. Money-related alerts have their own budget so that a flood of low-value
+# messages (unverified refund notices, ...) can never use up the capacity for payment incidents.
+ALERT_BUDGET = {'critical': 30, 'info': 10}
+
+
+def _alert(subject, body, dedupe_key, *, critical=True):
+    """Staff e-mail, deduplicated for a day and rate-limited per class (a public endpoint must not
+    be a mail cannon). Failure to send never breaks processing."""
+    kind = 'critical' if critical else 'info'
     try:
         if not cache.add('ocean-alert-' + hashlib.sha256(dedupe_key.encode()).hexdigest(),
                          1, 24 * 3600):
             return
-        hour_key = 'ocean-alert-hour-%s' % timezone.now().strftime('%Y%m%d%H')
+        hour_key = 'ocean-alert-%s-hour-%s' % (kind, timezone.now().strftime('%Y%m%d%H'))
         cache.add(hour_key, 0, 3700)
-        if cache.incr(hour_key) > 30:
+        if cache.incr(hour_key) > ALERT_BUDGET[kind]:
             logger.error('Oceanpayment alert suppressed (rate limit): %s', subject)
             return
     except Exception:       # a broken cache must not suppress the alert
@@ -329,13 +377,18 @@ def _alert(subject, body, dedupe_key):
         logger.exception('Could not e-mail staff about Oceanpayment event')
 
 
+def _touch(attempt_pk, **updates):
+    """Queryset update that still maintains ``updated_at`` (auto_now is bypassed by update())."""
+    OceanPaymentAttempt.objects.filter(pk=attempt_pk).update(updated_at=timezone.now(), **updates)
+
+
 # ── notice (webhook) ──────────────────────────────────────────────────────────
 
-def handle_notice(fields):
+def handle_notice(fields, query=None):
     """Process a parsed webhook body. Returns True to acknowledge ("receive-ok"); raises on a
     transient/unexpected failure after a signature-verified transaction, so the view answers
     500 and Oceanpayment redelivers (5 attempts over 24h; reconcile_oceanpayment is the backstop).
-    """
+    ``query`` is an injectable replacement for ``client.query_order`` (tests)."""
     notice_type = (fields.get('notice_type') or '').strip().lower()
     if notice_type != 'transaction':
         return _handle_other_notice(notice_type, fields)
@@ -344,28 +397,34 @@ def handle_notice(fields):
         logger.warning('Oceanpayment notice rejected: bad signature (ref %s)',
                        str(fields.get('order_number', ''))[:40])
         return True
-    return process_transaction(fields, source='notice')
+    return process_transaction(fields, source='notice', query=query)
 
 
 def _handle_other_notice(notice_type, fields):
     """Refund / dispute / chargeback / high-risk / fraud / customs notices. They never settle
     anything. Their signature structures differ and are not verified here, so such a message is
-    only recorded (and staff alerted) when it names one of OUR attempts; anything else is logged
-    and dropped so the public URL cannot be used to fill the database or the mailbox."""
+    only recorded (minimal fields, capped per attempt, low-priority alert) when it names one of
+    OUR attempts; anything else is logged and dropped so the public URL cannot be used to fill
+    the database or the mailbox."""
     ref = str(fields.get('order_number', ''))[:50]
     attempt = OceanPaymentAttempt.objects.filter(merchant_ref=ref).first() if ref else None
     if attempt is None:
         logger.warning('Oceanpayment %r notice ignored: unknown reference', notice_type[:30])
         return True
+    if OceanPaymentEvent.objects.filter(
+            attempt=attempt, verified=False).count() >= MAX_UNVERIFIED_EVENTS_PER_ATTEMPT:
+        logger.warning('Oceanpayment unverified notice dropped: cap reached for attempt %s',
+                       attempt.id)
+        return True
     event, created = _record_event(attempt, 'notice', fields, verified=False,
-                                   outcome='non_transaction_notice')
+                                   outcome='non_transaction_notice', allowed=UNVERIFIED_FIELDS)
     if created:
         _alert('Oceanpayment %s notice for %s' % (notice_type[:30] or 'unknown', ref),
                'Oceanpayment sent a "%s" notice for order reference %s (attempt %s, order %s). '
                'It was NOT applied automatically and its signature was not verified. Check the '
                'Oceanpayment back office, and refund / dispute handling by hand.'
                % (notice_type[:30], ref, attempt.id, attempt.order_id),
-               'other-%s' % event.payload_hash)
+               'other-%s' % event.payload_hash, critical=False)
     return True
 
 
@@ -390,10 +449,18 @@ def _mismatches(attempt, fields):
     return problems
 
 
-def process_transaction(fields, source):
-    """Apply a signature-verified transaction message (webhook notice). Idempotent and monotone:
-    SUCCEEDED / REVIEW are never downgraded; a later success after FAILED / CLOSED is applied.
-    Returns True when handled (ack), raises on database trouble (-> 500, redelivery)."""
+def process_transaction(fields, source, query=None):
+    """A signature-verified ``transaction`` notice.
+
+    The notice signature is the same formula Oceanpayment uses for the browser's ``backUrl``
+    POST and the SDK result, and ``payment_amount`` / ``notice_type`` are not signed, so a
+    signed message proves only that Oceanpayment once produced it, NOT that it arrived by
+    webhook. A notice therefore never settles anything by itself: it is stored as evidence, the
+    attempt is kept protected (a claimed success moves INITIATING / READY / UNKNOWN to PENDING)
+    and the verdict comes from an independent signed server-to-server status query
+    (apply_query_result). When that query fails or is still pending, the attempt stays
+    protected and reconcile_oceanpayment settles it later. Raises only on database trouble
+    (-> 500, redelivery). Returns True (ack)."""
     ref = str(fields.get('order_number', ''))[:50]
     attempt0 = OceanPaymentAttempt.objects.filter(merchant_ref=ref).first() if ref else None
     if attempt0 is None:
@@ -408,40 +475,46 @@ def process_transaction(fields, source):
         return True
     status = str(fields.get('payment_status', '')).strip()
     payment_id = str(fields.get('payment_id', '')).strip()[:50]
-    auth_type = str(fields.get('payment_authType', '')).strip()
-    on_commit_paid = None
 
     with transaction.atomic():
         order = OrderInfo.objects.select_for_update().get(pk=attempt0.order_id)   # order FIRST
         attempt = OceanPaymentAttempt.objects.select_for_update().get(pk=attempt0.pk)
+        if attempt.state == OceanPaymentAttempt.SUCCEEDED and (
+                not payment_id or attempt.payment_id == payment_id):
+            _record_event(attempt, source, fields, verified=True, outcome='success_noop')
+            return True                       # a redelivery of what is already settled
         problems = _mismatches(attempt, fields)
-        outcome = 'ignored'
-
-        if status == '1':
-            outcome, paid_now = _apply_success(order, attempt, fields, payment_id, auth_type,
-                                               problems, source)
-            if paid_now:
-                on_commit_paid = order.pk
-        elif problems:
-            outcome = 'mismatch_ignored'
-            logger.error('Oceanpayment %s for attempt %s does not match (%s); not applied',
+        outcome = 'notice_mismatch' if problems else 'notice_unconfirmed'
+        if problems:
+            logger.error('Oceanpayment %s for attempt %s does not match our record (%s)',
                          source, attempt.id, '; '.join(problems))
-            _alert('Oceanpayment message does not match attempt %s' % attempt.merchant_ref,
-                   'A signed Oceanpayment %s for %s (status %s) differs from our record: %s. '
-                   'Not applied.' % (source, attempt.merchant_ref, status[:3], '; '.join(problems)),
-                   'mismatch-%s-%s-%s' % (attempt.pk, status, payment_id))
-        elif status == '0':
-            outcome = _apply_failure(attempt, payment_id, fields)
-        elif status == '-1':
-            outcome = _apply_pending(attempt, payment_id, auth_type, fields)
-        else:
-            outcome = 'unknown_status'
-            logger.warning('Oceanpayment %s for attempt %s: unknown status %r',
-                           source, attempt.id, status[:6])
+        if status == '1':
+            # protect the order while the claim is unconfirmed; a late claim on a closed attempt
+            # jumps the reconcile queue instead of re-opening (a replacement may be live)
+            if attempt.state in (OceanPaymentAttempt.INITIATING, OceanPaymentAttempt.READY,
+                                 OceanPaymentAttempt.UNKNOWN):
+                _set_state(attempt, OceanPaymentAttempt.PENDING,
+                           note='success notice awaiting confirmation by status query')
+            elif attempt.state in (OceanPaymentAttempt.FAILED, OceanPaymentAttempt.CLOSED):
+                _touch(attempt.pk, last_checked_at=None)
         _record_event(attempt, source, fields, verified=True, outcome=outcome)
 
-    if on_commit_paid is not None:
-        _finalize_after_commit(on_commit_paid)
+    from .client import QueryError, query_order
+    try:
+        answer = (query or query_order)(attempt0.merchant_ref)
+    except QueryError as exc:
+        logger.warning('Oceanpayment status query after %s failed for attempt %s (%s); '
+                       'left for reconcile', source, attempt0.id, str(exc)[:60])
+        return True
+    result = apply_query_result(attempt0.pk, answer, source=source)
+    if status == '1' and result in ('not_found', 'not_found_noop', 'failed', 'failure_noop',
+                                    'unknown_result', 'mismatch_ignored'):
+        _alert('Oceanpayment success notice not confirmed for %s' % ref,
+               'A signed Oceanpayment %s claims a successful payment (%s) for %s, but the '
+               'server-to-server status query says: %s. NOTHING was marked paid; the attempt '
+               'stays protected. Check the Oceanpayment back office.'
+               % (source, payment_id[:30], ref, result),
+               'unconfirmed-%s-%s' % (attempt0.pk, payment_id))
     return True
 
 
@@ -462,7 +535,7 @@ def _set_state(attempt, state, payment_id='', note=''):
         updates['note'] = note[:500]
     if state not in OceanPaymentAttempt.LIVE_STATES and not attempt.closed_at:
         updates['closed_at'] = timezone.now()
-    OceanPaymentAttempt.objects.filter(pk=attempt.pk).update(**updates)
+    _touch(attempt.pk, **updates)
     attempt.refresh_from_db()
 
 
@@ -496,8 +569,31 @@ def _apply_pending(attempt, payment_id, auth_type, fields):
     return 'pending_noop'
 
 
-def _apply_success(order, attempt, fields, payment_id, auth_type, problems, source):
-    """status 1. Returns (outcome, newly_paid). Called with order + attempt locked."""
+def _notice_amount_reasons(attempt, payment_id):
+    """A success NOTICE also carries ``payment_amount`` (the amount actually charged; the query
+    answer does not). If a stored verified notice for this payment reports a charged amount that
+    differs from the order amount (or none), the settlement goes to staff."""
+    reasons = []
+    events = OceanPaymentEvent.objects.filter(
+        attempt=attempt, source='notice', verified=True, payment_status='1')[:20]
+    for event in events:
+        if event.payment_id and payment_id and event.payment_id != payment_id:
+            continue
+        paid = _money(event.payload.get('payment_amount'))
+        ordered = _money(event.payload.get('order_amount'))
+        if paid is None or paid != ordered:
+            reasons.append(('payment_mismatch',
+                            'payment_amount %s differs from order_amount %s'
+                            % (str(event.payload.get('payment_amount'))[:12],
+                               str(event.payload.get('order_amount'))[:12])))
+            break
+    return reasons
+
+
+def _apply_success(order, attempt, fields, payment_id, auth_type, problems, source,
+                   extra_reasons=()):
+    """status 1, already confirmed by a signed status query. Returns (outcome, newly_paid).
+    Called with order + attempt locked."""
     if attempt.state == OceanPaymentAttempt.SUCCEEDED and (
             not payment_id or attempt.payment_id == payment_id):
         return 'success_noop', False
@@ -508,16 +604,23 @@ def _apply_success(order, attempt, fields, payment_id, auth_type, problems, sour
 
     reasons = []
     if not payment_id:
-        reasons.append(('payment_mismatch', 'success notice without a payment id'))
+        reasons.append(('payment_mismatch', 'success without a payment id'))
     reasons.extend(('payment_mismatch', p) for p in problems)
+    reasons.extend(extra_reasons)
     if auth_type not in SUCCESS_AUTH_TYPES:
         reasons.append(('payment_mismatch', 'unexpected authType %r' % auth_type[:6]))
-    paid_amount = _money(fields.get('payment_amount'))
-    if paid_amount is None or paid_amount != _money(fields.get('order_amount')):
+    gateway_amount = _money(fields.get('order_amount'))
+    current = payments.expected_amount(order.total_amount)
+    if attempt.expected_amount != current:
+        # gateway amount == attempt amount == the order's CURRENT total, all three, or staff look
         reasons.append(('payment_mismatch',
-                        'payment_amount %s differs from order_amount %s'
-                        % (str(fields.get('payment_amount'))[:12],
-                           str(fields.get('order_amount'))[:12])))
+                        'order total is now %s, the card payment was prepared for %s'
+                        % (current, attempt.expected_amount)))
+    elif gateway_amount is not None and gateway_amount != current:
+        reasons.append(('payment_mismatch',
+                        'gateway amount %s differs from the order total %s'
+                        % (gateway_amount, current)))
+    reasons.extend(_notice_amount_reasons(attempt, payment_id))
 
     if existing is not None and existing.order_id != order.pk:
         # The same Oceanpayment payment id on another order: never settle two orders with it.
@@ -527,6 +630,16 @@ def _apply_success(order, attempt, fields, payment_id, auth_type, problems, sour
                'reused-%s-%s' % (attempt.pk, payment_id))
         _set_state(attempt, OceanPaymentAttempt.REVIEW, note='payment id already used elsewhere')
         return 'review_reused_payment_id', False
+
+    # Overlap: a late success for an attempt that is no longer the order's one live attempt.
+    others = OceanPaymentAttempt.objects.filter(
+        order=order, state__in=OceanPaymentAttempt.LIVE_STATES).exclude(pk=attempt.pk)
+    if others.exists():
+        reasons.append(('overlapping_attempt',
+                        'another card attempt (%s) is still open for this order'
+                        % ', '.join(a.merchant_ref for a in others[:3])))
+    if order.paypal_attempt_id or order.paypal_order_id:
+        reasons.append(('overlapping_attempt', 'a PayPal attempt also exists for this order'))
 
     other_payment = (OrderPayment.objects.filter(order=order).exclude(
         transaction_id=payment_id).exists() or order.payment_status == 'PAID')
@@ -539,7 +652,7 @@ def _apply_success(order, attempt, fields, payment_id, auth_type, problems, sour
                         'already has a payment' % payment_id[:30]))
 
     evidence = {
-        'source': source, 'verified_by': 'oceanpayment-signature',
+        'source': source, 'verified_by': 'oceanpayment-signature+status-query',
         'attempt_id': str(attempt.id), 'merchant_ref': attempt.merchant_ref,
         'expected_amount': str(attempt.expected_amount),
         'fields': _event_payload(fields),
@@ -548,7 +661,7 @@ def _apply_success(order, attempt, fields, payment_id, auth_type, problems, sour
     if not payment_id:      # nothing to key the payment row on: park the attempt for staff
         _set_state(attempt, OceanPaymentAttempt.REVIEW, note='success without payment id')
         OrderInfo.objects.filter(pk=order.pk).update(
-            needs_review=True, review_note=('[payment_mismatch] success notice without payment id')[:1000])
+            needs_review=True, review_note=('[payment_mismatch] success without payment id')[:1000])
         _alert('Oceanpayment success without payment id (%s)' % attempt.merchant_ref,
                'A signed success for %s carried no payment id; the order is flagged for review.'
                % attempt.merchant_ref, 'noid-%s' % attempt.pk)
@@ -558,14 +671,26 @@ def _apply_success(order, attempt, fields, payment_id, auth_type, problems, sour
             payment = OrderPayment.objects.create(
                 transaction_id=payment_id, order=order, customer=order.customer,
                 payment_gateway=GATEWAY, payment_method=METHOD,
-                transaction_amount=(paid_amount if paid_amount is not None
-                                    else (_money(fields.get('order_amount')) or Decimal('0'))),
+                # the signed order amount (the status query carries no separate charged amount)
+                transaction_amount=gateway_amount if gateway_amount is not None else Decimal('0'),
                 currency=(str(fields.get('order_currency') or 'USD'))[:10],
                 payer_email=snap_email, gateway_transaction_id=attempt.merchant_ref,
                 payment_response=evidence, transaction_status='completed')
     except IntegrityError:
-        # Another message recorded this payment id between our check and the insert.
-        return 'success_noop', False
+        # Re-read the row that is in the way before believing it is "our" payment.
+        conflict = OrderPayment.objects.filter(transaction_id=payment_id).first()
+        if conflict is None:
+            raise                        # not a duplicate payment id: a real DB problem -> retry
+        if conflict.order_id == order.pk and conflict.payment_gateway == GATEWAY:
+            return 'success_noop', False
+        _alert('Oceanpayment payment id conflict (%s)' % attempt.merchant_ref,
+               'Payment %s collides with an existing payment row for order %s (gateway %s); '
+               'attempt %s (order %s) is parked for review.'
+               % (payment_id[:30], conflict.order_id, str(conflict.payment_gateway)[:20],
+                  attempt.merchant_ref, order.pk),
+               'conflict-%s-%s' % (attempt.pk, payment_id))
+        _set_state(attempt, OceanPaymentAttempt.REVIEW, note='payment id conflict')
+        return 'review_payment_conflict', False
 
     outcome = payments.apply_settlement(
         order, payment, evidence, reasons, duplicate=duplicate, payment_type=PAYMENT_TYPE,
@@ -578,47 +703,75 @@ def _apply_success(order, attempt, fields, payment_id, auth_type, problems, sour
     return outcome, False
 
 
-# ── query results (reconcile + back handler) ──────────────────────────────────
+# ── query results (reconcile + back + notice confirmation) ─────────────────────
 
-def apply_query_result(attempt_id, fields):
+def _financial_flag_reasons(fields):
+    """Refund / chargeback / duplicate indicators of a status answer. Anything but a plain '0'
+    (including a missing indicator) is ambiguous money and goes to staff."""
+    reasons = []
+    for key in FINANCIAL_FLAGS:
+        value = str(fields.get(key, '')).strip()
+        if value == '0':
+            continue
+        if value == '':
+            reasons.append(('payment_mismatch', '%s missing from the status answer' % key))
+        else:
+            reasons.append(('payment_mismatch', '%s is %s (refund / dispute / duplicate)'
+                            % (key, value[:6])))
+    return reasons
+
+
+def apply_query_result(attempt_id, fields, source='reconcile'):
     """Apply a VERIFIED order-status query answer (client.query_order) to an attempt.
 
+    ``source``: 'reconcile' (the management command), 'back' (browser return) or 'notice'
+    (confirmation of a webhook notice). Only 'reconcile' may count "not found" answers.
+
     payment_results: 1 success, -1 pending, 0 failed, 2 not found, anything else unknown.
-    Success is settled through the same path as a notice (auth_status must be '0': a plain
-    sale); not-found counts towards closing the attempt, never closes it on its own; every
-    other answer is logged and left alone. Returns a short outcome string."""
+    Identity (account / terminal / currency / signed order amount) is validated before ANY
+    state-changing answer. Success additionally needs auth_status '0' (a plain sale) and clean
+    refund / chargeback / duplicate indicators, otherwise the verified payment is recorded and
+    parked for staff. Not-found never closes an attempt unless auto-release is enabled and the
+    spaced, post-TTL, evidence-free rules in _count_not_found hold. Returns an outcome string."""
     result = str(fields.get('payment_results', '')).strip()
+    newly = None
     with transaction.atomic():
         attempt0 = OceanPaymentAttempt.objects.get(pk=attempt_id)
         order = OrderInfo.objects.select_for_update().get(pk=attempt0.order_id)
         attempt = OceanPaymentAttempt.objects.select_for_update().get(pk=attempt_id)
-        OceanPaymentAttempt.objects.filter(pk=attempt.pk).update(last_checked_at=timezone.now())
+        now = timezone.now()
+        _touch(attempt.pk, last_checked_at=now)
         payment_id = str(fields.get('payment_id', '')).strip()[:50]
+        auth_status = str(fields.get('auth_status', '')).strip()
 
         if result == '2':
-            if attempt.state in OceanPaymentAttempt.LIVE_STATES and attempt.state != 'REVIEW':
-                OceanPaymentAttempt.objects.filter(pk=attempt.pk).update(
-                    not_found_count=attempt.not_found_count + 1)
-            return _maybe_close(attempt, order)
-        OceanPaymentAttempt.objects.filter(pk=attempt.pk).update(not_found_count=0)
+            return _count_not_found(attempt, order, source, now)
+        _touch(attempt.pk, not_found_count=0)
+        problems = _mismatches(attempt, fields)
+
         if result == '1':
-            mapped = dict(fields)
-            mapped['payment_status'] = '1'
-            mapped['payment_authType'] = '0' if str(fields.get('auth_status', '')).strip() == '0' else 'x'
-            mapped.setdefault('payment_amount', fields.get('order_amount', ''))
-            problems = _mismatches(attempt, fields)
-            outcome, paid_now = _apply_success(order, attempt, mapped, payment_id,
-                                               mapped['payment_authType'], problems, 'query')
+            mapped = dict(fields)       # NO payment_amount: the query does not report one
+            auth_type = '0' if auth_status == '0' else 'x'
+            outcome, paid_now = _apply_success(
+                order, attempt, mapped, payment_id, auth_type, problems, source,
+                extra_reasons=_financial_flag_reasons(fields))
             _record_event(attempt, 'query', fields, verified=True, outcome=outcome)
             newly = order.pk if paid_now else None
-        elif result == '-1':
-            outcome = _apply_pending(attempt, payment_id, '0', fields)
+        elif result in ('-1', '0'):
+            if problems:
+                outcome = 'mismatch_ignored'
+                logger.error('Oceanpayment query for attempt %s does not match (%s); not applied',
+                             attempt.id, '; '.join(problems))
+                _alert('Oceanpayment message does not match attempt %s' % attempt.merchant_ref,
+                       'A signed Oceanpayment status answer for %s (result %s) differs from our '
+                       'record: %s. Not applied.'
+                       % (attempt.merchant_ref, result, '; '.join(problems)),
+                       'mismatch-%s-%s-%s' % (attempt.pk, result, payment_id))
+            elif result == '-1':
+                outcome = _apply_pending(attempt, payment_id, auth_status, fields)
+            else:
+                outcome = _apply_failure(attempt, payment_id, fields)
             _record_event(attempt, 'query', fields, verified=True, outcome=outcome)
-            newly = None
-        elif result == '0':
-            outcome = _apply_failure(attempt, payment_id, fields)
-            _record_event(attempt, 'query', fields, verified=True, outcome=outcome)
-            newly = None
         else:
             # Unfamiliar code: change nothing that matters, but make the attempt visible as
             # "we could not classify it" (still live, still protected).
@@ -633,29 +786,74 @@ def apply_query_result(attempt_id, fields):
     return outcome
 
 
-def _maybe_close(attempt, order):
-    """Release an unpaid attempt only when it is older than the TTL AND two consecutive signed
-    "not found" answers were seen. Anything with a payment id / money evidence is never closed."""
+def _count_not_found(attempt, order, source, now):
+    """Handle a signed "payment_results=2" answer.
+
+    Oceanpayment's docs do not define 2 as definitive non-existence (only observed in sandbox),
+    so it is never trusted on its own. An answer is COUNTED only when it comes from
+    reconcile_oceanpayment (not the browser's back request, not a notice confirmation), the
+    attempt is still in its initial INITIATING / READY state with NO evidence of any kind (no
+    payment id, no stored notice / back / query event, no payment on the order), is older than
+    the TTL, and is at least OCEANPAYMENT_NOT_FOUND_MIN_SPACING_MINUTES after the previous
+    counted answer. After two such answers the attempt is released (CLOSED) only when
+    OCEANPAYMENT_AUTO_RELEASE_ENABLED is on (default off); otherwise staff are told once that it
+    is eligible for a manual release."""
     attempt.refresh_from_db()
-    if attempt.state not in (OceanPaymentAttempt.INITIATING, OceanPaymentAttempt.READY,
-                             OceanPaymentAttempt.UNKNOWN, OceanPaymentAttempt.PENDING):
+    if source != 'reconcile':
+        return 'not_found'
+    if attempt.state not in (OceanPaymentAttempt.INITIATING, OceanPaymentAttempt.READY):
         return 'not_found_noop'
+    if (attempt.payment_id or payments.has_payment_evidence(order)
+            or attempt.events.exists()):
+        return 'not_found_evidence'
     ttl = timedelta(hours=settings.OCEANPAYMENT_ATTEMPT_TTL_HOURS)
-    old_enough = timezone.now() - attempt.created_at > ttl
-    if (old_enough and attempt.not_found_count >= 2 and not attempt.payment_id
-            and not payments.has_payment_evidence(order)):
+    if now - attempt.created_at <= ttl:
+        return 'not_found_young'
+    spacing = timedelta(minutes=getattr(settings, 'OCEANPAYMENT_NOT_FOUND_MIN_SPACING_MINUTES', 30))
+    if attempt.last_not_found_at and now - attempt.last_not_found_at < spacing:
+        return 'not_found_too_soon'
+    count = attempt.not_found_count + 1
+    _touch(attempt.pk, not_found_count=count, last_not_found_at=now)
+    if count < 2:
+        return 'not_found'
+    if config.auto_release_enabled():
         _set_state(attempt, OceanPaymentAttempt.CLOSED,
-                   note='no transaction at Oceanpayment after TTL (2 signed not-found answers)')
+                   note='no transaction at Oceanpayment after TTL (2 spaced signed not-found answers)')
         return 'closed'
-    return 'not_found'
+    _alert('Oceanpayment attempt %s may be released' % attempt.merchant_ref,
+           'Attempt %s (order %s) is older than the TTL and Oceanpayment answered "not found" '
+           'twice, at least %s apart. Automatic release is OFF: if the Oceanpayment back office '
+           'also shows no transaction, release it in the admin (action "Release unpaid card '
+           'attempts").' % (attempt.merchant_ref, order.pk, spacing),
+           'release-eligible-%s' % attempt.pk, critical=False)
+    return 'release_eligible_manual'
+
+
+def manual_release(attempt_id, who=''):
+    """Staff decision (admin action): release an unpaid, evidence-free attempt after checking the
+    Oceanpayment back office. Refuses anything with a payment id, a recorded payment on the order
+    or a REVIEW / settled state. Returns True when the attempt was released (CLOSED)."""
+    with transaction.atomic():
+        attempt0 = OceanPaymentAttempt.objects.get(pk=attempt_id)
+        order = OrderInfo.objects.select_for_update().get(pk=attempt0.order_id)
+        attempt = OceanPaymentAttempt.objects.select_for_update().get(pk=attempt_id)
+        if attempt.state not in OceanPaymentAttempt.ACTIVE_STATES:
+            return False
+        if attempt.payment_id or payments.has_payment_evidence(order):
+            return False
+        _set_state(attempt, OceanPaymentAttempt.CLOSED,
+                   note=('released by staff %s' % who)[:200])
+        logger.warning('Oceanpayment attempt %s released by staff', attempt.id)
+        return True
 
 
 # ── back (browser return) ─────────────────────────────────────────────────────
 
 def handle_back(fields, query=None):
     """Browser return POST. Verifies the signature and records the event; it NEVER marks anything
-    paid by itself (only a webhook notice or a verified status query can). When the attempt is
-    still unconfirmed, asks Oceanpayment directly (``query`` is injectable for tests).
+    paid by itself (only a verified status query can). When the attempt is still unconfirmed,
+    asks Oceanpayment directly (``query`` is injectable for tests); that query can settle or
+    fail an attempt but never counts towards a release.
     Returns the attempt id (str) when the message is genuine, else None."""
     if not signatures.verify_result(fields, config.secure_code()):
         logger.warning('Oceanpayment back rejected: bad signature')
@@ -673,7 +871,7 @@ def handle_back(fields, query=None):
         from .client import QueryError, query_order
         try:
             answer = (query or query_order)(attempt.merchant_ref)
-            apply_query_result(attempt.pk, answer)
+            apply_query_result(attempt.pk, answer, source='back')
         except QueryError:
             logger.warning('Oceanpayment status query after back failed for attempt %s', attempt.id)
         except DatabaseError:

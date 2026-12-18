@@ -8,13 +8,34 @@ import requests
 from django.conf import settings
 
 from . import config, signatures
-from .xml_parser import XmlRejected, parse_flat_xml
+from .xml_parser import MAX_BYTES, XmlRejected, parse_flat_xml
 
 logger = logging.getLogger(__name__)
 
 
 class QueryError(Exception):
     """The query could not be completed or its answer cannot be trusted (transient)."""
+
+
+def _bounded_body(resp):
+    """The response body, read incrementally and refused once it exceeds MAX_BYTES (so a huge
+    answer is never buffered whole). Falls back to ``.content`` for objects without a stream."""
+    if hasattr(resp, 'iter_content'):
+        chunks, total = [], 0
+        try:
+            for chunk in resp.iter_content(chunk_size=8192):
+                total += len(chunk)
+                if total > MAX_BYTES:
+                    raise QueryError('response too large')
+                chunks.append(chunk)
+        except requests.RequestException as exc:
+            raise QueryError('read failed: %s' % type(exc).__name__)
+        finally:
+            close = getattr(resp, 'close', None)
+            if close:
+                close()
+        return b''.join(chunks)
+    return resp.content if len(resp.content) <= MAX_BYTES else b''
 
 
 def query_order(order_number, *, post=None):
@@ -29,13 +50,15 @@ def query_order(order_number, *, post=None):
     form['signValue'] = signatures.sign_query(form, secure)
     try:
         resp = post(config.query_url(), data=form, timeout=getattr(
-            settings, 'OCEANPAYMENT_QUERY_TIMEOUT', 10), allow_redirects=False)
+            settings, 'OCEANPAYMENT_QUERY_TIMEOUT', 10), allow_redirects=False,
+            stream=True)
     except requests.RequestException as exc:
         raise QueryError('request failed: %s' % type(exc).__name__)
     if resp.status_code != 200:
         raise QueryError('http %s' % resp.status_code)
     try:
-        _root, fields = parse_flat_xml(resp.content, container='paymentInfo', allow_nested=True)
+        _root, fields = parse_flat_xml(_bounded_body(resp), root='response',
+                                       container='paymentInfo', allow_nested=True)
     except XmlRejected as exc:
         raise QueryError('unusable response: %s' % exc)
     if not signatures.verify_query_response(fields, secure):

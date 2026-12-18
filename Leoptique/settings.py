@@ -458,8 +458,11 @@ PAYPAL_ATTEMPT_ESCALATE_HOURS = int(os.environ.get('PAYPAL_ATTEMPT_ESCALATE_HOUR
 #    URL that hosts the card form (Oceanpayment only fires the SDK callback for that origin and
 #    path). OCEANPAYMENT_RESULT_URL: storefront result page (/payment/oceanpayment/result)
 #    that POST /api/order/oceanpayment/back redirects the browser to.
-#  * OCEANPAYMENT_ATTEMPT_TTL_HOURS: an unpaid attempt is only released by
-#    `manage.py reconcile_oceanpayment` after this long AND two signed "not found" answers.
+#  * OCEANPAYMENT_ATTEMPT_TTL_HOURS: an unpaid attempt is only released (and only when
+#    OCEANPAYMENT_AUTO_RELEASE_ENABLED is on; default off = staff release by hand) by
+#    `manage.py reconcile_oceanpayment` after this long AND two spaced signed "not found" answers.
+#  * OCEANPAYMENT_ENABLED is the NEW-PAYMENT switch only: with it off, notice / back / status /
+#    reconcile keep working for attempts already in flight while the credentials are configured.
 # Reserved for a later phase, NOT enabled or used yet: Apple Pay terminal 21588703 and Google Pay
 # terminal 21588704 (OCEANPAYMENT_TERMINAL_APPLEPAY / _GOOGLEPAY plus their secure codes).
 def _env_flag(name):
@@ -477,6 +480,14 @@ OCEANPAYMENT_BACK_URL = os.environ.get('OCEANPAYMENT_BACK_URL', '').strip()
 OCEANPAYMENT_RESULT_URL = os.environ.get('OCEANPAYMENT_RESULT_URL', '').strip()
 OCEANPAYMENT_ATTEMPT_TTL_HOURS = int(os.environ.get('OCEANPAYMENT_ATTEMPT_TTL_HOURS', '3'))
 OCEANPAYMENT_QUERY_TIMEOUT = int(os.environ.get('OCEANPAYMENT_QUERY_TIMEOUT', '10'))
+# Automatic release of an unpaid attempt after "not found" answers. OFF by default: Oceanpayment's
+# docs do not define payment_results=2 as definitive non-existence, so staff release manually
+# until they confirm it. When ON: only reconcile_oceanpayment counts answers, only after the TTL,
+# at least ..._MIN_SPACING_MINUTES apart, never for an attempt with prior notice / back / pending /
+# payment evidence.
+OCEANPAYMENT_AUTO_RELEASE_ENABLED = _env_flag('OCEANPAYMENT_AUTO_RELEASE_ENABLED')
+OCEANPAYMENT_NOT_FOUND_MIN_SPACING_MINUTES = int(
+    os.environ.get('OCEANPAYMENT_NOT_FOUND_MIN_SPACING_MINUTES', '30'))
 # Reserved (unused): wallets.
 OCEANPAYMENT_TERMINAL_APPLEPAY = os.environ.get('OCEANPAYMENT_TERMINAL_APPLEPAY', '').strip()      # 21588703
 OCEANPAYMENT_SECURE_CODE_APPLEPAY = os.environ.get('OCEANPAYMENT_SECURE_CODE_APPLEPAY', '').strip()

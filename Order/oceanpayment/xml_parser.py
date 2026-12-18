@@ -40,7 +40,7 @@ def parse_flat_xml(body, *, max_bytes=MAX_BYTES, root=None, container=None, allo
 
     depth_names = []
     fields = {}
-    state = {'root': None, 'text': []}
+    state = {'root': None, 'text': [], 'containers': 0}
     field_depth = 2 if container is None else 3
 
     def refuse(*_args, **_kwargs):
@@ -56,6 +56,9 @@ def parse_flat_xml(body, *, max_bytes=MAX_BYTES, root=None, container=None, allo
         elif container is not None and depth == 2:
             if name != container:
                 raise XmlRejected('unexpected container')
+            state['containers'] += 1
+            if state['containers'] > 1:
+                raise XmlRejected('more than one %s' % container)
         elif depth == field_depth:
             if name in fields:
                 raise XmlRejected('duplicate field')
@@ -89,6 +92,7 @@ def parse_flat_xml(body, *, max_bytes=MAX_BYTES, root=None, container=None, allo
     parser.NotationDeclHandler = refuse
     parser.ExternalEntityRefHandler = refuse
     parser.UnparsedEntityDeclHandler = refuse
+    parser.ProcessingInstructionHandler = refuse
     parser.SkippedEntityHandler = refuse if hasattr(parser, 'SkippedEntityHandler') else None
     try:
         parser.Parse(text, True)
@@ -96,4 +100,6 @@ def parse_flat_xml(body, *, max_bytes=MAX_BYTES, root=None, container=None, allo
         raise XmlRejected('malformed xml')
     if state['root'] is None:
         raise XmlRejected('no root')
+    if container is not None and state['containers'] != 1:
+        raise XmlRejected('missing %s' % container)
     return state['root'], {k: (v or '') for k, v in fields.items()}
