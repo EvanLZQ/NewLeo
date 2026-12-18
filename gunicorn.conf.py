@@ -13,3 +13,8 @@ timeout = 120
 # killed mid-way rolls its transaction back but leaves the files it already
 # wrote, so let it finish.
 graceful_timeout = 120
+
+# gunicorn >= 25 opens a control socket under $HOME/.gunicorn. The container user
+# (elw-user, created with --no-create-home) has no writable home, which logged
+# "Control server error: Permission denied" at every boot. We do not use it.
+control_socket_disable = True

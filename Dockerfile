@@ -1,7 +1,7 @@
-FROM python:3.9-alpine3.18
+FROM python:3.12-alpine3.25
 LABEL maintainer="ZongqiLyu"
 
-ENV PYTHONUNBUFFERED 1
+ENV PYTHONUNBUFFERED=1
 
 WORKDIR /eyeloveware_backend_api
 
