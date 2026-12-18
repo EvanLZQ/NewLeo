@@ -1480,6 +1480,17 @@ class CartTests(_Imported):
         self.assertEqual(cs_open.price_snapshot["unit_price"], "14.95")
         self.assertTrue(cs_open.price_snapshot["non_rx_clipon"])
 
+        # Admin CompleteSetAdmin and CompleteSetInline pass price_snapshot so shortcut labels match serializer
+        from django.contrib.admin.sites import AdminSite
+        from Order.admin import CompleteSetAdmin, CompleteSetInline
+        site = AdminSite()
+        cs_admin = CompleteSetAdmin(CompleteSet, site)
+        cs_inline = CompleteSetInline(OrderInfo, site)
+        self.assertEqual(cs_admin.lens_summary(cs_open), res.data["lens_summary"])
+        self.assertEqual(cs_inline.lens_summary(cs_open), res.data["lens_summary"])
+        self.assertIn("Conant Lens · Index 1.57", cs_admin.lens_summary(cs_open))
+        self.assertIn("Conant Lens · Index 1.57", cs_inline.lens_summary(cs_open))
+
         # Accurate frontend snapshot matches cleanly (no bogus Price Updated prompt)
         res_match = self.c.post(
             "/api/order/createcompleteset",
