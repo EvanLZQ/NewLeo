@@ -1,21 +1,57 @@
-Django==4.2.2
-psycopg2>=2.8.6
-djangorestframework==3.14.0
-djangorestframework-simplejwt==5.2.2
-django-jazzmin
-django-cors-headers
-django-phonenumber-field[phonenumbers]
-django-allauth
+# Fully pinned (== for direct AND transitive deps) so image builds are reproducible.
+# Target stack: Python 3.12 (Dockerfile) + Django 4.2.30 + PostgreSQL 13 (prod DB).
+# Resolved with `pip install` of the direct deps below on python:3.12 and frozen (pip check clean).
+# Direct deps: Django, psycopg2, djangorestframework, django-jazzmin, django-cors-headers,
+#   django-phonenumber-field[phonenumbers], django-oauth-toolkit, drf_social_oauth2, google-auth,
+#   google-auth-oauthlib, python-dotenv, gunicorn, Pillow, django-tinymce, bleach[css], requests,
+#   django-anymail[mailgun], openpyxl, PyYAML.
+# Deliberately held back (would add migrations to live OAuth token tables / need Django>=5.2 / PG14):
+#   django-oauth-toolkit 2.3.0, drf_social_oauth2 2.1.3, social-auth-app-django 5.4.3 (+ social-auth-core 4.9.1).
+# Removed as unused: django-allauth, djangorestframework-simplejwt.
+asgiref==3.13.0
+bleach==6.4.0
+certifi==2026.11.20
+cffi==2.1.1
+charset-normalizer==3.5.3
+cryptography==51.0.1
+defusedxml==0.7.1
+django-anymail==14.0
+django-cors-headers==4.9.0
+django-jazzmin==3.0.1
 django-oauth-toolkit==2.3.0
-drf_social_oauth2==2.1.3
-google-auth
-google-auth-oauthlib
-python-dotenv
-gunicorn
-Pillow
-django-tinymce
-bleach[css]
-requests
-django-anymail[mailgun]
-openpyxl
-PyYAML
+django-phonenumber-field==8.5.0
+django-tinymce==5.0.0
+Django==4.2.30
+djangorestframework==3.17.2
+drf-social-oauth2==2.1.3
+ecdsa==0.19.2
+et_xmlfile==2.0.0
+google-auth-oauthlib==1.5.0
+google-auth==2.63.5
+gunicorn==27.0.1
+idna==3.22
+jwcrypto==1.6.3
+oauthlib==4.0.1
+openpyxl==3.1.5
+phonenumbers==9.0.45
+pillow==13.0.0
+psycopg2==2.9.13
+pyasn1==0.6.5
+pyasn1_modules==0.4.2
+pycparser==3.12
+PyJWT==2.15.1
+python-dotenv==1.2.4
+python-jose==3.5.0
+python3-openid==3.2.0
+PyYAML==6.0.4
+requests-oauthlib==2.0.0
+requests==2.34.2
+rsa==4.9.1
+six==1.17.0
+social-auth-app-django==5.4.3
+social-auth-core==4.9.1
+sqlparse==0.6.1
+tinycss2==1.5.1
+typing_extensions==4.16.0
+urllib3==2.8.0
+webencodings==0.6.1
