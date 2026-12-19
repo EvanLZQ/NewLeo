@@ -5,6 +5,15 @@ missed, and apply the answer with the SAME rules as the webhook.
     python manage.py reconcile_oceanpayment --apply         # settle / update / release safely
     python manage.py reconcile_oceanpayment --min-age-minutes 15 --late-days 7 --limit 200
 
+Also (c) "late success waiting for confirmation" REVIEW attempts: a signed success claim arrived
+for an attempt that was already FAILED / CLOSED and the first status query could not confirm it.
+Only those (they carry service.LATE_CLAIM_NOTE) are re-queried, at most once per
+--review-recheck-minutes (default 30) and only for --late-days after the claim. A confirming answer
+goes through the normal settlement checks (amount, payment id, overlapping attempt, financial
+flags); anything else is left alone. Every other REVIEW (refund, duplicate charge, amount
+conflict, pre-authorisation, ...) is NEVER selected: staff handle those. When the window runs out
+unresolved, staff get ONE e-mail per attempt: it needs handling by hand.
+
 Looks at (a) every live attempt (INITIATING / READY / PENDING / UNKNOWN) older than
 --min-age-minutes, however old, and (b) FAILED / CLOSED attempts that were closed less than
 --late-days ago (counted from closed_at, not creation), so a payment that succeeds LATE is still
@@ -36,11 +45,11 @@ Scheduling (NOT installed by this change). Every 10-15 minutes, dry-run first fo
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand, CommandError
-from django.db.models import F
+from django.db.models import Exists, F, OuterRef, Q
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
-from Order.models import OceanPaymentAttempt
+from Order.models import OceanPaymentAttempt, OceanPaymentEvent
 from Order.oceanpayment import config, service
 from Order.oceanpayment.client import QueryError, query_order
 
@@ -55,6 +64,9 @@ class Command(BaseCommand):
         parser.add_argument('--min-age-minutes', type=int, default=10)
         parser.add_argument('--late-days', type=int, default=7)
         parser.add_argument('--limit', type=int, default=200)
+        parser.add_argument('--review-recheck-minutes', type=int,
+                            default=service.LATE_CLAIM_RECHECK_MINUTES,
+                            help='minimum gap between two queries of one late-success REVIEW attempt')
 
     def handle(self, *args, **opts):
         missing = [p for p in config.config_problems() if 'URL' not in p and 'PUBLIC_KEY' not in p]
@@ -73,11 +85,16 @@ class Command(BaseCommand):
             ended_at=Coalesce('closed_at', 'updated_at')).filter(
             ended_at__gte=late_from).order_by(*least_recent)
         limit = max(opts['limit'], 0)
-        live_list, late_list = list(live[:limit]), list(late[:limit])
+        review_list = self._late_review(now, late_from, opts['review_recheck_minutes'], limit)
+        if opts['apply']:
+            self._alert_expired(late_from)
+        limit_left = limit - len(review_list)     # (review_list is already capped to a share)
+        live_list, late_list = list(live[:limit_left]), list(late[:limit_left])
+        limit = limit_left
         reserve = limit // 4                      # capacity kept for late attempts
         take_late = min(len(late_list), max(reserve, limit - len(live_list)))
         take_live = min(len(live_list), limit - take_late)
-        attempts = live_list[:take_live] + late_list[:take_late]
+        attempts = live_list[:take_live] + late_list[:take_late] + review_list
         counts = {}
         for attempt in attempts:
             label = self._one(attempt, opts['apply'])
@@ -86,6 +103,36 @@ class Command(BaseCommand):
         self.stdout.write('checked %d attempt(s): %s%s' % (
             len(attempts), ', '.join('%s=%d' % kv for kv in sorted(counts.items())) or 'nothing',
             '' if opts['apply'] else '  (dry run: nothing changed, use --apply)'))
+
+    @staticmethod
+    def _late_claims(late_from):
+        """REVIEW attempts parked by a late success claim, claim (verified, non-query success
+        event) not older than ``late_from``."""
+        recent_claim = OceanPaymentEvent.objects.filter(
+            attempt=OuterRef('pk'), verified=True, payment_status='1',
+            created_at__gte=late_from).exclude(source='query')
+        return OceanPaymentAttempt.objects.filter(
+            state=OceanPaymentAttempt.REVIEW, note=service.LATE_CLAIM_NOTE)\
+            .annotate(recent=Exists(recent_claim))
+
+    def _late_review(self, now, late_from, recheck_minutes, limit):
+        gap = now - timedelta(minutes=max(recheck_minutes, 0))
+        qs = self._late_claims(late_from).filter(recent=True).filter(
+            Q(last_checked_at__isnull=True) | Q(last_checked_at__lte=gap))
+        # a share of --limit (a quarter, at least 1): they must not starve live attempts either
+        share = min(limit, max(limit // 4, 1)) if limit else 0
+        return list(qs.order_by(*(F('last_checked_at').asc(nulls_first=True), 'created_at'))[:share])
+
+    def _alert_expired(self, late_from):
+        """Late-success REVIEW attempts whose window ran out: one staff e-mail each (deduplicated)."""
+        for attempt in self._late_claims(late_from).filter(recent=False)[:20]:
+            service._alert(
+                'Oceanpayment late success still unconfirmed for %s' % attempt.merchant_ref,
+                'Attempt %s (order %s) has been waiting in REVIEW since a signed success claim and '
+                'reconcile_oceanpayment could not confirm it within the window. It is NOT queried '
+                'any more. Check the Oceanpayment back office and settle or refund by hand.'
+                % (attempt.merchant_ref, attempt.order_id),
+                'late-expired-%s' % attempt.pk)
 
     def _one(self, attempt, apply):
         try:

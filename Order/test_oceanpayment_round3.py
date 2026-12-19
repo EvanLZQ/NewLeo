@@ -1,0 +1,447 @@
+"""Oceanpayment round-3 fixes: regression tests (T01, T02, T03, T04, T10). FAKE credentials, the
+Oceanpayment status query is always mocked: nothing is sent anywhere. T03 needs real row locks, so
+its test is a TransactionTestCase with threads and only means something on PostgreSQL."""
+import datetime
+import io
+import threading
+import uuid
+from decimal import Decimal
+from unittest import mock
+
+from django.core import mail
+from django.core.management import call_command
+from django.db import connection, connections, transaction
+from django.test import TransactionTestCase, override_settings
+from django.utils import timezone
+from rest_framework.test import APIClient
+
+from Order import payments
+from Order.models import (
+    OceanPaymentAttempt as Attempt, OceanPaymentEvent, OrderInfo, OrderPayment)
+from Order.oceanpayment import client, service
+from Order.paypal_testkit import CheckoutMixin
+from Order.test_oceanpayment import API, FAKE, OceanBase
+
+CMD = 'Order.management.commands.reconcile_oceanpayment.query_order'
+
+
+class R3Base(OceanBase):
+    def ans(self, attempt, **over):
+        f = dict(account='100001', terminal=attempt.terminal, order_number=attempt.merchant_ref,
+                 order_currency='USD', order_amount='%.2f' % attempt.expected_amount,
+                 payment_id='', payment_results='2', auth_status='0', payment_dateTime='',
+                 refund_status='0', chargeBack_status='0', duplicate_status='0')
+        f.update(over)
+        return f
+
+    def mark_closed(self, a):
+        Attempt.objects.filter(pk=a.pk).update(state=Attempt.CLOSED, closed_at=timezone.now())
+
+    def reconcile(self, answer, *args):
+        out = io.StringIO()
+        with mock.patch(CMD, **({'side_effect': answer} if isinstance(answer, Exception)
+                                else {'return_value': answer})) as q:
+            call_command('reconcile_oceanpayment', *args, '--min-age-minutes', '0',
+                         stdout=out, stderr=io.StringIO())
+        self.last_query_calls = q.call_count
+        return out.getvalue()
+
+    def late_review(self, pid='PL', closed='CLOSED'):
+        """Order whose attempt was closed, then a signed success claim whose confirming query
+        failed: the attempt sits in REVIEW (late success waiting for confirmation)."""
+        data, a, _ = self.prepared()
+        if closed == 'FAILED':
+            service.apply_query_result(a.pk, self.ans(a, payment_results='0', payment_id='PF'))
+        else:
+            self.mark_closed(a)
+        self.server[a.merchant_ref] = client.QueryError('timeout')
+        self.notice(self.fields(a, payment_id=pid))
+        self.assertEqual(self.reload(a).state, Attempt.REVIEW)
+        return data, a
+
+
+@override_settings(**FAKE)
+class T02ReconcileLateReview(R3Base):
+    def test_closed_late_success_is_selected_and_settled(self):
+        data, a = self.late_review()
+        out = self.reconcile(self.ans(a, payment_results='1', payment_id='PL'), '--apply')
+        self.assertIn(a.merchant_ref, out)
+        self.assertEqual(self.order(data['order_id']).payment_status, 'PAID')
+        self.assertEqual(self.reload(a).state, Attempt.SUCCEEDED)
+
+    def test_failed_late_success_is_selected_and_settled(self):
+        data, a = self.late_review(closed='FAILED')
+        out = self.reconcile(self.ans(a, payment_results='1', payment_id='PL'), '--apply')
+        self.assertIn(a.merchant_ref, out)
+        self.assertEqual(self.order(data['order_id']).payment_status, 'PAID')
+
+    def test_dry_run_selects_but_changes_nothing(self):
+        data, a = self.late_review()
+        out = self.reconcile(self.ans(a, payment_results='1', payment_id='PL'))
+        self.assertIn(a.merchant_ref, out)
+        self.assertEqual(self.reload(a).state, Attempt.REVIEW)
+        self.assertEqual(self.order(data['order_id']).payment_status, 'UNPAID')
+
+    def test_settlement_checks_still_apply(self):
+        # confirmed success, but a refund indicator: recorded + parked for staff, never auto-PAID
+        data, a = self.late_review()
+        self.reconcile(self.ans(a, payment_results='1', payment_id='PL', refund_status='1'),
+                       '--apply')
+        order = self.order(data['order_id'])
+        self.assertNotEqual(order.payment_status, 'PAID')
+        self.assertTrue(order.needs_review)
+        self.assertEqual(self.reload(a).state, Attempt.REVIEW)
+
+    def test_review_for_other_reasons_is_never_selected(self):
+        # refund / duplicate / amount-conflict / pre-auth REVIEWs carry other notes (or none)
+        data, a, _ = self.prepared()
+        for note in ('duplicate payment', 'needs review', 'payment id conflict',
+                     'failed answer with financial flag(s): refund_status',
+                     'pre-authorisation (authType 1) reported pending', ''):
+            Attempt.objects.filter(pk=a.pk).update(state=Attempt.REVIEW, note=note,
+                                                   last_checked_at=None)
+            out = self.reconcile(self.ans(a, payment_results='1', payment_id='PX'), '--apply',
+                                 '--late-days', '30')
+            self.assertNotIn(a.merchant_ref, out, note)
+            self.assertEqual(self.last_query_calls, 0, note)
+        self.assertEqual(self.order(data['order_id']).payment_status, 'UNPAID')
+
+    def test_recheck_interval(self):
+        data, a = self.late_review()
+        out = self.reconcile(client.QueryError('timeout'), '--apply')        # checked, failed
+        self.assertIn(a.merchant_ref, out)
+        out = self.reconcile(self.ans(a, payment_results='1', payment_id='PL'), '--apply')
+        self.assertNotIn(a.merchant_ref, out)                                 # too soon
+        self.assertEqual(self.last_query_calls, 0)
+        Attempt.objects.filter(pk=a.pk).update(
+            last_checked_at=timezone.now() - datetime.timedelta(minutes=31))
+        out = self.reconcile(self.ans(a, payment_results='1', payment_id='PL'), '--apply')
+        self.assertIn(a.merchant_ref, out)
+        self.assertEqual(self.order(data['order_id']).payment_status, 'PAID')
+
+    def test_window_expiry_stops_querying_and_alerts_once(self):
+        data, a = self.late_review()
+        OceanPaymentEvent.objects.filter(attempt=a).update(
+            created_at=timezone.now() - datetime.timedelta(days=9))
+        mail.outbox = []
+        out = self.reconcile(self.ans(a, payment_results='1', payment_id='PL'), '--apply')
+        self.assertNotIn(a.merchant_ref, out)
+        self.assertEqual(self.last_query_calls, 0)
+        self.assertEqual(self.order(data['order_id']).payment_status, 'UNPAID')
+        self.assertEqual(len([m for m in mail.outbox if 'still unconfirmed' in m.subject]), 1)
+        self.reconcile(self.ans(a, payment_results='1', payment_id='PL'), '--apply')
+        self.assertEqual(len([m for m in mail.outbox if 'still unconfirmed' in m.subject]), 1)
+
+    def test_limit_is_respected(self):
+        data, a = self.late_review()
+        out = self.reconcile(self.ans(a, payment_results='1', payment_id='PL'), '--apply',
+                             '--limit', '0')
+        self.assertEqual(self.last_query_calls, 0, out)
+
+    def test_alert_wording_is_honest(self):
+        data, a = self.late_review()
+        text = ' '.join(m.subject + ' ' + m.body for m in mail.outbox)
+        self.assertNotIn('reconcile_oceanpayment retries', text)
+        self.assertIn('--apply', text)
+        self.assertIn('nobody retries', text)
+
+    def test_unconfirmed_notice_while_pending_wording(self):
+        data, a, _ = self.prepared()
+        self.server[a.merchant_ref] = client.QueryError('timeout')
+        self.notice(self.fields(a, payment_id='PPEND'))
+        text = ' '.join(m.body for m in mail.outbox)
+        self.assertNotIn('reconcile_oceanpayment retries', text)
+        self.assertIn('If the reconcile_oceanpayment job is scheduled', text)
+
+
+@override_settings(**FAKE)
+class T01T04LaterClaims(R3Base):
+    def paid_with(self, pid='PID-A'):
+        data, a, _ = self.prepared()
+        self.send_notice(a, payment_id=pid)
+        self.assertEqual(self.order(data['order_id']).payment_status, 'PAID')
+        mail.outbox = []
+        return data, a
+
+    def assertUntouched(self, data, a, pid='PID-A', rows=1):
+        order = self.order(data['order_id'])
+        self.assertEqual(order.payment_status, 'PAID')
+        self.assertEqual(OrderPayment.objects.filter(order=order).count(), rows)
+        self.assertEqual(self.reload(a).state, Attempt.SUCCEEDED)
+        self.assertEqual(self.reload(a).payment_id, pid)
+
+    # T04: another payment id after the order is settled
+    def test_notice_other_payment_id_query_returns_original(self):
+        data, a = self.paid_with()
+        self.server[a.merchant_ref] = self.ans(a, payment_results='1', payment_id='PID-A')
+        with mock.patch.object(payments, 'finalize_paid_order') as fin:
+            self.notice(self.fields(a, payment_id='PID-B'))
+        self.assertEqual(fin.call_count, 0)
+        self.assertUntouched(data, a)
+        order = self.order(data['order_id'])
+        self.assertTrue(order.needs_review)
+        self.assertIn('PID-B', order.review_note)
+        self.assertTrue(mail.outbox)
+        self.assertTrue(OceanPaymentEvent.objects.filter(
+            attempt=a, payment_id='PID-B', outcome='late_claim_flagged').exists())
+
+    def test_notice_other_payment_id_query_timeout(self):
+        data, a = self.paid_with()
+        self.server[a.merchant_ref] = client.QueryError('timeout')
+        self.notice(self.fields(a, payment_id='PID-B'))
+        self.assertUntouched(data, a)
+        self.assertTrue(self.order(data['order_id']).needs_review)
+
+    def test_back_other_payment_id_query_returns_original(self):
+        data, a = self.paid_with()
+        self.server[a.merchant_ref] = self.ans(a, payment_results='1', payment_id='PID-A')
+        self.client.post(API + 'back', self.fields(a, payment_id='PID-B'))
+        self.assertUntouched(data, a)
+        self.assertTrue(self.order(data['order_id']).needs_review)
+        self.assertTrue(mail.outbox)
+
+    def test_notice_other_payment_id_query_confirms_second_payment_keeps_both(self):
+        data, a = self.paid_with()
+        self.server[a.merchant_ref] = self.ans(a, payment_results='1', payment_id='PID-B')
+        with mock.patch.object(payments, 'finalize_paid_order') as fin:
+            self.notice(self.fields(a, payment_id='PID-B'))
+        self.assertEqual(fin.call_count, 0)
+        order = self.order(data['order_id'])
+        self.assertEqual(OrderPayment.objects.filter(order=order).count(), 2)
+        self.assertTrue(order.needs_review)
+
+    def test_payment_id_conflict_is_not_hidden_by_many_events(self):
+        data, a, _ = self.prepared()
+        self.server[a.merchant_ref] = client.QueryError('timeout')
+        self.notice(self.fields(a, payment_id='PID-X', push_dateTime='2026-12-18 09:00:00'))
+        for i in range(25):
+            self.notice(self.fields(a, payment_id='PID-Q',
+                                    push_dateTime='2026-12-18 10:%02d:00' % i))
+        self.server[a.merchant_ref] = self.ans(a, payment_results='1', payment_id='PID-Q')
+        self.client.post(API + 'back', self.fields(a, payment_id='PID-Q',
+                                                   push_dateTime='2026-12-18 11:00:00'))
+        order = self.order(data['order_id'])
+        self.assertNotEqual(order.payment_status, 'PAID')
+        self.assertTrue(order.needs_review)
+
+    def test_amount_conflict_is_not_hidden_by_many_events(self):
+        data, a, _ = self.prepared()
+        self.server[a.merchant_ref] = client.QueryError('timeout')
+        self.notice(self.fields(a, payment_id='PID-Q', push_dateTime='2026-12-18 09:00:00',
+                                payment_amount='1.00'))
+        for i in range(25):
+            self.notice(self.fields(a, payment_id='PID-Q',
+                                    push_dateTime='2026-12-18 10:%02d:00' % i))
+        self.server[a.merchant_ref] = self.ans(a, payment_results='1', payment_id='PID-Q')
+        self.client.post(API + 'back', self.fields(a, payment_id='PID-Q',
+                                                   push_dateTime='2026-12-18 11:00:00'))
+        self.assertNotEqual(self.order(data['order_id']).payment_status, 'PAID')
+
+    # T01: charged amount of a later claim
+    def test_later_notice_short_amount_is_flagged(self):
+        data, a = self.paid_with('P4')
+        with mock.patch.object(payments, 'finalize_paid_order') as fin:
+            self.send_notice(a, payment_id='P4',
+                             payment_amount='%.2f' % (a.expected_amount - 5))
+        self.assertEqual(fin.call_count, 0)
+        self.assertUntouched(data, a, 'P4')
+        order = self.order(data['order_id'])
+        self.assertTrue(order.needs_review)
+        self.assertIn('charged amount', order.review_note)
+        self.assertTrue(mail.outbox)
+
+    def test_later_back_wrong_amount_is_flagged(self):
+        data, a = self.paid_with('P4B')
+        self.server[a.merchant_ref] = self.ans(a, payment_results='1', payment_id='P4B')
+        self.client.post(API + 'back', self.fields(a, payment_id='P4B', payment_amount='1.00'))
+        self.assertUntouched(data, a, 'P4B')
+        self.assertTrue(self.order(data['order_id']).needs_review)
+
+    def test_back_first_then_wrong_notice(self):
+        data, a, _ = self.prepared()
+        self.server[a.merchant_ref] = self.ans(a, payment_results='1', payment_id='P5')
+        self.client.post(API + 'back', self.fields(a, payment_id='P5'))
+        self.assertEqual(self.order(data['order_id']).payment_status, 'PAID')
+        mail.outbox = []
+        self.send_notice(a, payment_id='P5', payment_amount='1.00')
+        self.assertUntouched(data, a, 'P5')
+        self.assertTrue(self.order(data['order_id']).needs_review)
+        self.assertTrue(mail.outbox)
+
+    def test_later_empty_amount_is_recorded_neutrally(self):
+        # whether an empty payment_amount is acceptable is an open question for Oceanpayment:
+        # record + low-priority e-mail, no flag, no change of any status
+        data, a = self.paid_with('P4C')
+        self.send_notice(a, payment_id='P4C', payment_amount='')
+        self.assertUntouched(data, a, 'P4C')
+        order = self.order(data['order_id'])
+        self.assertFalse(order.needs_review)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn('without charged amount', mail.outbox[0].subject)
+        self.assertTrue(OceanPaymentEvent.objects.filter(
+            attempt=a, source='notice', outcome='late_claim_flagged').exists())
+
+    def test_correct_redelivery_stays_silent_and_pays_once(self):
+        data, a, _ = self.prepared()
+        with mock.patch.object(payments, 'finalize_paid_order') as fin:
+            f = self.fields(a, payment_id='P6')
+            self.notice(f)
+            mail.outbox = []
+            self.notice(f)
+            self.notice(f)
+        self.assertEqual(fin.call_count, 1)
+        self.assertEqual(mail.outbox, [])
+        self.assertFalse(self.order(data['order_id']).needs_review)
+        self.assertEqual(OrderPayment.objects.filter(order_id=data['order_id']).count(), 1)
+
+    def test_repeated_conflicting_claim_alerts_once_and_keeps_note_short(self):
+        data, a = self.paid_with()
+        self.server[a.merchant_ref] = self.ans(a, payment_results='1', payment_id='PID-A')
+        f = self.fields(a, payment_id='PID-B')
+        for _ in range(3):
+            self.notice(f)
+        self.assertEqual(len(mail.outbox), 1)
+        note = self.order(data['order_id']).review_note
+        self.assertEqual(note.count('PID-B'), 1)
+
+    def test_flag_keeps_earlier_review_note(self):
+        data, a = self.paid_with()
+        OrderInfo.objects.filter(pk=data['order_id']).update(review_note='earlier note')
+        self.send_notice(a, payment_id='PID-A', payment_amount='1.00')
+        self.assertTrue(self.order(data['order_id']).review_note.startswith('earlier note | '))
+
+
+@override_settings(**FAKE)
+class T10BillingCountry(R3Base):
+    def country(self, value, **billing):
+        data = self.pending()
+        body = dict(billing)
+        if value is not ...:
+            body['country'] = value
+        _k, res = self.prepare(data['order_id'], billing=body)
+        return res
+
+    def test_valid_codes(self):
+        for raw, want in (('US', 'US'), ('CA', 'CA'), ('GB', 'GB'), ('de', 'DE'),
+                          ('  ca  ', 'CA'), ('Gb', 'GB')):
+            res = self.country(raw)
+            self.assertEqual(res.status_code, 200, (raw, res.content))
+            self.assertEqual(res.data['params']['billing_country'], want)
+            self.assertEqual(Attempt.objects.get(pk=res.data['attempt_id'])
+                             .billing_snapshot['country'], want)
+
+    def test_full_names_and_junk_are_rejected_not_truncated(self):
+        for raw in ('United States', 'Canada', 'USA', 'ZZ', 'XK', 'AA', 'QQ', '1A', 'U', '??',
+                    'United Kingdom', ' United States '):
+            res = self.country(raw)
+            self.assertEqual(res.status_code, 400, raw)
+            self.assertIn('country', res.data.get('fields', []), raw)
+        self.assertEqual(Attempt.objects.count(), 0)
+
+    def test_non_string_values_are_rejected(self):
+        for raw in (12, ['US'], {'a': 1}):
+            res = self.country(raw)
+            self.assertEqual(res.status_code, 400, raw)
+
+    def test_empty_country_falls_back_to_shipping_country_as_before(self):
+        for raw in ('', None, '   ', ...):
+            res = self.country(raw)
+            self.assertEqual(res.status_code, 200, (raw, res.content))
+            self.assertEqual(res.data['params']['billing_country'], 'US')
+
+    def test_every_listed_code_is_accepted(self):
+        from Order.oceanpayment.countries import ISO_3166_ALPHA2
+        self.assertEqual(len(ISO_3166_ALPHA2), 249)
+        self.assertNotIn('XK', ISO_3166_ALPHA2)
+        order = self.order(self.pending()['order_id'])
+        for code in sorted(ISO_3166_ALPHA2):
+            snap = service.resolve_billing(order, {'country': code, 'first_name': 'A',
+                                                   'last_name': 'B', 'state': 'S'}, '1.1.1.1')
+            self.assertEqual(snap['country'], code)
+
+
+# ── T03: real PostgreSQL row locks ─────────────────────────────────────────────
+
+@override_settings(**FAKE)
+class T03BackRacesFailure(CheckoutMixin, TransactionTestCase):
+    """A verified success back must never leave the attempt FAILED (a new payment could start).
+    Meaningful on PostgreSQL only: SQLite has no row locks."""
+
+    def _client(self):
+        c = APIClient()
+        c.defaults['HTTP_X_FORWARDED_PROTO'] = 'https'
+        c.force_login(self.user)
+        return c
+
+    def _prep(self):
+        data = self.pending()
+        res = self._client().post(API + 'embedded/prepare', {
+            'order_id': data['order_id'], 'idempotency_key': uuid.uuid4().hex}, format='json')
+        self.assertEqual(res.status_code, 200)
+        helper = OceanBase('run')
+        helper._seen = {}
+        return data, Attempt.objects.get(pk=res.data['attempt_id']), helper
+
+    def _race_back_against_failure(self, make_back, query):
+        """Another transaction (this thread) locks order + attempt and sets the attempt FAILED;
+        while it still holds the locks the back request starts. Without the re-read under the
+        lock the back sees READY, parks nothing, and FAILED is committed afterwards."""
+        data, attempt, helper = self._prep()
+        back_fields = make_back(helper, attempt)
+        result = {}
+
+        def back():
+            try:
+                result['res'] = APIClient().post(API + 'back', back_fields)
+            except BaseException as exc:      # noqa: BLE001
+                result['res'] = exc
+            finally:
+                connections.close_all()
+        with mock.patch('Order.oceanpayment.client.query_order', side_effect=query):
+            with transaction.atomic():
+                OrderInfo.objects.select_for_update().get(pk=data['order_id'])      # order FIRST
+                Attempt.objects.select_for_update().get(pk=attempt.pk)
+                thread = threading.Thread(target=back, daemon=True)
+                thread.start()
+                thread.join(1.5)              # the back must be blocked (or finish: old code)
+                Attempt.objects.filter(pk=attempt.pk).update(
+                    state=Attempt.FAILED, closed_at=timezone.now())
+            thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(isinstance(result.get('res'), BaseException), result)
+        return data, attempt
+
+    def test_success_back_after_concurrent_failed_update_is_parked_not_failed(self):
+        data, attempt = self._race_back_against_failure(
+            lambda h, a: h.fields(a, payment_id='PBACK'), client.QueryError('timeout'))
+        attempt = Attempt.objects.get(pk=attempt.pk)
+        self.assertEqual(attempt.state, Attempt.REVIEW)
+        self.assertTrue(OceanPaymentEvent.objects.filter(
+            attempt=attempt, source='back', verified=True, payment_status='1').exists())
+        # and no second payment can start while a verified success exists
+        res = self._client().post(API + 'embedded/prepare', {
+            'order_id': data['order_id'], 'idempotency_key': uuid.uuid4().hex}, format='json')
+        self.assertNotEqual(res.status_code, 200)
+
+    def test_confirming_query_after_the_race_settles(self):
+        def make(h, a):
+            f = h.fields(a, payment_id='PBACK2')
+            self._answer = h.answer_from(f)
+            return f
+        data, attempt = self._race_back_against_failure(
+            make, lambda ref: self._answer)
+        self.assertEqual(Attempt.objects.get(pk=attempt.pk).state, Attempt.SUCCEEDED)
+        self.assertEqual(OrderInfo.objects.get(pk=data['order_id']).payment_status, 'PAID')
+
+    def test_failed_back_does_not_take_the_lock_path_and_still_records(self):
+        data, attempt, helper = self._prep()
+        f = helper.fields(attempt, payment_id='PNO', payment_status='0')
+        with mock.patch('Order.oceanpayment.client.query_order',
+                        side_effect=client.QueryError('x')):
+            APIClient().post(API + 'back', f)
+        self.assertTrue(OceanPaymentEvent.objects.filter(attempt=attempt, source='back').exists())
+        self.assertEqual(Attempt.objects.get(pk=attempt.pk).state, Attempt.READY)
+
+    def test_runs_on_postgres(self):
+        if connection.vendor != 'postgresql':
+            self.skipTest('lock behaviour needs PostgreSQL')

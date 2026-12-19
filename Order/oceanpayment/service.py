@@ -27,6 +27,7 @@ from Order.models import CompleteSet, OceanPaymentAttempt, OceanPaymentEvent, Or
 from Order.service.order_service import normalize_country
 
 from . import config, signatures
+from .countries import ISO_3166_ALPHA2
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +36,6 @@ GATEWAY = 'ocean_payment'
 METHOD = 'credit_card'
 ACK = 'receive-ok'
 SUCCESS_AUTH_TYPES = ('0', '2')        # Sale; 3D Sale. 1/3 are pre-authorisations.
-ISO2 = re.compile(r'^[A-Za-z]{2}$')
 IDEM_KEY = re.compile(r'^[A-Za-z0-9_-]{8,64}$')
 _COUNTRY_ISO = {'United States': 'US', 'Canada': 'CA'}
 
@@ -52,6 +52,12 @@ EVENT_FIELDS = (
 UNVERIFIED_FIELDS = ('notice_type', 'push_dateTime', 'order_number', 'order_currency',
                      'order_amount', 'payment_id', 'payment_status')
 MAX_UNVERIFIED_EVENTS_PER_ATTEMPT = 20
+# The note _park_late_claim writes. reconcile_oceanpayment selects exactly the REVIEW attempts that
+# still carry it ("late success waiting for the status query"); any other REVIEW (refund,
+# duplicate, amount conflict, ...) overwrites the note and so stays with staff.
+LATE_CLAIM_NOTE = 'late success claim on a closed attempt: awaiting status query / staff'
+# How long / how often reconcile re-queries such an attempt (defaults of the command's options).
+LATE_CLAIM_RECHECK_MINUTES = 30
 FINANCIAL_FLAGS = ('refund_status', 'chargeBack_status', 'duplicate_status')
 _MASKED_CARD = re.compile(r'^\d{6}\*{1,9}\d{4}$')
 
@@ -100,7 +106,10 @@ def resolve_billing(order, billing, client_ip):
         'first_name': (_clean(billing.get('first_name'), 50) if name_given else ship_first[:50]),
         'last_name': (_clean(billing.get('last_name'), 50) if name_given else ship_last[:50]),
         'email': pick('email', order.email, 255),
-        'country': pick('country', ship_country, 2).upper(),
+        # Never truncated: "United States" must not become "UN". Whatever the client sent is
+        # normalised (trim, upper case) and then has to be a real ISO 3166-1 alpha-2 code.
+        # Only an EMPTY value falls back to the shipping country (unchanged behaviour).
+        'country': (_clean(billing.get('country'), 60) or ship_country).upper(),
         'state': pick('state', addr.province_state if addr else '', 100),
         'city': pick('city', addr.city if addr else '', 500),
         'address': pick('address', addr.address if addr else '', 500),
@@ -115,7 +124,7 @@ def resolve_billing(order, billing, client_ip):
         bad.append('last_name')
     if not (1 <= len(snap['email']) <= 50):
         bad.append('email')
-    if not ISO2.match(snap['country']):
+    if snap['country'] not in ISO_3166_ALPHA2:
         bad.append('country')
     if not snap['state']:
         bad.append('state')
@@ -514,12 +523,22 @@ def process_transaction(fields, source, query=None):
     with transaction.atomic():
         order = OrderInfo.objects.select_for_update().get(pk=attempt0.order_id)   # order FIRST
         attempt = OceanPaymentAttempt.objects.select_for_update().get(pk=attempt0.pk)
+        problems = _mismatches(attempt, fields)
+        later_outcome = ''
+        if status == '1' and attempt.state == OceanPaymentAttempt.SUCCEEDED:
+            # A signed success claim for an order that is ALREADY settled. It never settles
+            # twice or touches the payment, but a different payment id / a charged amount that
+            # differs (or is missing) must not vanish silently.
+            findings = _later_claim_findings(attempt, fields, payment_id, problems)
+            if findings:
+                _flag_later_claim(order, attempt, findings, source, payment_id, fields)
+                later_outcome = 'late_claim_flagged'
         if attempt.state == OceanPaymentAttempt.SUCCEEDED and (
                 not payment_id or attempt.payment_id == payment_id):
-            _record_event(attempt, source, fields, verified=True, outcome='success_noop')
+            _record_event(attempt, source, fields, verified=True,
+                          outcome=later_outcome or 'success_noop')
             return True                       # a redelivery of what is already settled
-        problems = _mismatches(attempt, fields)
-        outcome = 'notice_mismatch' if problems else 'notice_unconfirmed'
+        outcome = later_outcome or ('notice_mismatch' if problems else 'notice_unconfirmed')
         if problems:
             logger.error('Oceanpayment %s for attempt %s does not match our record (%s)',
                          source, attempt.id, '; '.join(problems))
@@ -543,9 +562,9 @@ def process_transaction(fields, source, query=None):
         if status == '1':
             _alert('Oceanpayment success notice not confirmed for %s' % ref,
                    'A signed Oceanpayment %s claims a successful payment (%s) for %s, but the '
-                   'status query could not be completed. The attempt stays protected; '
-                   'reconcile_oceanpayment retries. Check the Oceanpayment back office if this '
-                   'repeats.' % (source, payment_id[:30], ref),
+                   'status query could not be completed. The attempt stays protected and the '
+                   'order cannot be paid again or cancelled meanwhile. %s'
+                   % (source, payment_id[:30], ref, _retry_hint(attempt0.pk)),
                    'unconfirmed-%s-%s' % (attempt0.pk, payment_id))
         return True
     result = apply_query_result(attempt0.pk, answer, source=source)
@@ -567,15 +586,91 @@ def _park_late_claim(attempt):
     until the money question is answered, even if the status query fails or says "not found". REVIEW
     is live but outside the one-active-attempt constraint, so a replacement attempt cannot make
     this collide. A confirming status query still settles it; staff decide otherwise."""
-    _set_state(attempt, OceanPaymentAttempt.REVIEW,
-               note='late success claim on a closed attempt: awaiting status query / staff')
+    _set_state(attempt, OceanPaymentAttempt.REVIEW, note=LATE_CLAIM_NOTE)
     _touch(attempt.pk, last_checked_at=None)
     _alert('Oceanpayment late success claim for %s' % attempt.merchant_ref,
            'A signed Oceanpayment message claims a successful payment for %s (order %s) AFTER the '
            'attempt was closed. The attempt is parked in REVIEW and the order is protected (no '
-           'retry, no cancel). A status query decides; if it cannot confirm, check the '
-           'Oceanpayment back office.' % (attempt.merchant_ref, attempt.order_id),
+           'retry, no cancel). A status query decides. %s'
+           % (attempt.merchant_ref, attempt.order_id, _retry_hint(attempt.pk)),
            'late-claim-%s' % attempt.pk)
+
+
+def _retry_hint(attempt_pk):
+    """What really happens next to an unconfirmed attempt (for staff e-mails). Nothing here is
+    scheduled by the application itself: the reconcile_oceanpayment cron job does the retrying."""
+    attempt = OceanPaymentAttempt.objects.filter(pk=attempt_pk).first()
+    if attempt is not None and attempt.state == OceanPaymentAttempt.REVIEW \
+            and attempt.note == LATE_CLAIM_NOTE:
+        return ('If the reconcile_oceanpayment job is scheduled with --apply, it asks Oceanpayment '
+                'again about every %d minutes for up to 7 days (--late-days) and settles the '
+                'order only when Oceanpayment confirms a clean sale. If it stays unconfirmed, '
+                'or the job is not scheduled, nobody retries: check the Oceanpayment back office '
+                'and settle or refund by hand.' % LATE_CLAIM_RECHECK_MINUTES)
+    return ('If the reconcile_oceanpayment job is scheduled with --apply, it asks Oceanpayment '
+            'again. Check the Oceanpayment back office if this repeats.')
+
+
+def _later_claim_findings(attempt, fields, payment_id, problems=()):
+    """A signed SUCCESS claim (notice or back) arrived for an attempt that is already settled
+    (SUCCEEDED). Returns [(code, text, hard)]: ``hard`` findings flag the order for staff, a soft
+    one (the charged amount is simply missing) is only recorded and e-mailed at low priority,
+    because whether an empty ``payment_amount`` is acceptable is still an open question for
+    Oceanpayment and must not be decided here."""
+    findings = []
+    if payment_id and attempt.payment_id and payment_id != attempt.payment_id:
+        findings.append(('payment_mismatch',
+                         'a later signed success names payment %s, but the order was settled '
+                         'with payment %s' % (payment_id[:30], attempt.payment_id[:30]), True))
+    if problems:
+        findings.append(('payment_mismatch',
+                         'a later signed success does not match our record (%s)'
+                         % '; '.join(problems)[:200], True))
+    raw = str(fields.get('payment_amount', '')).strip()
+    if not raw:
+        findings.append(('amount_unverified',
+                         'a later signed success carries no charged amount (payment_amount '
+                         'empty)', False))
+    else:
+        paid = _money(raw)
+        if paid is None or paid != attempt.expected_amount:
+            findings.append(('payment_mismatch',
+                             'a later signed success reports a charged amount of %s, the order '
+                             'was settled for %s' % (raw[:12], attempt.expected_amount), True))
+    return findings
+
+
+def _flag_later_claim(order, attempt, findings, source, payment_id, fields):
+    """Record + alert (order and attempt locked). The payment, the attempt state and the order's
+    payment status are NOT changed; hard findings only set needs_review and append to the note."""
+    digest = hashlib.sha256('|'.join([source, payment_id, str(fields.get('payment_amount', '')),
+                                      str(fields.get('order_amount', ''))]).encode()).hexdigest()[:16]
+    hard = [(c, t) for c, t, is_hard in findings if is_hard]
+    soft = [(c, t) for c, t, is_hard in findings if not is_hard]
+    logger.error('Oceanpayment later %s success claim for settled attempt %s: %s', source,
+                 attempt.id, '; '.join(c for c, _, _ in findings))
+    if hard:
+        note = '; '.join('[%s] %s' % r for r in hard)
+        existing = order.review_note or ''
+        if note not in existing:
+            note = (existing + ' | ' + note) if existing else note
+            OrderInfo.objects.filter(pk=order.pk).update(needs_review=True, review_note=note[:1000])
+        else:
+            OrderInfo.objects.filter(pk=order.pk).update(needs_review=True)
+        _alert('Oceanpayment: conflicting later success claim for %s' % attempt.merchant_ref,
+               'Order %s (attempt %s) is already PAID, but a later signed %s reports: %s. The '
+               'payment and the order status were NOT changed; the order is flagged for review. '
+               'Check the Oceanpayment back office (a second charge, or a wrong amount).'
+               % (order.pk, attempt.merchant_ref, source, '; '.join(t for _, t in hard)),
+               'later-claim-%s-%s' % (attempt.pk, digest))
+    elif soft:
+        _alert('Oceanpayment: later success claim without charged amount (%s)'
+               % attempt.merchant_ref,
+               'Order %s (attempt %s) is already PAID. A later signed %s carries no charged '
+               'amount. Recorded only: the order was NOT flagged and nothing changed. Open '
+               'question for Oceanpayment: is an empty payment_amount normal?'
+               % (order.pk, attempt.merchant_ref, source),
+               'later-claim-%s-%s' % (attempt.pk, digest), critical=False)
 
 
 def _finalize_after_commit(order_pk):
@@ -665,10 +760,10 @@ def _notice_amount_reasons(attempt, payment_id):
     differs from the order amount (or none), the settlement goes to staff."""
     reasons = []
     events = OceanPaymentEvent.objects.filter(
-        attempt=attempt, source='notice', verified=True, payment_status='1')[:20]
-    for event in events:
-        if event.payment_id and payment_id and event.payment_id != payment_id:
-            continue
+        attempt=attempt, source='notice', verified=True, payment_status='1')
+    if payment_id:            # a notice naming ANOTHER payment is judged by _payment_id_reasons
+        events = events.filter(Q(payment_id='') | Q(payment_id=payment_id))
+    for event in events.iterator():          # every stored event counts: no row cap
         paid = _money(event.payload.get('payment_amount'))
         ordered = _money(event.payload.get('order_amount'))
         if paid is None or paid != ordered:
@@ -686,11 +781,11 @@ def _payment_id_reasons(attempt, payment_id):
     status query, keep both as evidence and send the settlement to staff."""
     if not payment_id:
         return []
-    others = set()
-    for event in OceanPaymentEvent.objects.filter(
-            attempt=attempt, verified=True, payment_status='1').exclude(source='query')[:20]:
-        if event.payment_id and event.payment_id != payment_id:
-            others.add(event.payment_id)
+    # one DB query over ALL stored evidence (no row cap: an old conflicting event must count)
+    others = set(OceanPaymentEvent.objects.filter(
+        attempt=attempt, verified=True, payment_status='1').exclude(source='query')
+        .exclude(payment_id='').exclude(payment_id=payment_id)
+        .order_by().values_list('payment_id', flat=True).distinct()[:10])
     if (attempt.payment_id and attempt.payment_id != payment_id
             and attempt.state in (OceanPaymentAttempt.PENDING, OceanPaymentAttempt.UNKNOWN)):
         others.add(attempt.payment_id)       # (a FAILED / parked attempt keeps its old, failed id)
@@ -981,15 +1076,27 @@ def handle_back(fields, query=None):
     if _mismatches(attempt, fields):
         logger.error('Oceanpayment back for attempt %s does not match our record', attempt.id)
         return None
-    _record_event(attempt, 'back', fields, verified=True, outcome='back_recorded')
-    if (str(fields.get('payment_status', '')).strip() == '1'
-            and attempt.state in (OceanPaymentAttempt.FAILED, OceanPaymentAttempt.CLOSED)):
+    if str(fields.get('payment_status', '')).strip() == '1':
+        # Lock first (order, then attempt: the process_transaction order), THEN decide from the
+        # state as it is now. The attempt row read above can be stale: another transaction may
+        # have set it FAILED / CLOSED meanwhile, and a verified success must never end up next
+        # to a FAILED attempt (which would let a new payment start).
+        payment_id = str(fields.get('payment_id', '')).strip()[:50]
         with transaction.atomic():
-            OrderInfo.objects.select_for_update().get(pk=attempt.order_id)
+            order = OrderInfo.objects.select_for_update().get(pk=attempt.order_id)
             locked = OceanPaymentAttempt.objects.select_for_update().get(pk=attempt.pk)
+            outcome = 'back_recorded'
             if locked.state in (OceanPaymentAttempt.FAILED, OceanPaymentAttempt.CLOSED):
                 _park_late_claim(locked)
+            elif locked.state == OceanPaymentAttempt.SUCCEEDED:
+                findings = _later_claim_findings(locked, fields, payment_id)
+                if findings:
+                    _flag_later_claim(order, locked, findings, 'back', payment_id, fields)
+                    outcome = 'late_claim_flagged'
+            _record_event(locked, 'back', fields, verified=True, outcome=outcome)
         attempt.refresh_from_db()
+    else:
+        _record_event(attempt, 'back', fields, verified=True, outcome='back_recorded')
     if attempt.state in (OceanPaymentAttempt.INITIATING, OceanPaymentAttempt.READY,
                          OceanPaymentAttempt.UNKNOWN, OceanPaymentAttempt.PENDING,
                          OceanPaymentAttempt.REVIEW):
