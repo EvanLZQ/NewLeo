@@ -385,13 +385,15 @@ def _unverified_fields(fields):
 def _record_event(attempt, source, fields, *, verified, outcome='', allowed=EVENT_FIELDS):
     """Store the whitelisted message once (a redelivery of the same message is a no-op)."""
     payload = _event_payload(fields, allowed)
+    # The raw message stays in ``payload`` (audit); the searchable status column is normalised the
+    # same way handle_back/_handle_notice decide success (strip) BEFORE the 10-char cut.
+    stored_status = str(payload.get('payment_status', payload.get('payment_results', ''))).strip()
     digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
     event, created = OceanPaymentEvent.objects.get_or_create(
         source=source, payload_hash=digest,
         defaults=dict(attempt=attempt, notice_type=payload.get('notice_type', '')[:40],
                       verified=verified, payment_id=payload.get('payment_id', '')[:50],
-                      payment_status=payload.get('payment_status',
-                                                 payload.get('payment_results', ''))[:10],
+                      payment_status=stored_status[:10],
                       payload=payload, outcome=outcome[:60]))
     if not created and outcome and event.outcome != outcome:
         OceanPaymentEvent.objects.filter(pk=event.pk).update(outcome=outcome[:60])
@@ -705,8 +707,10 @@ def _set_state(attempt, state, payment_id='', note=''):
 
 def _has_success_claim(attempt):
     """A signature-verified message of ours already claimed a successful payment."""
+    # (also matches rows stored before the status was normalised: '1' with surrounding whitespace)
     return OceanPaymentEvent.objects.filter(
-        attempt=attempt, verified=True, payment_status='1').exclude(source='query').exists()
+        attempt=attempt, verified=True, payment_status__regex=r'^\s*1\s*$'
+    ).exclude(source='query').exists()
 
 
 def _is_late_claim_review(attempt):
@@ -725,6 +729,20 @@ def _escalate_late_claim(attempt, payment_id, what, detail, dedupe):
            'in the Oceanpayment back office (refund / dispute / pre-authorisation).'
            % (attempt.merchant_ref, attempt.order_id, detail),
            'late-manual-%s-%s' % (attempt.pk, dedupe))
+
+
+def _late_claim_manual_signal(result, auth_status, fields):
+    """(what, detail, dedupe) when a verified answer carries financial flags / pre-authorisation
+    evidence that must take a late-success REVIEW out of the automatic queue, else None."""
+    if result == '0':
+        flags = [k for k in FINANCIAL_FLAGS if str(fields.get(k, '')).strip() not in ('', '0')]
+        if flags:
+            return ('failed answer with financial flag(s): %s' % ', '.join(flags),
+                    'a failed answer with %s' % ', '.join(flags), 'flags')
+    elif result == '-1' and auth_status in ('1', '3'):
+        return ('pre-authorisation (authType %s) reported pending' % auth_status,
+                'a pending pre-authorisation (authType %s)' % auth_status, 'preauth')
+    return None
 
 
 def _apply_failure(attempt, payment_id, fields):
@@ -1030,6 +1048,13 @@ def apply_query_result(attempt_id, fields, source='reconcile'):
                        'record: %s. Not applied.'
                        % (attempt.merchant_ref, result, '; '.join(problems)),
                        'mismatch-%s-%s-%s' % (attempt.pk, result, payment_id))
+                signal = (_late_claim_manual_signal(result, auth_status, fields)
+                          if _is_late_claim_review(attempt) else None)
+                if signal:
+                    # the mismatch alert above stays; the money evidence must STILL leave the
+                    # automatic queue so a later ordinary success cannot auto-settle it
+                    _escalate_late_claim(attempt, payment_id, *signal)
+                    outcome = 'mismatch_late_claim_manual'
             elif result == '-1':
                 outcome = _apply_pending(attempt, payment_id, auth_status, fields)
             else:

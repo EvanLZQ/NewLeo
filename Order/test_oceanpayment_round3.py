@@ -650,6 +650,42 @@ class R4ReconcileRecheckAndFlags(R3Base):
         self.assertTrue(any('manual handling' in m.subject for m in mail.outbox))
         self._assert_manual_then_success_never_settles(data, a)
 
+    # round 5 (Codex P1-5): the evidence must leave the automatic queue even when the same
+    # verified answer ALSO disagrees on amount / currency
+    def _mismatch_case(self, a, **over):
+        mail.outbox = []
+        out = self.reconcile(self.ans(a, **over), '--apply')
+        self.assertIn('mismatch_late_claim_manual', out)
+        subjects = [m.subject for m in mail.outbox]
+        self.assertTrue(any('does not match' in x for x in subjects), subjects)   # alert kept
+        self.assertTrue(any('manual handling' in x for x in subjects), subjects)
+
+    def test_r5_refund_flag_with_amount_mismatch_still_goes_manual(self):
+        data, a = self.late_review()
+        self._mismatch_case(a, payment_results='0', refund_status='1', order_amount='1.00')
+        self._assert_manual_then_success_never_settles(data, a)
+
+    def test_r5_chargeback_flag_with_currency_mismatch_still_goes_manual(self):
+        data, a = self.late_review()
+        self._mismatch_case(a, payment_results='0', chargeBack_status='1', order_currency='EUR')
+        self._assert_manual_then_success_never_settles(data, a)
+
+    def test_r5_duplicate_flag_with_amount_mismatch_still_goes_manual(self):
+        data, a = self.late_review()
+        self._mismatch_case(a, payment_results='0', duplicate_status='1', order_amount='1.00')
+        self._assert_manual_then_success_never_settles(data, a)
+
+    def test_r5_preauth_with_amount_mismatch_still_goes_manual(self):
+        data, a = self.late_review()
+        self._mismatch_case(a, payment_results='-1', auth_status='3', order_amount='1.00')
+        self._assert_manual_then_success_never_settles(data, a)
+
+    def test_r5_mismatch_without_financial_evidence_keeps_waiting(self):
+        data, a = self.late_review()
+        out = self.reconcile(self.ans(a, payment_results='0', order_amount='1.00'), '--apply')
+        self.assertIn('mismatch_ignored', out)
+        self.assertEqual(self.reload(a).note, service.LATE_CLAIM_NOTE)
+
     def test_plain_failed_answer_without_flags_keeps_waiting(self):
         data, a = self.late_review()
         out = self.reconcile(self.ans(a, payment_results='0'), '--apply')
@@ -663,3 +699,48 @@ class R4ReconcileRecheckAndFlags(R3Base):
         res = service.apply_query_result(a.pk, self.ans(a, payment_results='0', refund_status='1'))
         self.assertEqual(res, 'failure_ignored_after_success')
         self.assertEqual(self.reload(a).state, Attempt.SUCCEEDED)
+
+
+@override_settings(**FAKE)
+class R5SuccessStatusWhitespace(R3Base):
+    """Codex P1-3 (round 5): a verified success whose payment_status has spaces is a success claim."""
+
+    def setUp(self):
+        super().setUp()
+        self.data, self.attempt, self.first = self.prepared()
+        self.key = Attempt.objects.get(pk=self.attempt.pk).idempotency_key
+
+    def _timeout(self, _ref):
+        raise client.QueryError('timeout')
+
+    def _replay_refused(self, state=Attempt.READY):
+        self.assertEqual(self.reload(self.attempt).state, state)
+        self.assertTrue(service._has_success_claim(self.attempt))
+        res = self.prepare(self.data['order_id'], key=self.key)[1]
+        self.assertEqual(res.status_code, 409, res.content)
+        self.assertNotIn('params', res.data)
+
+    def test_back_with_spaced_status_and_query_timeout_refuses_replay(self):
+        self.assertTrue(service.handle_back(
+            self.fields(self.attempt, payment_id='PW', payment_status=' 1 '), query=self._timeout))
+        ev = OceanPaymentEvent.objects.get(attempt=self.attempt, source='back')
+        self.assertEqual(ev.payment_status, '1')                      # searchable column normalised
+        self.assertEqual(ev.payload['payment_status'], ' 1 ')         # raw message kept for audit
+        self._replay_refused()
+
+    def test_notice_with_spaced_status_and_query_timeout_refuses_replay(self):
+        self.server[self.attempt.merchant_ref] = client.QueryError('timeout')
+        self.notice(self.fields(self.attempt, payment_id='PW', payment_status='1 '))
+        self._replay_refused(state=Attempt.PENDING)     # a notice parks it PENDING (also refused)
+
+    def test_legacy_event_row_with_spaces_is_still_a_claim(self):
+        OceanPaymentEvent.objects.create(
+            attempt=self.attempt, source='back', payload_hash='w' * 64, verified=True,
+            payment_status=' 1', payload={})
+        self._replay_refused()
+
+    def test_long_padding_does_not_push_the_status_out(self):
+        self.assertTrue(service.handle_back(
+            self.fields(self.attempt, payment_id='PW', payment_status=' ' * 15 + '1'),
+            query=self._timeout))
+        self._replay_refused()
