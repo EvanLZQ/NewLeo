@@ -7,12 +7,31 @@
   so this agrees with the hand-written limiters in Customer/Order views.
 * Counters live in the default cache (a database cache in production), so all
   gunicorn workers share them.
-* Checkout confirmation (confirm_payment / attach_paypal_order) is deliberately
+* Checkout confirmation (confirm_payment) is deliberately
   NOT throttled: a customer who has paid must always be able to finish.
 """
 from rest_framework.throttling import SimpleRateThrottle
 
 from .client_ip import get_client_ip
+
+
+class SkipOnAccountMismatch:
+    """P1-5: DRF runs throttles BEFORE the view, so a stale tab's request (its
+    ``X-Expected-Account`` is another account than the signed-in one) would be
+    charged to the signed-in account's quota before the view's guard answers 409
+    (or get a 429 first). Mix this into a throttle ONLY for views whose guard
+    refuses every such request unconditionally: it then neither counts the
+    request nor blocks it, and the view returns the 409. Anonymous requests and
+    requests without the header are throttled exactly as before.
+    """
+
+    def allow_request(self, request, view):
+        user = getattr(request, 'user', None)
+        if user is not None and user.is_authenticated:
+            from Customer.account_guard import check_expected_account
+            if check_expected_account(request) is not None:
+                return True
+        return super().allow_request(request, view)
 
 
 class ClientRateThrottle(SimpleRateThrottle):
@@ -63,6 +82,21 @@ class CreatePendingThrottle(ClientRateThrottle):
     per_user = True
 
 
-class CompleteSetCreateThrottle(ClientRateThrottle):
+class GuardedCreatePendingThrottle(SkipOnAccountMismatch, CreatePendingThrottle):
+    """Same bucket as CreatePendingThrottle, for the signed-in view that checks the expected account."""
+
+
+class CompleteSetCreateThrottle(SkipOnAccountMismatch, ClientRateThrottle):
     scope = 'completeset_create'
     per_user = True
+
+
+class PaypalAttemptThrottle(ClientRateThrottle):
+    """begin_paypal_attempt / attach_paypal_order / paypal_attempt_status (guest)."""
+    scope = 'paypal_attempt'
+    per_user = True
+
+
+class GuardedPaypalAttemptThrottle(SkipOnAccountMismatch, PaypalAttemptThrottle):
+    """Signed-in variant: a stale tab's request is answered 409 account_changed by the view's guard
+    without being charged to the signed-in account's quota (same pattern as GuardedCreatePendingThrottle)."""

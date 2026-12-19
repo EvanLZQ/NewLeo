@@ -68,7 +68,7 @@ class CompleteSetAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
         if not obj.lens_selection:
             return '-'
         from lens_workflow.pricing_v2.labels import selection_labels
-        return selection_labels(obj.lens_selection)['summary']
+        return selection_labels(obj.lens_selection, snapshot=obj.price_snapshot)['summary']
 
 
 class CompleteSetInline(RoleFieldPermissionMixin, admin.TabularInline):
@@ -84,7 +84,7 @@ class CompleteSetInline(RoleFieldPermissionMixin, admin.TabularInline):
         if not obj.lens_selection:
             return '-'
         from lens_workflow.pricing_v2.labels import selection_labels
-        return selection_labels(obj.lens_selection)['summary']
+        return selection_labels(obj.lens_selection, snapshot=obj.price_snapshot)['summary']
     show_change_link = True
 
     @admin.display(description='处方上传件')
@@ -139,7 +139,19 @@ class OrderInfoAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
                 '需要查看请在右侧筛选「payment status → Unpaid」，或直接搜索订单号。')
         return super().changelist_view(request, extra_context)
 
-    readonly_fields = _AMOUNT_READONLY + ('order_number', 'paypal_order_id', 'created_at', 'updated_at')
+    readonly_fields = _AMOUNT_READONLY + (
+        'order_number', 'paypal_order_id', 'created_at', 'updated_at',
+        'paypal_attempt_state', 'paypal_attempt_id', 'paypal_attempt_started_at',
+        'paypal_checkout_version')
+
+    @admin.display(description='PayPal 尝试状态')
+    def paypal_attempt_state(self, obj):
+        # none / started / attached / received / paid / cancelled (read only)
+        from .payments import attempt_state, cancellation_block_reason
+        if obj is None or not obj.pk:
+            return '-'
+        return '%s (cancel block: %s)' % (
+            attempt_state(obj), cancellation_block_reason(obj) or 'none')
 
     fieldsets = [
         ('基本信息', {
@@ -157,7 +169,9 @@ class OrderInfoAdmin(RoleFieldPermissionMixin, admin.ModelAdmin):
             'description': '已收到 PayPal 付款但订单无法正常标记为已支付（订单已取消、商品已脱离订单、'
                            '或金额变化）时会自动勾选"需人工核对"。请手动发货或在 PayPal 退款，'
                            '处理完后取消勾选。',
-            'fields': ('needs_review', 'review_note', 'paypal_order_id'),
+            'fields': ('needs_review', 'review_note', 'paypal_order_id',
+                       'paypal_attempt_state', 'paypal_attempt_id',
+                       'paypal_attempt_started_at', 'paypal_checkout_version'),
         }),
         ('金额（只读）', {
             'fields': ('sub_total', 'shipping_cost', 'customs_fee', 'discount',

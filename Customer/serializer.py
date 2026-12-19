@@ -114,12 +114,28 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
             'updated_at',
         ]
 
+    def _visible_sets(self, instance):
+        """The cart's pairs this view may show. A signed-out (guest) cart
+        lists only pairs nobody has claimed (plus, for a tab that has not
+        noticed it is signed in, the caller's own): membership of a pair an
+        account claimed is not access."""
+        sets = instance.eyeglasses_set.all()
+        guest_request = self.context.get('guest_view')
+        if guest_request is not None:
+            from django.db.models import Q
+            user = getattr(guest_request, 'user', None)
+            visible = Q(created_by__isnull=True)
+            if user is not None and user.is_authenticated:
+                visible |= Q(created_by=user)
+            sets = sets.filter(visible)
+        return sets
+
     def to_representation(self, instance):
         rep = super().to_representation(instance)
         # Newest addition first — nothing else in this chain orders the
         # M2M read, so it otherwise falls back to arbitrary DB order.
-        rep['eyeglasses_set'] = CompleteSetSerializer(
-            instance.eyeglasses_set.order_by('-id'), many=True).data
+        sets = self._visible_sets(instance).order_by('-id')
+        rep['eyeglasses_set'] = CompleteSetSerializer(sets, many=True).data
         return rep
 
     def update(self, instance, validated_data):
@@ -154,10 +170,27 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
         already_in_cart = set(instance.eyeglasses_set.filter(
             id__in=wanted_ids).values_list('id', flat=True))
         keep = [i for i in wanted_ids if i in allowed or i in already_in_cart]
+        # #5: newly added pairs whose frame cannot be sold are skipped, like
+        # unowned ids; pairs already in the cart stay.
+        from Product.availability import blocked_items
+        new_ids = [i for i in keep if i not in already_in_cart]
+        if new_ids:
+            skip = {b['id'] for b in blocked_items(
+                CompleteSet.objects.filter(id__in=new_ids).select_related('frame'))}
+            keep = [i for i in keep if i not in skip]
 
-        instance.eyeglasses_set.clear()
-        if keep:
-            instance.eyeglasses_set.add(*CompleteSet.objects.filter(id__in=keep))
+        # Ownership is judged again under a row lock, and pairs a guest made
+        # are claimed by the account (same rule as the incremental PATCH).
+        from django.db import transaction
+        with transaction.atomic():
+            user = getattr(request, 'user', None)
+            if new_ids and user is not None and getattr(user, 'is_authenticated', False):
+                from Order.ownership import attach_for_account
+                fresh_ids = set(attach_for_account(user, [i for i in keep if i in new_ids]))
+                keep = [i for i in keep if i in already_in_cart or i in fresh_ids]
+            instance.eyeglasses_set.clear()
+            if keep:
+                instance.eyeglasses_set.add(*CompleteSet.objects.filter(id__in=keep))
 
         # Update other fields
         for attr, value in validated_data.items():
@@ -167,15 +200,26 @@ class ShoppingCartSerializer(serializers.ModelSerializer):
         return instance
 
     def get_active_subtotal(self, obj):
-        return obj.active_sets_subtotal()
+        if self.context.get('guest_view') is None:
+            return obj.active_sets_subtotal()
+        return sum([cs.sub_total for cs in self._visible_sets(obj).filter(saved_for_later=False)])
 
     def _active_bogo_sets(self, obj):
-        return list(
-            obj.eyeglasses_set
-            .filter(saved_for_later=False, order__isnull=True)
-            .select_related('frame')
-            .prefetch_related('frame__productPromotion')
-        )
+        # #C18: a pair that cannot be bought (lens no longer offered, frame
+        # offline/sold out) takes no part in BOGO, same as the storefront.
+        # Priced once per serialized cart: both BOGO fields share the answer.
+        cache = self.__dict__.setdefault('_bogo_sets_cache', {})
+        if obj.pk not in cache:
+            from Product.availability import cart_item_blocked
+            cache[obj.pk] = [
+                cs for cs in (
+                    self._visible_sets(obj)
+                    .filter(saved_for_later=False, order__isnull=True)
+                    .select_related('frame__product', 'prescription')
+                    .prefetch_related('frame__productPromotion', 'coatings'))
+                if not cart_item_blocked(cs)
+            ]
+        return cache[obj.pk]
 
     def get_bogo_discount(self, obj):
         return str(bogo_discount_for_sets(self._active_bogo_sets(obj)))
@@ -208,16 +252,25 @@ class WishListSerializer(serializers.ModelSerializer):
         ]
 
     def update(self, instance, validated_data):
-        # Handle the product field separately
-        products_data = validated_data.pop('product', [])
-        instance.product.clear()
-        for product_data in products_data:
-            product_model = product_data.get('model_number')
-            product_instance = ProductInfo.objects.current(product_model)
-            if product_instance is None:
-                raise ProductInfo.DoesNotExist(product_model)
-            instance.product.add(product_instance)
+        from django.db import transaction
 
+        # Handle the product field separately. A PATCH that does not mention
+        # `product` leaves the list alone (it used to empty it), and every
+        # model is resolved BEFORE anything is cleared, all inside one
+        # transaction, so an unresolvable model can no longer leave the list
+        # half-rebuilt or empty.
+        if 'product' in validated_data:
+            products_data = validated_data.pop('product')
+            products = []
+            for product_data in products_data:
+                product_model = product_data.get('model_number')
+                product_instance = ProductInfo.objects.current(product_model)
+                if product_instance is None:
+                    raise serializers.ValidationError(
+                        {'product': [f'Product {product_model} is no longer available.']})
+                products.append(product_instance)
+            with transaction.atomic():
+                instance.product.set(products)
         # Update other fields
         for attr, value in validated_data.items():
             setattr(instance, attr, value)

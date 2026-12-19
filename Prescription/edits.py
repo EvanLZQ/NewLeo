@@ -46,7 +46,7 @@ def _clone(prescription):
 def patch_prescription(prescription, data):
     from Order.models import CompleteSet
     from Order.payments import order_is_placed
-    from Order.views import PAYMENT_IN_PROGRESS, _cancel_orders
+    from Order.views import _cancel_orders, _payment_in_progress_response
     from Order.models import OrderInfo
 
     serializer = PrescriptionSerializer(prescription, data=data, partial=True)
@@ -61,9 +61,13 @@ def patch_prescription(prescription, data):
 
         if pending_order_ids:
             # Editing what an unpaid checkout contains ends that checkout.
-            if _cancel_orders(OrderInfo.objects.filter(pk__in=pending_order_ids)):
+            # Shared cancellation policy: an order with a payment attempt, a
+            # PayPal id, a payment record, or a legacy/unclassified checkout is
+            # never cancelled here; the edit is refused (409) instead.
+            held = _cancel_orders(OrderInfo.objects.filter(pk__in=pending_order_ids))
+            if held:
                 transaction.set_rollback(True)
-                return Response(PAYMENT_IN_PROGRESS, status=status.HTTP_409_CONFLICT)
+                return _payment_in_progress_response(held)
 
         if not placed:
             serializer.save()

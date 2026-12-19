@@ -2,6 +2,7 @@ from django.conf import settings
 from django.db.models import Prefetch
 from rest_framework import serializers
 from .models import *
+from .bogo import bogo_category_allowed, is_bogo_promotion_record
 from .highlights import normalize_highlights
 
 __all__ = ['ProductSerializer', 'ProductInstanceSerializer',
@@ -10,14 +11,15 @@ __all__ = ['ProductSerializer', 'ProductInstanceSerializer',
            'TryOnFrameSerializer', 'first_tryon_url', 'storefront_prefetches']
 
 
-def first_tryon_url(instance):
+def first_tryon_url(instance, *, images=None):
     """URL of the colour's try-on cut-out, or None if it has none.
 
     Same tolerance as mask_img: several rows -> the lowest id wins. Reads
     the (usually prefetched) productImage relation, so no extra queries.
     """
+    source = images if images is not None else instance.productImage.all()
     rows = sorted(
-        (img for img in instance.productImage.all()
+        (img for img in source
          if img.image_type == 'tryon' and img.image),
         key=lambda img: img.id,
     )
@@ -124,18 +126,26 @@ class ProductImageSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ProductImage
-        fields = ['image', 'alt', 'image_type']
+        fields = ['image', 'alt', 'image_type', 'white_background']
 
 
 class ProductInstanceSerializer(serializers.ModelSerializer):
     carousel_img = serializers.SerializerMethodField()
+    carousel_img_white_bg = serializers.SerializerMethodField()
     detail_img = serializers.SerializerMethodField()
+    detail_img_white_bg = serializers.SerializerMethodField()
     mask_img = serializers.SerializerMethodField()
     tryon_img = serializers.SerializerMethodField()
     color_img_url = serializers.SerializerMethodField()
     product_name = serializers.SerializerMethodField()
     model_number = serializers.SerializerMethodField()
-    productPromotion = ProductPromotionSerializer(many=True)
+    category = serializers.SerializerMethodField()
+    productPromotion = serializers.SerializerMethodField()
+    unavailable_reason = serializers.SerializerMethodField()
+
+    def get_unavailable_reason(self, obj):
+        from .availability import frame_block_reason
+        return frame_block_reason(obj)
 
     def get_product_name(self, obj):
         return obj.product.name if obj.product else ''
@@ -144,19 +154,59 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
         # Needed to build the /products/:model/:sku link (e.g. from the cart).
         return obj.product.model_number if obj.product else ''
 
+    def get_category(self, obj):
+        return obj.product.category if obj.product else None
+
+    def get_productPromotion(self, obj):
+        # Iterate .all() so prefetched productPromotion rows pay zero extra queries.
+        # Strip BOGO promotions from excluded categories (sunglasses / clip-on / orphan)
+        # while preserving unrelated promotions.
+        promos = list(obj.productPromotion.all())
+        if not bogo_category_allowed(getattr(obj, 'product', None)):
+            promos = [p for p in promos if not is_bogo_promotion_record(p)]
+        return ProductPromotionSerializer(promos, many=True).data
+
+    def _all_images(self, obj):
+        # Cache ordered image rows per serialized instance so URL lists,
+        # white_background flags, mask_img and tryon_img all read one
+        # consistent snapshot (and non-prefetched endpoints do one query).
+        cache = getattr(self, '_instance_images_cache', None)
+        key = id(obj)
+        if cache is not None and key in cache:
+            return cache[key]
+        rows = list(obj.productImage.all())
+        if cache is not None:
+            cache[key] = rows
+        return rows
+
+    def _images_of_type(self, obj, image_type):
+        return [
+            img for img in self._all_images(obj)
+            if img.image_type == image_type and img.image
+        ]
+
     def get_carousel_img(self, obj):
-        # Uses prefetched productImage relation — no extra DB queries
         return [
             f'{settings.MEDIA_BASE_URL}{img.image.url}'
-            for img in obj.productImage.all()
-            if img.image_type == 'carousel' and img.image
+            for img in self._images_of_type(obj, 'carousel')
+        ]
+
+    def get_carousel_img_white_bg(self, obj):
+        return [
+            bool(img.white_background)
+            for img in self._images_of_type(obj, 'carousel')
         ]
 
     def get_detail_img(self, obj):
         return [
             f'{settings.MEDIA_BASE_URL}{img.image.url}'
-            for img in obj.productImage.all()
-            if img.image_type == 'detail' and img.image
+            for img in self._images_of_type(obj, 'detail')
+        ]
+
+    def get_detail_img_white_bg(self, obj):
+        return [
+            bool(img.white_background)
+            for img in self._images_of_type(obj, 'detail')
         ]
 
     def get_mask_img(self, obj):
@@ -168,7 +218,7 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
         # mask rows returns None so the frontend can skip the overlay
         # entirely instead of crashing on a missing image.
         masks = sorted(
-            (img for img in obj.productImage.all()
+            (img for img in self._all_images(obj)
              if img.image_type == 'mask' and img.image),
             key=lambda img: img.id,
         )
@@ -179,14 +229,25 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
     def get_tryon_img(self, obj):
         # Transparent frame cut-out for the photo try-on. None means "this
         # colour has no try-on image" and the storefront hides the button.
-        return first_tryon_url(obj)
+        return first_tryon_url(obj, images=self._all_images(obj))
 
     def get_color_img_url(self, obj):
         img_url = obj.color_img.color_img.url if obj.color_img else ''
         return f'{settings.MEDIA_BASE_URL}{img_url}'
 
     def to_representation(self, obj):
-        rep = super().to_representation(obj)
+        cache = getattr(self, '_instance_images_cache', None)
+        created_cache = cache is None
+        if created_cache:
+            cache = {}
+            self._instance_images_cache = cache
+        key = id(obj)
+        try:
+            rep = super().to_representation(obj)
+        finally:
+            cache.pop(key, None)
+            if created_cache:
+                delattr(self, '_instance_images_cache')
         rep.pop('created_at', None)
         rep.pop('updated_at', None)
         rep.pop('id', None)
@@ -210,7 +271,9 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
                   'reduced_price',
                   'price',
                   'carousel_img',
+                  'carousel_img_white_bg',
                   'detail_img',
+                  'detail_img_white_bg',
                   'mask_img',
                   'tryon_img',
                   'color_img_url',
@@ -219,7 +282,9 @@ class ProductInstanceSerializer(serializers.ModelSerializer):
                   'description',
                   'product_name',
                   'model_number',
-                  'productPromotion']
+                  'category',
+                  'productPromotion',
+                  'unavailable_reason']
 
 
 class ProductTagSerializer(serializers.ModelSerializer):
@@ -304,6 +369,7 @@ class ProductSerializer(serializers.ModelSerializer):
             'id',
             'model_number',
             'name',
+            'category',
             'price',
             'description',
             'frame_width',
@@ -341,6 +407,8 @@ class TargetInstanceSerializer(serializers.ModelSerializer):
     def get_productInstance(self, obj):
         sku = self.context['sku']
         instances = obj.productInstance.filter(online=True, sku=sku).first()
+        if instances is not None:
+            instances.product = obj
         serializer = ProductInstanceSerializer(instances, many=False)
         return [serializer.data]
 
@@ -359,6 +427,7 @@ class TargetInstanceSerializer(serializers.ModelSerializer):
             'id',
             'model_number',
             'name',
+            'category',
             'price',
             'description',
             'frame_width',
@@ -395,6 +464,7 @@ class SKUtoModelSerializer(serializers.ModelSerializer):
         fields = [
             'model_number',
             'name',
+            'category',
             'price',
         ]
 
@@ -435,5 +505,5 @@ class TryOnFrameSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ProductInfo
-        fields = ['model_number', 'name', 'price', 'frame_width', 'lens_width',
+        fields = ['model_number', 'name', 'category', 'price', 'frame_width', 'lens_width',
                   'bridge', 'lens_height', 'colors']

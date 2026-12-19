@@ -73,6 +73,7 @@ class ImagePlan:
     sort_order: int
     entry: Optional[ZipEntry] = None            # from the zip
     copy_from: Optional[ProductImage] = None    # try-on copied from a retired colour
+    white_background: bool = False              # pure-white studio bg (carousel/detail only)
 
 
 @dataclass
@@ -474,10 +475,17 @@ class _Builder:
                     elif info['width'] < img_checks.MIN_WIDTH:
                         self.issues.warning(sr.row, 'zip', entry.name,
                                             f'分辨率偏低（{info["width"]}×{info["height"]}）')
-                    sp.images.append(ImagePlan('carousel', order, entry))
+                    sp.images.append(ImagePlan(
+                        'carousel', order, entry,
+                        white_background=bool(info.get('white_background', False)),
+                    ))
                 for order, entry in sorted(files.detail.items()):
-                    if self._check(sr, entry) is not None:
-                        sp.images.append(ImagePlan('detail', order, entry))
+                    detail_info = self._check(sr, entry)
+                    if detail_info is not None:
+                        sp.images.append(ImagePlan(
+                            'detail', order, entry,
+                            white_background=bool(detail_info.get('white_background', False)),
+                        ))
         elif sp.instance is None:
             self.issues.warning(sr.row, 'zip', folder, '新 SKU 没有产品图')
         for kind in ('tryon', 'mask'):

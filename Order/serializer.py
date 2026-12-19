@@ -58,7 +58,8 @@ class CompleteSetSerializer(serializers.ModelSerializer):
     tint_type     = serializers.PrimaryKeyRelatedField(queryset=LensFunctionPath.objects.all(), required=False, allow_null=True)
     index_option  = serializers.PrimaryKeyRelatedField(queryset=LensIndexOption.objects.all(), required=False, allow_null=True)
     color_option  = serializers.PrimaryKeyRelatedField(queryset=LensColorOption.objects.all(), required=False, allow_null=True)
-    coatings      = serializers.PrimaryKeyRelatedField(queryset=LensCoating.objects.all(), required=False, many=True)
+    coatings      = serializers.PrimaryKeyRelatedField(queryset=LensCoating.legacy_queryset(),
+                                                    required=False, many=True)
     reader_strength = serializers.PrimaryKeyRelatedField(queryset=LensReaderStrength.objects.all(), required=False, allow_null=True)
     frame    = serializers.SerializerMethodField()
     # density is now a plain CharField on the model — no source traversal needed
@@ -100,15 +101,75 @@ class CompleteSetSerializer(serializers.ModelSerializer):
     def get_frame(self, obj):
         return obj.frame.sku
 
+    def validate(self, attrs):
+        # Legacy v1 coatings: exclusive groups, and never next to a v2 selection.
+        if 'coatings' in attrs:
+            coatings = attrs['coatings']
+        else:
+            coatings = list(self.instance.coatings.all()) if self.instance is not None else []
+        clash = LensCoating.exclusive_conflict(coatings)
+        if clash:
+            raise serializers.ValidationError(
+                {'coatings': f"'{clash[0].label}' can't be combined with '{clash[1].label}'."})
+        if 'lens_selection' in attrs:
+            selection = attrs['lens_selection']
+        else:
+            selection = self.instance.lens_selection if self.instance is not None else None
+        if coatings and selection:
+            raise serializers.ValidationError(
+                {'coatings': 'Legacy coatings cannot be combined with a lens selection.'})
+        # A paid coating needs a lens to be priced with: with no lens configuration
+        # the lens total is 0, so the coating would be listed but never charged.
+        def eff(name):
+            return attrs[name] if name in attrs else (
+                getattr(self.instance, name + '_id', None) if self.instance is not None else None)
+        has_lens = bool(selection) or any(eff(n) for n in
+                                          ('lens_type', 'function_path', 'index_option', 'reader_strength'))
+        # On a sunglasses frame the pricing layer gives the more specific
+        # "sun lenses only" refusal, so leave that case to it.
+        if not has_lens and any(not c.is_included for c in coatings) \
+                and not self._is_sunglasses_frame():
+            raise serializers.ValidationError(
+                {'coatings': 'Coatings need a lens configuration (lens type, index or reader strength).'})
+        return attrs
+
+    def _is_sunglasses_frame(self):
+        frame = getattr(self.instance, 'frame', None) if self.instance is not None else None
+        if frame is None:
+            req = self.context.get('request')
+            payload = getattr(req, 'data', None) or {}
+            raw = payload.get('frame') if hasattr(payload, 'get') else None
+            sku = raw.get('sku') if isinstance(raw, dict) else None
+            if sku:
+                from Product.models import ProductInstance
+                frame = ProductInstance.objects.select_related('product').filter(sku=sku).first()
+        product = getattr(frame, 'product', None)
+        return (getattr(product, 'category', '') or '').strip().lower() == 'sunglasses'
+
+    def _is_sunglasses_frame(self):
+        frame = getattr(self.instance, 'frame', None) if self.instance is not None else None
+        if frame is None:
+            req = self.context.get('request')
+            payload = getattr(req, 'data', None) or {}
+            raw = payload.get('frame') if hasattr(payload, 'get') else None
+            sku = raw.get('sku') if isinstance(raw, dict) else None
+            if sku:
+                from Product.models import ProductInstance
+                frame = ProductInstance.objects.select_related('product').filter(sku=sku).first()
+        product = getattr(frame, 'product', None)
+        return (getattr(product, 'category', '') or '').strip().lower() == 'sunglasses'
+
     def validate_lens_selection(self, value):
         if value in (None, {}):
             return None
         from lens_workflow.pricing_v2.cart import selection_from_json
         from lens_workflow.pricing_v2.engine import SelectionError
         try:
-            selection_from_json(value)
+            _cat, _sel, extra = selection_from_json(value)
         except (SelectionError, ValueError, TypeError) as exc:
             raise serializers.ValidationError(str(exc))
+        if 'addon_coatings' in value:
+            value = dict(value, addon_coatings=extra['addon_coatings'])
         return value
 
     def validate_prescription_upload(self, upload):
@@ -155,7 +216,11 @@ class CompleteSetSerializer(serializers.ModelSerializer):
         )
         if obj.lens_selection:
             from lens_workflow.pricing_v2.labels import selection_labels
-            labels = selection_labels(obj.lens_selection)
+            # Paid orders keep the names that were bought; open clip-on carts
+            # need the snapshot's line/index (not in the selection itself).
+            keep_snapshot = obj.order_id or obj.lens_selection.get('non_rx_clipon') is True
+            labels = selection_labels(obj.lens_selection,
+                                      snapshot=obj.price_snapshot if keep_snapshot else None)
             rep.update({k: v for k, v in labels.items() if k != 'summary'})
             rep['lens_summary'] = labels['summary']
         # Open carts show the price checkout will charge. A pair already on
@@ -207,9 +272,15 @@ class CompleteSetSerializer(serializers.ModelSerializer):
                     sub_color=validated_data.get('sub_color'),
                     saved_for_later=validated_data.get('saved_for_later', False),
                     sub_total=validated_data.get('sub_total', 0),
+                    add_key=validated_data.get('add_key'),
+                    add_fingerprint=validated_data.get('add_fingerprint'),
                 )
                 if coatings:
                     instance.coatings.set(coatings)
+                    # The m2m signal tolerates unpriceable sets; here the final
+                    # state must be valid or the whole write rolls back.
+                    from Order.service.order_service import OrderService
+                    OrderService.calculate_complete_set_sub_total(instance)
         except LensNotOffered as exc:
             raise serializers.ValidationError({'detail': str(exc)})
         if coatings:
@@ -230,6 +301,9 @@ class CompleteSetSerializer(serializers.ModelSerializer):
     # ── update ───────────────────────────────────────────────────────────────
 
     def update(self, instance, validated_data):
+        # #8: an edited pair is a different pair; its add key no longer replays.
+        instance.add_key = None
+        instance.add_fingerprint = None
         instance.sub_color       = validated_data.get('sub_color',       instance.sub_color)
         instance.sub_total       = validated_data.get('sub_total',       instance.sub_total)
         instance.saved_for_later = validated_data.get('saved_for_later', instance.saved_for_later)
@@ -263,9 +337,12 @@ class CompleteSetSerializer(serializers.ModelSerializer):
         from django.db import transaction
         try:
             with transaction.atomic():
+                if 'coatings' in validated_data:
+                    # Final coatings first, so save() reprices the final state
+                    # (not the old coatings against the new lens fields).
+                    instance.coatings.set(validated_data.get('coatings'))
                 instance.save()
                 if 'coatings' in validated_data:
-                    instance.coatings.set(validated_data.get('coatings'))
                     instance.refresh_from_db()
         except LensNotOffered as exc:
             raise serializers.ValidationError({'detail': str(exc)})

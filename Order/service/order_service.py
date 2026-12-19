@@ -63,8 +63,9 @@ def normalize_country(value):
     return _COUNTRY_ALIASES.get(key)
 
 
-# Slug used by the active Buy-1-Get-1-Free ProductPromotion row.
-BOGO_SLUG = 'buy_one_get_one_free'
+# Canonical BOGO slug and eligibility helper live in Product.bogo.
+# Re-export BOGO_SLUG here for compatibility with existing callers/tests.
+from Product.bogo import BOGO_SLUG, is_bogo_eligible as _frame_is_bogo_eligible
 
 
 def has_prism(complete_set):
@@ -76,18 +77,13 @@ def has_prism(complete_set):
 
 
 def _is_bogo_eligible(cs):
-    """True if cs.frame carries the active 1+1 BOGO promotion.
+    """True if cs.frame is BOGO-eligible (optical category + active 1+1 BOGO).
 
-    Iterates cs.frame.productPromotion.all() so callers that have already
-    prefetch_related('frame__productPromotion') pay zero extra DB queries.
-    Three conditions must all hold: correct slug, is_active=True, promo_type='1+1'.
+    Delegates to Product.bogo.is_bogo_eligible so callers that have already
+    select_related('frame__product') and prefetch_related('frame__productPromotion')
+    pay zero extra DB queries.
     """
-    if not cs.frame:
-        return False
-    for promo in cs.frame.productPromotion.all():
-        if promo.slug == BOGO_SLUG and promo.is_active and promo.promo_type == '1+1':
-            return True
-    return False
+    return _frame_is_bogo_eligible(getattr(cs, 'frame', None))
 
 
 def _bogo_eligible_sorted(complete_sets):
@@ -287,12 +283,12 @@ class OrderService:
     def calculate_bogo_discount(order):
         """BOGO discount for a saved order.
 
-        Fetches the order's sets with frame__productPromotion prefetched so
-        _is_bogo_eligible() makes no extra DB queries.
+        Fetches the order's sets with frame__product and frame__productPromotion
+        eager-loaded so _is_bogo_eligible() makes no extra DB queries.
         """
         sets = (
             OrderService.complete_sets_for_order(order)
-            .select_related('frame')
+            .select_related('frame__product')
             .prefetch_related('frame__productPromotion')
         )
         return bogo_discount_for_sets(sets)
@@ -312,12 +308,21 @@ class OrderService:
         complete_sets = OrderService.complete_sets_for_order(order)
         total = OrderService.calculate_items_total(order, complete_sets)
         if OrderService.is_coupon_applicable(order):
-            # Coupon path — unchanged behaviour
-            return money(total - OrderService.calculate_order_discount(order, total))
-        # BOGO path: prefetch promotions to avoid N+1 for the eligibility check.
+            # Coupon path — unchanged behaviour (plus the optional cap below)
+            sub = money(total - OrderService.calculate_order_discount(order, total))
+            cap = order.coupon_used.max_discount_amount
+            if cap is not None:
+                # Cap on the coupon's merchandise discount (item + order level);
+                # the shipping discount is not part of it.
+                raw = sum((Decimal(str(cs.sub_total)) for cs in complete_sets),
+                          Decimal('0'))
+                if raw - sub > Decimal(str(cap)):
+                    sub = money(raw - Decimal(str(cap)))
+            return sub
+        # BOGO path: eager-load product & promotions to avoid N+1 for eligibility.
         complete_sets_with_promos = (
             OrderService.complete_sets_for_order(order)
-            .select_related('frame')
+            .select_related('frame__product')
             .prefetch_related('frame__productPromotion')
         )
         bogo = bogo_discount_for_sets(complete_sets_with_promos)

@@ -18,7 +18,8 @@ class SubscribeTests(TestCase):
         return self.c.post('/api/general/newsletter/subscribe', {'email': email}, format='json', **extra)
 
     def test_normal_subscribe_still_works(self):
-        res = self.post('New@Example.com')
+        with self.captureOnCommitCallbacks(execute=True):
+            res = self.post('New@Example.com')
         self.assertEqual(res.status_code, 200)
         self.assertTrue(NewsletterSubscriber.objects.filter(email='new@example.com').exists())
         self.assertEqual(len(mail.outbox), 1)
@@ -29,7 +30,8 @@ class SubscribeTests(TestCase):
             self.assertEqual(res.status_code, 400, bad)
 
     def test_ip_throttle_stops_mail_bombing(self):
-        codes = [self.post('u%d@example.com' % i).status_code for i in range(12)]
+        with self.captureOnCommitCallbacks(execute=True):
+            codes = [self.post('u%d@example.com' % i).status_code for i in range(12)]
         self.assertEqual(codes[:10], [200] * 10)
         self.assertEqual(codes[10:], [429, 429])
         self.assertEqual(len(mail.outbox), 10)

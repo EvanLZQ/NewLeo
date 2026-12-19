@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Your {{ percent }}% off code from Eyelovewear</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f9f9f9;font-family:Arial,sans-serif;">
+  <table width="100%" cellpadding="0" cellspacing="0" style="background-color:#f9f9f9;padding:32px 0;">
+    <tr><td align="center">
+      <table width="600" cellpadding="0" cellspacing="0" style="max-width:600px;width:100%;background:#ffffff;border-radius:8px;overflow:hidden;box-shadow:0 2px 8px rgba(0,0,0,0.06);">
+        <tr>
+          <td style="background-color:#A82E68;padding:28px 32px;text-align:center;">
+            <h1 style="margin:0;color:#ffffff;font-size:26px;letter-spacing:1px;">Eyelovewear</h1>
+          </td>
+        </tr>
+        <tr>
+          <td style="padding:36px 32px;text-align:center;">
+            <h2 style="margin:0 0 12px;color:#333;font-size:22px;">Here's your {{ percent }}% off 🎉</h2>
+            <p style="margin:0 0 20px;color:#555;font-size:15px;line-height:1.6;">
+              Thanks for subscribing! Use this one-time code for {{ percent }}% off {{ scope_text }}.
+            </p>
+            <div style="margin:0 auto 20px;display:inline-block;border:2px dashed #A82E68;border-radius:8px;padding:14px 28px;font-family:'Courier New',monospace;font-size:26px;font-weight:bold;letter-spacing:3px;color:#333;">{{ code }}</div>
+            <p style="margin:0 0 6px;color:#333;font-size:15px;"><strong>Valid through {{ expires_text }}</strong></p>
+            <p style="margin:0 0 20px;color:#777;font-size:13px;line-height:1.6;">
+              One-time use on your first order, with this email address.
+              {% if min_order %}<br />Minimum order ${{ min_order }} (before shipping).{% endif %}
+              {% if max_discount %}<br />Maximum discount ${{ max_discount }}.{% endif %}
+            </p>
+            <p style="margin:0 0 28px;color:#555;font-size:14px;line-height:1.6;">
+              <strong>How to use it:</strong> add your glasses to the cart and enter the code in the
+              &ldquo;Coupon&rdquo; box at checkout, using the same email address you subscribed with.
+            </p>
+            <table cellpadding="0" cellspacing="0" style="margin:0 auto;">
+              <tr>
+                <td style="background-color:#A82E68;border-radius:24px;padding:12px 28px;">
+                  <a href="{{ site_url }}/products" style="color:#ffffff;text-decoration:none;font-size:15px;font-weight:bold;">Shop Now</a>
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+        <tr><td style="padding:0 32px;"><hr style="border:none;border-top:1px solid #eeeeee;margin:0;" /></td></tr>
+        <tr>
+          <td style="padding:20px 32px;text-align:center;">
+            <p style="margin:0 0 6px;color:#aaaaaa;font-size:12px;">You subscribed with <strong>{{ email }}</strong>.</p>
+            <p style="margin:0;color:#aaaaaa;font-size:12px;">
+              &copy; 2026 Eyelovewear &nbsp;|&nbsp;
+              <a href="{{ site_url }}" style="color:#A82E68;text-decoration:none;">eyelovewear.com</a>
+            </p>
+          </td>
+        </tr>
+      </table>
+    </td></tr>
+  </table>
+</body>
+</html>

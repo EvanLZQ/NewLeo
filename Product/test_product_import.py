@@ -484,3 +484,63 @@ class SortOrderTests(ImportTestBase):
         second = ProductImage.objects.create(productInstance=inst, image='b.png', alt='b', sort_order=2)
         first = ProductImage.objects.create(productInstance=inst, image='a.png', alt='a', sort_order=1)
         self.assertEqual(list(inst.productImage.all()), [first, second])
+
+
+class ConcurrencyLockTests(ImportTestBase):
+    def test_excel_apply_and_rollback_acquire_shared_import_lock_and_revalidate(self):
+        import importlib
+        apply_mod = importlib.import_module('Product.services.product_import.apply')
+        rollback_mod = importlib.import_module('Product.services.product_import.rollback')
+
+        result = run([row('3206', '3206-BLK-001')])
+        self.assertTrue(result.ok)
+
+        # 1. pi.apply() and pi.rollback_batch() acquire the shared advisory lock
+        with mock.patch.object(pi, 'acquire_import_lock', wraps=rollback_mod.acquire_import_lock) as lock_init, \
+             mock.patch.object(apply_mod, 'acquire_import_lock', wraps=rollback_mod.acquire_import_lock) as lock_apply, \
+             mock.patch.object(rollback_mod, 'acquire_import_lock', wraps=rollback_mod.acquire_import_lock) as lock_rb:
+            batch = pi.apply(result)
+            self.assertGreaterEqual(lock_init.call_count, 1)
+            self.assertGreaterEqual(lock_apply.call_count, 1)
+            pi.rollback_batch(batch)
+            self.assertGreaterEqual(lock_rb.call_count, 1)
+
+        # 2. Direct apply_plan() revalidates stale plan inside the locked transaction
+        stale = run([row('3206', '3206-BLK-001')])
+        self.assertTrue(stale.ok)
+        # Concurrent write creates the same SKU after planning
+        p = self.old_product('3206', skus=('3206-BLK-001',), tryon=False)
+        with self.assertRaises(ValueError) as ctx:
+            apply_mod.apply_plan(stale.plan, None)
+        self.assertIn('已', str(ctx.exception))
+        # Ensure original DB state untouched (no extra batch or model created)
+        self.assertEqual(ProductInfo.objects.filter(pk=p.pk).count(), 1)
+        self.assertEqual(ProductImportBatch.objects.filter(status='applied').count(), 0)
+
+    def test_direct_apply_plan_rejects_renamed_sku_on_stale_update(self):
+        import importlib
+        apply_mod = importlib.import_module('Product.services.product_import.apply')
+
+        self.apply([row('3206', '3206-BLK-001', 'Black', price='24.95')])
+        inst = ProductInstance.objects.get(sku='3206-BLK-001')
+
+        # Build a plan that updates 3206-BLK-001
+        stale = run([row('3206', '3206-BLK-001', 'Matte Black', price='29.95')])
+        self.assertTrue(stale.ok)
+        self.assertEqual(stale.plan.summary()['skus_update'], 1)
+
+        # Concurrently retire/rename the instance before direct apply_plan() runs
+        ProductInstance.objects.filter(pk=inst.pk).update(
+            sku='3206-BLK-001-V1', slug='3206-blk-001-v1', online=False,
+        )
+
+        with self.assertRaises(ValueError) as ctx:
+            apply_mod.apply_plan(stale.plan, None)
+        self.assertIn('3206-BLK-001', str(ctx.exception))
+        self.assertIn('3206-BLK-001-V1', str(ctx.exception))
+
+        # Renamed instance must remain untouched
+        inst.refresh_from_db()
+        self.assertEqual(inst.sku, '3206-BLK-001-V1')
+        self.assertEqual(inst.color_display_name, 'Black')
+        self.assertEqual(inst.product.price, Decimal('24.95'))

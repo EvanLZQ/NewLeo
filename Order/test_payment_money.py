@@ -24,11 +24,13 @@ from Order.views import _verify_and_extract_capture
 User = get_user_model()
 
 
-def _paypal_order(value, currency='USD', capture_id='CAP-1'):
+def _paypal_order(value, currency='USD', capture_id='CAP-1', number=None):
+    unit_tags = {'custom_id': number, 'invoice_id': number} if number else {}
     return {
         'status': 'COMPLETED',
         'payer': {'email_address': 'payer@example.com'},
-        'purchase_units': [{'payments': {'captures': [{
+        'purchase_units': [{**unit_tags, 'amount': {'value': value, 'currency_code': currency},
+                            'payments': {'captures': [{
             'id': capture_id,
             'status': 'COMPLETED',
             'amount': {'value': value, 'currency_code': currency},
@@ -85,7 +87,7 @@ class RoundedPendingOrderTests(TestCase):
             'email': '',
         }
         body.update(extra)
-        res = self.client.post('/api/order/create_pending', body, format='json')
+        res = self.client.post('/api/order/create_pending', {**body, 'paypal_checkout_version': 2}, format='json')
         self.assertEqual(res.status_code, 201, res.data)
         return res
 
@@ -113,7 +115,8 @@ class RoundedPendingOrderTests(TestCase):
         charged = _browser_amount(res.data['total_amount'])
         self.assertEqual(charged, '92.12')
         with mock.patch('Order.payments._fetch_paypal_order',
-                        return_value=_paypal_order(charged)):
+                        return_value=_paypal_order(
+                            charged, number=OrderInfo.objects.get(pk=res.data['order_id']).order_number)):
             confirm = self.client.post('/api/order/confirm_payment', {
                 'order_id': res.data['order_id'], 'paypal_order_id': 'PP-8010',
             }, format='json')
@@ -177,7 +180,7 @@ class GuestRoundedPendingOrderTests(TestCase):
             'action': 'add', 'complete_set_id': created.data['id'],
         }, format='json')
         self.assertEqual(added.status_code, 200, added.content)
-        res = client.post('/api/order/create_pending_guest', {
+        res = client.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
             'complete_set_ids': [created.data['id']],
             'email': 'guest-money@example.com',
             'address_data': _address_fields(),
@@ -209,8 +212,8 @@ class CaptureCurrencyTests(TestCase):
             capture_id, amount, error = self._verify(_paypal_order('92.12', currency))
             self.assertIsNone(capture_id, currency)
             self.assertIsNone(amount, currency)
-            self.assertEqual(
-                error, 'Captured currency does not match the order currency', currency)
+            self.assertIn('currency', error, currency)
+            self.assertIn('expected USD', error, currency)
 
     def test_missing_currency_is_refused(self):
         paypal_order = _paypal_order('92.12')
@@ -228,22 +231,24 @@ class CaptureCurrencyTests(TestCase):
         address = Address.objects.create(customer=user, **_address_fields())
         complete_set = CompleteSet.objects.create(frame=_frame('QA-MONEY-JPY', Decimal('80.10')))
         user.shopping_cart.eyeglasses_set.add(complete_set)
-        res = client.post('/api/order/create_pending', {
+        res = client.post('/api/order/create_pending', {'paypal_checkout_version': 2, 
             'complete_set_ids': [complete_set.id], 'address_id': address.id,
             'shipping_method': 'Priority Shipping', 'country': 'United States', 'email': '',
         }, format='json')
         self.assertEqual(res.status_code, 201, res.data)
         with mock.patch('Order.payments._fetch_paypal_order',
-                        return_value=_paypal_order(res.data['total_amount'], 'JPY')):
+                        return_value=_paypal_order(
+                            res.data['total_amount'], 'JPY',
+                            number=OrderInfo.objects.get(pk=res.data['order_id']).order_number)):
             confirm = client.post('/api/order/confirm_payment', {
                 'order_id': res.data['order_id'], 'paypal_order_id': 'PP-JPY',
             }, format='json')
-        self.assertEqual(confirm.status_code, 400, confirm.data)
-        self.assertEqual(confirm.data['error'],
-                         'Captured currency does not match the order currency')
+        # Money WAS captured, in the wrong currency: never PAID, never dropped.
+        self.assertEqual(confirm.status_code, 202, confirm.data)
         order = OrderInfo.objects.get(pk=res.data['order_id'])
-        self.assertEqual(order.payment_status, 'UNPAID')
-        self.assertFalse(OrderPayment.objects.filter(order=order).exists())
+        self.assertNotEqual(order.payment_status, 'PAID')
+        self.assertTrue(order.needs_review)
+        self.assertEqual(OrderPayment.objects.get(order=order).currency, 'JPY')
 
     def test_confirm_payment_guest_in_jpy_is_refused(self):
         client = APIClient()
@@ -254,20 +259,21 @@ class CaptureCurrencyTests(TestCase):
         self.assertEqual(created.status_code, 201, created.content)
         client.post('/api/order/guest_cart', {
             'action': 'add', 'complete_set_id': created.data['id']}, format='json')
-        res = client.post('/api/order/create_pending_guest', {
+        res = client.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
             'complete_set_ids': [created.data['id']], 'email': 'gjpy@example.com',
             'address_data': _address_fields(), 'shipping_method': 'Priority Shipping',
             'country': 'United States',
         }, format='json')
         self.assertEqual(res.status_code, 201, res.content)
         with mock.patch('Order.payments._fetch_paypal_order',
-                        return_value=_paypal_order(res.data['total_amount'], 'JPY')):
+                        return_value=_paypal_order(
+                            res.data['total_amount'], 'JPY',
+                            number=OrderInfo.objects.get(pk=res.data['order_id']).order_number)):
             confirm = client.post('/api/order/confirm_payment_guest', {
                 'order_id': res.data['order_id'], 'paypal_order_id': 'PP-GJPY',
                 'email': 'gjpy@example.com',
             }, format='json')
-        self.assertEqual(confirm.status_code, 400, confirm.content)
-        self.assertEqual(confirm.data['error'],
-                         'Captured currency does not match the order currency')
+        self.assertEqual(confirm.status_code, 202, confirm.content)
         order = OrderInfo.objects.get(pk=res.data['order_id'])
-        self.assertEqual(order.payment_status, 'UNPAID')
+        self.assertNotEqual(order.payment_status, 'PAID')
+        self.assertTrue(order.needs_review)

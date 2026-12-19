@@ -121,7 +121,8 @@ class ExceptionHandlerTests(TestCase):
         self.assertEqual(res.data, {'error': 'Invalid credentials'})
         res = APIClient().get('/api/user/summary')
         self.assertEqual(res.status_code, 403)
-        self.assertEqual(set(res.data), {'detail'})
+        self.assertEqual(set(res.data), {'detail', 'code'})   # round 5: stable code added
+        self.assertEqual(res.data['code'], 'not_authenticated')
 
     def test_throttled_response_shape(self):
         from rest_framework.exceptions import Throttled

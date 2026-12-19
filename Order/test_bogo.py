@@ -38,15 +38,15 @@ logging.getLogger('lens_workflow.pricing').setLevel(logging.ERROR)
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
 
-def _frame(sku, price):
+def _frame(sku, price, category=ProductInfo.CATEGORY_OPTICAL):
     product = ProductInfo.objects.create(
-        model_number=sku, price=price,
+        model_number=sku, price=price, category=category,
         letter_size='M', string_size='52-18-145', frame_weight=20,
         frame_width=140, lens_width=52, bridge=18, temple_length=145,
         lens_height=40, upper_wearable_width=130, lower_wearable_width=125,
         nose_pad='Standard', frame_style='Full-Rim',
     )
-    return ProductInstance.objects.create(
+    return ProductInstance.objects.create(online=True, stock=10, 
         product=product, sku=sku, price=price,
         color_base_name='black', color_display_name='Black',
     )
@@ -281,7 +281,7 @@ class BogoCheckoutTests(TestCase):
             'email': '',
         }
         body.update(extra)
-        return self.client.post('/api/order/create_pending', body, format='json')
+        return self.client.post('/api/order/create_pending', {**body, 'paypal_checkout_version': 2}, format='json')
 
     def test_bogo_applied_to_order(self):
         s1 = self._bogo_set(80, 'a')
@@ -369,7 +369,7 @@ class BogoCouponComparisonTests(TestCase):
         }
         if coupon_code:
             body['coupon_code'] = coupon_code
-        return self.client.post('/api/order/create_pending', body, format='json')
+        return self.client.post('/api/order/create_pending', {**body, 'paypal_checkout_version': 2}, format='json')
 
     def test_bogo_beats_coupon(self):
         """BOGO ($80) > coupon ($10) → BOGO wins; coupon_used is None."""
@@ -487,7 +487,7 @@ class BogoCouponShippingTests(TestCase):
         }
         if coupon_code:
             body['coupon_code'] = coupon_code
-        return self.client.post('/api/order/create_pending', body, format='json')
+        return self.client.post('/api/order/create_pending', {**body, 'paypal_checkout_version': 2}, format='json')
 
     def test_shipping_only_coupon_beats_small_bogo(self):
         """
@@ -607,3 +607,270 @@ class BogoCartSerializerTests(TestCase):
         data = ShoppingCartSerializer(self.user.shopping_cart).data
         # Only cs1 is eligible → no pair → $0 discount
         self.assertEqual(Decimal(data['bogo_discount']), Decimal('0.00'))
+
+
+# ── Category exclusion (sunglasses & clip-on excluded from BOGO) ─────────────
+
+class BogoCategoryExclusionTests(TestCase):
+
+    def setUp(self):
+        from General.models import Coupon
+        self.promo = _bogo_promo()
+        self.user = User.objects.create_user(
+            username='bogo-cat@example.com', password='pw')
+        self.user.refresh_from_db()
+        self.client = APIClient()
+        self.client.force_login(self.user)
+        self.address = Address.objects.create(
+            customer=self.user,
+            **_address_fields(country='Canada', province_state='Ontario (ON)',
+                              city='Toronto', post_code='M5V 2T6'))
+        self.coupon30 = Coupon.objects.create(
+            code='FLAT30', online=True,
+            order_discount_type='Amount', order_discount_amount=Decimal('30'),
+        )
+        self.coupon50 = Coupon.objects.create(
+            code='FLAT50', online=True,
+            order_discount_type='Amount', order_discount_amount=Decimal('50'),
+        )
+        self.coupon60 = Coupon.objects.create(
+            code='FLAT60', online=True,
+            order_discount_type='Amount', order_discount_amount=Decimal('60'),
+        )
+
+    def _promoted_set(self, sku, price, category, add_to_cart=False, order=None):
+        """Create a CompleteSet whose SKU has active canonical BOGO manually attached."""
+        frame = _frame(sku, Decimal(str(price)), category=category)
+        self.promo.productInstance.add(frame)
+        cs = CompleteSet.objects.create(frame=frame, order=order)
+        if add_to_cart:
+            self.user.shopping_cart.eyeglasses_set.add(cs)
+        return cs
+
+    def test_matrix_sunglasses_and_clipon_excluded_even_when_manually_promoted(self):
+        opt80 = self._promoted_set('MX-OPT-80', 80, ProductInfo.CATEGORY_OPTICAL)
+        opt50 = self._promoted_set('MX-OPT-50', 50, ProductInfo.CATEGORY_OPTICAL)
+        opt80b = self._promoted_set('MX-OPT-80B', 80, ProductInfo.CATEGORY_OPTICAL)
+        sun100 = self._promoted_set('MX-SUN-100', 100, ProductInfo.CATEGORY_SUNGLASSES)
+        sun60 = self._promoted_set('MX-SUN-60', 60, ProductInfo.CATEGORY_SUNGLASSES)
+        clip80 = self._promoted_set('MX-CLIP-80', 80, ProductInfo.CATEGORY_CLIPON)
+        clip60 = self._promoted_set('MX-CLIP-60', 60, ProductInfo.CATEGORY_CLIPON)
+        clip40 = self._promoted_set('MX-CLIP-40', 40, ProductInfo.CATEGORY_CLIPON)
+
+        # Optical 80 + sunglasses 100 → 0.00 / []
+        self.assertEqual(bogo_discount_for_sets([opt80, sun100]), Decimal('0.00'))
+        self.assertEqual(bogo_free_item_ids([opt80, sun100]), [])
+
+        # Optical 80 + clip-on 40 → 0.00 / []
+        self.assertEqual(bogo_discount_for_sets([opt80, clip40]), Decimal('0.00'))
+        self.assertEqual(bogo_free_item_ids([opt80, clip40]), [])
+
+        # Optical 80 + sunglasses 100 + clip-on 40 → 0.00 / []
+        self.assertEqual(bogo_discount_for_sets([opt80, sun100, clip40]), Decimal('0.00'))
+        self.assertEqual(bogo_free_item_ids([opt80, sun100, clip40]), [])
+
+        # All-sunglasses 100 + 60 → 0.00 / []
+        self.assertEqual(bogo_discount_for_sets([sun100, sun60]), Decimal('0.00'))
+        self.assertEqual(bogo_free_item_ids([sun100, sun60]), [])
+
+        # All-clip-on 80 + 40 → 0.00 / []
+        self.assertEqual(bogo_discount_for_sets([clip80, clip40]), Decimal('0.00'))
+        self.assertEqual(bogo_free_item_ids([clip80, clip40]), [])
+
+        # Optical 80 + 50 → 50.00 / [opt50.id]
+        self.assertEqual(bogo_discount_for_sets([opt80, opt50]), Decimal('50.00'))
+        self.assertEqual(bogo_free_item_ids([opt80, opt50]), [opt50.id])
+
+        # Sunglasses 100 + optical 80 + clip-on 60 + optical 50 → 50.00 / [opt50.id]
+        mixed = [sun100, opt80, clip60, opt50]
+        self.assertEqual(bogo_discount_for_sets(mixed), Decimal('50.00'))
+        self.assertEqual(bogo_free_item_ids(mixed), [opt50.id])
+
+        # Equal-price optical tie-break: higher id is free
+        self.assertEqual(bogo_discount_for_sets([opt80b, opt80]), Decimal('80.00'))
+        self.assertEqual(bogo_free_item_ids([opt80b, opt80]), [max(opt80.id, opt80b.id)])
+
+        # Orphan SKU (product=None) is ineligible even with BOGO attached
+        orphan_frame = ProductInstance.objects.create(
+            online=True, stock=5, product=None, sku='MX-ORPHAN', price=Decimal('50.00'),
+            color_base_name='black', color_display_name='Black',
+        )
+        self.promo.productInstance.add(orphan_frame)
+        orphan_cs = CompleteSet.objects.create(frame=orphan_frame)
+        self.assertEqual(bogo_discount_for_sets([opt80, orphan_cs]), Decimal('0.00'))
+        self.assertEqual(bogo_free_item_ids([opt80, orphan_cs]), [])
+
+    def test_order_subtotal_and_lens_charge_preserved_for_mixed_cart(self):
+        order = OrderInfo.objects.create(
+            email='mx@test.com', order_number='MX-ORD-01',
+            order_status='PROCESSING', payment_status='UNPAID',
+            sub_total=0, shipping_cost=0, total_amount=0,
+            refound_amount=0, comment='',
+        )
+        sun100 = self._promoted_set('MXO-SUN-100', 100, ProductInfo.CATEGORY_SUNGLASSES, order=order)
+        opt80 = self._promoted_set('MXO-OPT-80', 80, ProductInfo.CATEGORY_OPTICAL, order=order)
+        clip60 = self._promoted_set('MXO-CLIP-60', 60, ProductInfo.CATEGORY_CLIPON, order=order)
+        opt50 = self._promoted_set('MXO-OPT-50', 50, ProductInfo.CATEGORY_OPTICAL, order=order)
+
+        # Frame-only: 100 + 80 + 60 + 50 - 50 (optical BOGO) = 240.00
+        self.assertEqual(OrderService.calculate_bogo_discount(order), Decimal('50.00'))
+        self.assertEqual(OrderService.calculate_sub_total(order), Decimal('240.00'))
+
+        # Add a $20 lens charge to the free optical frame — lens remains payable
+        CompleteSet.objects.filter(pk=opt50.pk).update(sub_total=Decimal('70.00'))
+        self.assertEqual(OrderService.calculate_sub_total(order), Decimal('260.00'))
+        self.assertEqual(sun100.frame.product.category, ProductInfo.CATEGORY_SUNGLASSES)
+        self.assertEqual(clip60.frame.product.category, ProductInfo.CATEGORY_CLIPON)
+        self.assertEqual(opt80.frame.product.category, ProductInfo.CATEGORY_OPTICAL)
+
+    def test_paid_order_not_repriced_after_category_or_promotion_change(self):
+        frame_a = _frame('PAID-CAT-A', Decimal('100.00'), category=ProductInfo.CATEGORY_OPTICAL)
+        frame_b = _frame('PAID-CAT-B', Decimal('60.00'), category=ProductInfo.CATEGORY_OPTICAL)
+        self.promo.productInstance.add(frame_a, frame_b)
+        order = OrderInfo.objects.create(
+            email='paidcat@test.com', order_number='PAID-CAT-01',
+            order_status='COMPLETE', payment_status='PAID',
+            sub_total=0, shipping_cost=0, total_amount=0,
+            refound_amount=0, comment='',
+        )
+        CompleteSet.objects.create(frame=frame_a, order=order)
+        CompleteSet.objects.create(frame=frame_b, order=order)
+        OrderInfo.objects.filter(pk=order.pk).update(
+            sub_total=Decimal('100.00'),
+            shipping_cost=Decimal('0.00'),
+            customs_fee=Decimal('15.00'),
+            discount=Decimal('60.00'),
+            total_amount=Decimal('115.00'),
+        )
+        order.refresh_from_db()
+
+        # Reclassify product to sunglasses and strip promotion after payment
+        ProductInfo.objects.filter(pk=frame_b.product_id).update(category=ProductInfo.CATEGORY_SUNGLASSES)
+        self.promo.productInstance.remove(frame_b)
+
+        OrderService.update_order_totals(order)
+        order.save()
+        order.refresh_from_db()
+        self.assertEqual(order.sub_total, Decimal('100.00'))
+        self.assertEqual(order.shipping_cost, Decimal('0.00'))
+        self.assertEqual(order.customs_fee, Decimal('15.00'))
+        self.assertEqual(order.discount, Decimal('60.00'))
+        self.assertEqual(order.total_amount, Decimal('115.00'))
+
+    def _checkout(self, sets, coupon_code=None, country='Canada'):
+        body = {
+            'complete_set_ids': [cs.id for cs in sets],
+            'address_id': self.address.id,
+            'shipping_method': 'Priority Shipping',
+            'country': country,
+            'email': '',
+        }
+        if coupon_code:
+            body['coupon_code'] = coupon_code
+        return self.client.post('/api/order/create_pending', {**body, 'paypal_checkout_version': 2}, format='json')
+
+    def test_mixed_cart_coupon_vs_bogo_and_shipping_pair_count(self):
+        # 4 pairs: sunglasses 100 + optical 80 + clip-on 60 + optical 50
+        # Raw = 290, optical BOGO = 50 (only optical50 free).
+        # 4 pairs >= FREE_SHIPPING_MAX_PAIRS (3) → shipping $8.95 charged.
+        s_sun = self._promoted_set('CKM-SUN', 100, ProductInfo.CATEGORY_SUNGLASSES, add_to_cart=True)
+        s_opt1 = self._promoted_set('CKM-OPT1', 80, ProductInfo.CATEGORY_OPTICAL, add_to_cart=True)
+        s_clip = self._promoted_set('CKM-CLIP', 60, ProductInfo.CATEGORY_CLIPON, add_to_cart=True)
+        s_opt2 = self._promoted_set('CKM-OPT2', 50, ProductInfo.CATEGORY_OPTICAL, add_to_cart=True)
+        ids = [s_sun.id, s_opt1.id, s_clip.id, s_opt2.id]
+
+        # $30 coupon loses to $50 optical BOGO (preview + checkout agree)
+        prev30 = self.client.post('/api/order/validate_coupon', {
+            'code': 'FLAT30', 'complete_set_ids': ids,
+            'country': 'Canada', 'shipping_method': 'Priority Shipping',
+        }, format='json')
+        self.assertEqual(prev30.status_code, 200, prev30.data)
+        self.assertEqual(prev30.data['bogo_discount'], '50.00')
+        self.assertEqual(prev30.data['bogo_free_item_ids'], [s_opt2.id])
+        self.assertEqual(prev30.data['applied_discount'], 'bogo')
+
+        # $50 coupon ties $50 optical BOGO → coupon wins
+        prev50 = self.client.post('/api/order/validate_coupon', {
+            'code': 'FLAT50', 'complete_set_ids': ids,
+            'country': 'Canada', 'shipping_method': 'Priority Shipping',
+        }, format='json')
+        self.assertEqual(prev50.status_code, 200, prev50.data)
+        self.assertEqual(prev50.data['bogo_discount'], '50.00')
+        self.assertEqual(prev50.data['applied_discount'], 'coupon')
+
+        # $60 coupon beats $50 optical BOGO → coupon wins
+        prev60 = self.client.post('/api/order/validate_coupon', {
+            'code': 'FLAT60', 'complete_set_ids': ids,
+            'country': 'Canada', 'shipping_method': 'Priority Shipping',
+        }, format='json')
+        self.assertEqual(prev60.status_code, 200, prev60.data)
+        self.assertEqual(prev60.data['bogo_discount'], '50.00')
+        self.assertEqual(prev60.data['applied_discount'], 'coupon')
+
+        # Checkout with $30 coupon → BOGO wins ($50 off, sub_total 240.00, shipping 8.95 for 4 pairs)
+        ck30 = self._checkout([s_sun, s_opt1, s_clip, s_opt2], coupon_code='FLAT30')
+        self.assertEqual(ck30.status_code, 201, ck30.data)
+        self.assertEqual(ck30.data['applied_discount'], 'bogo')
+        self.assertEqual(ck30.data['bogo_discount'], '50.00')
+        self.assertEqual(ck30.data['bogo_free_item_ids'], [s_opt2.id])
+        self.assertEqual(ck30.data['sub_total'], '240.00')
+        self.assertEqual(ck30.data['shipping_cost'], '8.95')
+        self.assertIsNone(ck30.data['coupon_code'])
+
+    def test_excluded_only_carts_get_no_bogo_but_keep_coupon_eligibility_and_guest_parity(self):
+        # Authenticated all-sunglasses cart with manually-attached BOGO
+        sun1 = self._promoted_set('EX-SUN1', 100, ProductInfo.CATEGORY_SUNGLASSES, add_to_cart=True)
+        sun2 = self._promoted_set('EX-SUN2', 60, ProductInfo.CATEGORY_SUNGLASSES, add_to_cart=True)
+
+        # Without coupon: no BOGO, full $160.00 subtotal
+        ck_none = self._checkout([sun1, sun2])
+        self.assertEqual(ck_none.status_code, 201, ck_none.data)
+        self.assertEqual(ck_none.data['bogo_discount'], '0.00')
+        self.assertEqual(ck_none.data['bogo_free_item_ids'], [])
+        self.assertEqual(ck_none.data['applied_discount'], 'none')
+        self.assertEqual(ck_none.data['sub_total'], '160.00')
+        self.assertEqual(ck_none.data['shipping_cost'], '0.00')  # 2 pairs >= $69 free shipping
+
+        # Cancel pending so sets are free for coupon checkout
+        self.client.delete(f"/api/order/cancel_pending/{ck_none.data['order_id']}")
+        ck_cpn = self._checkout([sun1, sun2], coupon_code='FLAT30')
+        self.assertEqual(ck_cpn.status_code, 201, ck_cpn.data)
+        self.assertEqual(ck_cpn.data['bogo_discount'], '0.00')
+        self.assertEqual(ck_cpn.data['applied_discount'], 'coupon')
+        self.assertEqual(ck_cpn.data['coupon_code'], 'FLAT30')
+        self.assertEqual(ck_cpn.data['sub_total'], '130.00')
+
+        # Guest parity: all-clip-on cart with manually-attached BOGO
+        guest = APIClient()
+        guest.defaults['HTTP_X_FORWARDED_PROTO'] = 'https'
+        f1 = _frame('G-CLIP1', Decimal('80.00'), category=ProductInfo.CATEGORY_CLIPON)
+        f2 = _frame('G-CLIP2', Decimal('40.00'), category=ProductInfo.CATEGORY_CLIPON)
+        self.promo.productInstance.add(f1, f2)
+        c1 = guest.post('/api/order/createcompleteset', {'frame': {'sku': f1.sku}}, format='json').data['id']
+        c2 = guest.post('/api/order/createcompleteset', {'frame': {'sku': f2.sku}}, format='json').data['id']
+        guest.post('/api/order/guest_cart', {'action': 'add', 'complete_set_id': c1}, format='json')
+        guest.post('/api/order/guest_cart', {'action': 'add', 'complete_set_id': c2}, format='json')
+
+        g_prev = guest.post('/api/order/validate_coupon', {
+            'code': 'FLAT30', 'complete_set_ids': [c1, c2],
+            'country': 'Canada', 'shipping_method': 'Priority Shipping',
+        }, format='json')
+        self.assertEqual(g_prev.status_code, 200, g_prev.data)
+        self.assertEqual(g_prev.data['bogo_discount'], '0.00')
+        self.assertEqual(g_prev.data['bogo_free_item_ids'], [])
+        self.assertEqual(g_prev.data['applied_discount'], 'coupon')
+
+        g_ord = guest.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
+            'complete_set_ids': [c1, c2],
+            'email': 'clipguest@example.com',
+            'address_data': _address_fields(country='Canada', province_state='Ontario (ON)',
+                                            city='Toronto', post_code='M5V 2T6'),
+            'shipping_method': 'Priority Shipping',
+            'country': 'Canada',
+            'coupon_code': 'FLAT30',
+        }, format='json')
+        self.assertEqual(g_ord.status_code, 201, g_ord.data)
+        self.assertEqual(g_ord.data['bogo_discount'], '0.00')
+        self.assertEqual(g_ord.data['bogo_free_item_ids'], [])
+        self.assertEqual(g_ord.data['applied_discount'], 'coupon')
+        self.assertEqual(g_ord.data['sub_total'], '90.00')

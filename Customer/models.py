@@ -97,22 +97,51 @@ class ShoppingCart(models.Model):
             return f"ShoppingCart #{self.pk} ({customer.username})"
         return f"ShoppingCart #{self.pk}"
 
-    def merge_with(self, other_cart):
-        # Get CompleteSet IDs from both carts
-        current_set_ids = set(self.eyeglasses_set.values_list('id', flat=True))
-        other_set_ids = set(
-            other_cart.eyeglasses_set.values_list('id', flat=True))
+    def merge_with(self, other_cart, pending_order_id=None):
+        """Move other_cart's pairs into this cart. Both carts are locked (in
+        pk order, so two merges cannot deadlock) and pairs are ADDED, never
+        set(): a concurrent add to this cart can no longer be overwritten.
+        Pairs a guest made that enter an account cart are claimed by it.
+        ``pending_order_id`` is the signed-out session's own pending guest
+        order: its pairs may enter too (claimed, exclusive), no other
+        order's pairs do."""
+        from django.db import transaction
+        if self.pk == other_cart.pk:
+            return
+        with transaction.atomic():
+            first, second = sorted([self.pk, other_cart.pk])
+            list(ShoppingCart.objects.select_for_update().filter(pk__in=[first, second]).order_by('pk'))
+            moving = list(other_cart.eyeglasses_set.values_list('id', flat=True))
+            owner = self.customer.first()
+            if moving and owner is not None:
+                # Only pairs this account may hold (claims guest-made ones;
+                # a pair another account owns never enters the cart).
+                from Order.ownership import attach_for_account
+                attachable = attach_for_account(
+                    owner, moving, recover_order_id=pending_order_id,
+                    recover_cart_id=other_cart.pk)
+            else:
+                attachable = moving
+            if attachable:
+                self.eyeglasses_set.add(*attachable)
+            self.save()
 
-        # Find unique IDs
-        unique_set_ids = current_set_ids.union(other_set_ids)
-
-        # Update this cart with the union of both sets
-        self.eyeglasses_set.set(unique_set_ids)
-        self.save()
-
-        # Clear the other cart
-        other_cart.eyeglasses_set.clear()
-        other_cart.save()
+            # Remove from the other cart only what moved (or is already held
+            # here). A pair this account was refused (another account's) stays
+            # where it was, so its owner's own merge still finds it; it never
+            # enters this cart. Not clear(): a pair added since the snapshot
+            # must survive too.
+            if attachable:
+                other_cart.eyeglasses_set.remove(*attachable)
+            if (not other_cart.customer.exists()
+                    and not other_cart.eyeglasses_set.exists()):
+                # A drained guest cart is closed: a guest add still holding
+                # it cannot land here after the merge (it finds no cart under
+                # the lock and answers guest_cart_closed instead of
+                # confirming an item nobody will ever read).
+                other_cart.delete()
+            else:
+                other_cart.save()
 
     def active_sets_subtotal(self):
         return sum([cs.sub_total for cs in self.eyeglasses_set.filter(saved_for_later=False)])

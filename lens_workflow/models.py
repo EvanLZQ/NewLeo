@@ -1,3 +1,4 @@
+from django.core.validators import MinValueValidator
 from django.conf import settings
 from django.db import models
 
@@ -313,10 +314,15 @@ class LensCoating(TimeStampedModel):
       Coating step as informational "already included" text.
     - Blue-light-filtering: optional add-on, freely combines with either of
       the pair below (or neither).
-    - Oleophobic / Hydrophobic: optional add-ons, but mutually exclusive —
-      Hydrophobic already includes Oleophobic's benefit. Both share
+    - Oleophobic (Oil-Resistant) / Hydrophobic (Water-Resistant): optional
+      add-ons, but mutually exclusive — Oil-Resistant is the higher tier and
+      includes water resistance. Both share
       exclusive_group="OLEO_HYDRO"; the workflow API rejects submitting
       more than one coating from the same non-empty exclusive_group.
+
+    - ShieldCoat (premium bundle of AR + UV + scratch) and the Anti-Fog Lens
+      Cloth (kind="accessory": a reusable cloth, NOT a coating) are optional
+      add-ons of the v2 Coatings & Add-ons step.
 
     Replaces the old No-AR/Standard-AR/Premium-AR tiered single-select
     model entirely — that pricing tier concept doesn't appear anywhere in
@@ -329,6 +335,43 @@ class LensCoating(TimeStampedModel):
         BLUE_LIGHT_FILTERING = "BLUE_LIGHT_FILTERING", "Blue Light Filtering"
         OLEOPHOBIC = "OLEOPHOBIC", "Oleophobic"
         HYDROPHOBIC = "HYDROPHOBIC", "Hydrophobic"
+        SHIELDCOAT = "SHIELDCOAT", "ShieldCoat Protection Package"
+        ANTIFOG_CLOTH = "ANTIFOG_CLOTH", "Anti-Fog Lens Cloth"
+
+    class Kind(models.TextChoices):
+        COATING = "coating", "Coating"
+        ACCESSORY = "accessory", "Accessory (not a coating)"
+
+    # Sold only by the v2 "Coatings & Add-ons" step, never by the legacy workflow.
+    V2_ONLY_CODES = ("SHIELDCOAT", "ANTIFOG_CLOTH")
+    # Water / Oil resistance never combine, whatever exclusive_group says in the data.
+    CODE_EXCLUSIVE = ("HYDROPHOBIC", "OLEOPHOBIC")
+
+    @classmethod
+    def legacy_queryset(cls):
+        """Rows the legacy (v1) flow may use: active, not v2-only (matched by code)."""
+        return cls.objects.filter(is_active=True).exclude(code__in=cls.V2_ONLY_CODES)
+
+    @classmethod
+    def exclusive_conflict(cls, rows):
+        """(row, earlier row) of the first mutually exclusive pair, else None."""
+        seen = {}
+        for r in rows:
+            for k in r.exclusion_keys:
+                if k in seen and seen[k].pk != r.pk:
+                    return r, seen[k]
+            for k in r.exclusion_keys:
+                seen[k] = r
+        return None
+
+    @property
+    def exclusion_keys(self):
+        keys = set()
+        if self.exclusive_group:
+            keys.add(f"group:{self.exclusive_group}")
+        if self.code in self.CODE_EXCLUSIVE:
+            keys.add("code:water-oil")
+        return keys
 
     code = models.CharField(max_length=50, unique=True, choices=Code.choices)
     label = models.CharField(max_length=100)
@@ -343,6 +386,15 @@ class LensCoating(TimeStampedModel):
         help_text="Coatings sharing a non-empty group are mutually exclusive — "
                   "at most one from the group can be selected together.",
     )
+    kind = models.CharField(max_length=16, choices=Kind.choices, default=Kind.COATING)
+    # Coatings & Add-ons step (pricing_v2) own name / text / price. Blank / null
+    # = use label / description / price. The legacy fields above stay exactly
+    # as legacy carts and old order breakdowns saw them.
+    addon_label = models.CharField(max_length=100, blank=True, default="")
+    addon_description = models.TextField(blank=True, default="")
+    addon_price = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True,
+                                      validators=[MinValueValidator(0)],
+                                      help_text="Price in the v2 Coatings & Add-ons step. Empty = use Price.")
     is_recommended = models.BooleanField(default=False)
 
     sort_order = models.PositiveIntegerField(default=0)
@@ -355,6 +407,18 @@ class LensCoating(TimeStampedModel):
         verbose_name = "Lens Coating"
         verbose_name_plural = "Lens Coatings"
         ordering = ["sort_order", "id"]
+
+    @property
+    def v2_label(self):
+        return self.addon_label or self.label
+
+    @property
+    def v2_description(self):
+        return self.addon_description or self.description
+
+    @property
+    def v2_price(self):
+        return self.price if self.addon_price is None else self.addon_price
 
     def __str__(self):
         return self.label
@@ -449,8 +513,8 @@ class LensIndexRecommendationRule(TimeStampedModel):
 
 class LensPriceBlock(TimeStampedModel):
     class Tier(models.TextChoices):
-        PREMIUM = "premium", "Digital Relax Lens (Conant)"
-        ECONOMIC = "economic", "Economic Lens (Value)"
+        PREMIUM = "premium", "Digital Relax Elite (Conant)"
+        ECONOMIC = "economic", "Digital Relax Core (OEM)"
 
     tier = models.CharField(max_length=20, choices=Tier.choices, db_index=True)
     position = models.PositiveIntegerField(
@@ -689,5 +753,6 @@ class LensPricingSettings(models.Model):
 
     @classmethod
     def load(cls):
-        obj, _ = cls.objects.get_or_create(pk=1)
-        return obj
+        # A read: never writes. With no row yet, an unsaved instance carries the
+        # same field defaults the row would get (save() pins it to pk 1).
+        return cls.objects.filter(pk=1).first() or cls(pk=1)

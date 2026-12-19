@@ -42,7 +42,7 @@ def _frame(sku, price):
         nose_pad='Standard',
         frame_style='Full-Rim',
     )
-    return ProductInstance.objects.create(
+    return ProductInstance.objects.create(online=True, stock=10, 
         product=product,
         sku=sku,
         price=price,
@@ -131,7 +131,7 @@ class CreatePendingAddressTests(TestCase):
             'email': '',
         }
         body.update(extra)
-        return self.client.post('/api/order/create_pending', body, format='json')
+        return self.client.post('/api/order/create_pending', {**body, 'paypal_checkout_version': 2}, format='json')
 
     def test_reuses_posted_address_id(self):
         saved = Address.objects.create(customer=self.user, **_address_fields())
@@ -143,10 +143,11 @@ class CreatePendingAddressTests(TestCase):
         self.assertEqual(second.status_code, 201, second.data)
 
         self.assertEqual(Address.objects.filter(customer=self.user).count(), 1)
-        self.assertEqual(
-            OrderInfo.objects.get(pk=second.data['order_id']).address_id,
-            saved.id,
-        )
+        # The order has its own unowned snapshot of the saved address.
+        snapshot = OrderInfo.objects.get(pk=second.data['order_id']).address
+        self.assertNotEqual(snapshot.id, saved.id)
+        self.assertIsNone(snapshot.customer_id)
+        self.assertEqual(snapshot.address, saved.address)
         self.assertEqual(Decimal(second.data['customs_fee']), Decimal('15.00'))
         self.assertEqual(Decimal(second.data['shipping_cost']), Decimal('0'))
         self.assertEqual(Decimal(second.data['total_amount']), Decimal('115.00'))
@@ -163,7 +164,8 @@ class CreatePendingAddressTests(TestCase):
         rows = Address.objects.filter(customer=self.user)
         self.assertEqual(rows.count(), 1)
         self.assertEqual(rows.get().full_name, 'Test4')
-        self.assertEqual(
+        # Each checkout keeps its own historical snapshot.
+        self.assertNotEqual(
             OrderInfo.objects.get(pk=first.data['order_id']).address_id,
             OrderInfo.objects.get(pk=second.data['order_id']).address_id,
         )
@@ -280,7 +282,7 @@ class OrderLevelCouponTests(TestCase):
 
     def test_create_pending_applies_and_stores_order_discount(self):
         complete_set = self._set()
-        res = self.client.post('/api/order/create_pending', {
+        res = self.client.post('/api/order/create_pending', {'paypal_checkout_version': 2, 
             'complete_set_ids': [complete_set.id], 'address_id': self.address.id,
             'shipping_method': 'Priority Shipping', 'country': 'Canada', 'email': '',
             'coupon_code': 'TENOFF',
@@ -322,7 +324,7 @@ class OrderLevelCouponTests(TestCase):
         self.coupon.save()
         first = self._set()
         second = self._set()
-        res = self.client.post('/api/order/create_pending', {
+        res = self.client.post('/api/order/create_pending', {'paypal_checkout_version': 2, 
             'complete_set_ids': [first.id, second.id],
             'address_id': self.address.id,
             'shipping_method': 'Priority Shipping',
@@ -340,7 +342,7 @@ class OrderLevelCouponTests(TestCase):
         pricey = _frame('QA-CPN-FREE', Decimal('70.00'))
         cs = CompleteSet.objects.create(frame=pricey)
         self.user.shopping_cart.eyeglasses_set.add(cs)
-        res = self.client.post('/api/order/create_pending', {
+        res = self.client.post('/api/order/create_pending', {'paypal_checkout_version': 2, 
             'complete_set_ids': [cs.id], 'address_id': self.address.id,
             'shipping_method': 'Priority Shipping', 'country': 'Canada', 'email': '',
         }, format='json')
@@ -354,7 +356,7 @@ class OrderLevelCouponTests(TestCase):
         pricey = _frame('QA-CPN-SHIP', Decimal('70.00'))
         cs = CompleteSet.objects.create(frame=pricey)
         self.user.shopping_cart.eyeglasses_set.add(cs)
-        res = self.client.post('/api/order/create_pending', {
+        res = self.client.post('/api/order/create_pending', {'paypal_checkout_version': 2, 
             'complete_set_ids': [cs.id], 'address_id': self.address.id,
             'shipping_method': 'Priority Shipping', 'country': 'Canada', 'email': '',
             'coupon_code': 'TENOFF',
@@ -495,7 +497,7 @@ class LensSheetCheckoutTests(TestCase):
         return complete_set
 
     def _checkout(self, complete_set):
-        return self.client.post('/api/order/create_pending', {
+        return self.client.post('/api/order/create_pending', {'paypal_checkout_version': 2, 
             'complete_set_ids': [complete_set.id],
             'address_id': self.address.id,
             'shipping_method': 'Priority Shipping',
@@ -542,8 +544,8 @@ class LensSheetCheckoutTests(TestCase):
 
     def test_blue_light_is_inside_the_cell_and_oleophobic_is_not(self):
         _import_clear_sheet()
-        oleo = LensCoating.objects.create(
-            code='OLEOPHOBIC', label='Oleophobic', price=Decimal('4.95'))
+        oleo = LensCoating.objects.get(code='OLEOPHOBIC')
+        self.assertEqual(oleo.price, Decimal('4.95'))
         complete_set = self._set(function_path=self.blue)
         complete_set.coatings.add(oleo)
         complete_set.refresh_from_db()
@@ -709,7 +711,7 @@ class PlanoGuestCheckoutTests(TestCase):
         self.assertEqual(Decimal(cart.data['active_subtotal']), Decimal('44.95'))
         self.assertEqual(cart.data['eyeglasses_set'][0]['sub_total'], '44.95')
 
-        guest = self.client.post('/api/order/create_pending_guest', {
+        guest = self.client.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
             'complete_set_ids': [good['id']],
             'email': 'guest@example.com',
             'address_data': self._guest_address(),
@@ -734,7 +736,7 @@ class PlanoGuestCheckoutTests(TestCase):
         second = self._plano_pair()
         user.shopping_cart.eyeglasses_set.add(second['id'])
         address = Address.objects.create(customer=user, **_address_fields())
-        response = logged_in.post('/api/order/create_pending', {
+        response = logged_in.post('/api/order/create_pending', {'paypal_checkout_version': 2, 
             'complete_set_ids': [second['id']],
             'address_id': address.id,
             'shipping_method': 'Priority Shipping',
@@ -755,7 +757,7 @@ class PlanoGuestCheckoutTests(TestCase):
             'action': 'add', 'complete_set_id': good['id'],
         }, format='json')
         self.assertEqual(added.status_code, 200, added.content)
-        guest = self.client.post('/api/order/create_pending_guest', {
+        guest = self.client.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
             'complete_set_ids': [good['id']],
             'email': 'guest@example.com',
             'address_data': self._guest_address(),

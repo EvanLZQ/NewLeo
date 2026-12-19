@@ -30,9 +30,10 @@ FETCH = 'Order.payments._fetch_paypal_order'
 def paypal_order(value, *, custom_id=None, invoice_id=None, status='COMPLETED',
                  capture_status='COMPLETED', capture_id='CAP-1', currency='USD',
                  merchant_id=None, extra_captures=()):
-    unit = {'payments': {'captures': [{
-        'id': capture_id, 'status': capture_status,
-        'amount': {'value': value, 'currency_code': currency}}, *extra_captures]}}
+    unit = {'amount': {'value': value, 'currency_code': currency},
+            'payments': {'captures': [{
+                'id': capture_id, 'status': capture_status,
+                'amount': {'value': value, 'currency_code': currency}}, *extra_captures]}}
     if custom_id:
         unit['custom_id'] = custom_id
     if invoice_id:
@@ -53,6 +54,10 @@ class _Base(TestCase):
         self.address = Address.objects.create(customer=self.user, **_address_fields())
         self._n = 0
 
+    def set_attached(self, res, paypal_id='PP-ORDER-1'):
+        """Simulate a verified attach (that flow is tested in test_paypal_attempts)."""
+        OrderInfo.objects.filter(pk=res.data['order_id']).update(paypal_order_id=paypal_id)
+
     def item(self, price='80.10', owner=None):
         self._n += 1
         cs = CompleteSet.objects.create(frame=_frame('AF-%s-%d' % (self.id()[-12:], self._n),
@@ -62,7 +67,8 @@ class _Base(TestCase):
 
     def pending(self, *items, **extra):
         body = {'complete_set_ids': [i.id for i in items], 'address_id': self.address.id,
-                'shipping_method': 'Priority Shipping', 'country': 'United States'}
+                'shipping_method': 'Priority Shipping', 'country': 'United States',
+                'paypal_checkout_version': 2}
         body.update(extra)
         return self.client.post('/api/order/create_pending', body, format='json')
 
@@ -145,8 +151,14 @@ class PaidOrderIsNeverLostTests(_Base):
                                                          capture_id='CAP-2')):
             res = self.client.post('/api/order/confirm_payment', {
                 'order_id': order.pk, 'paypal_order_id': 'PP-OTHER-9'}, format='json')
-        self.assertEqual(res.status_code, 400)
-        self.assertEqual(OrderPayment.objects.filter(order=order).count(), 1)
+        # A second verified capture for a PAID order is recorded and flagged,
+        # never re-paid and never silently dropped.
+        self.assertEqual(res.status_code, 202)
+        self.assertTrue(res.data['duplicate_payment'])
+        order.refresh_from_db()
+        self.assertEqual(order.payment_status, 'PAID')
+        self.assertTrue(order.needs_review)
+        self.assertEqual(OrderPayment.objects.filter(order=order).count(), 2)
 
     def test_same_paypal_payment_cannot_settle_two_orders(self):
         _, order = self.paid_order()
@@ -177,8 +189,20 @@ class PaidOrderIsNeverLostTests(_Base):
 
 class CancelGuardTests(_Base):
     def attach(self, res, paypal_id='PP-ORDER-1'):
-        return self.client.post('/api/order/attach_paypal_order', {
-            'order_id': res.data['order_id'], 'paypal_order_id': paypal_id}, format='json')
+        # The real protocol: register the attempt, then a server-verified attach.
+        import uuid
+        attempt = str(uuid.uuid4())
+        began = self.client.post('/api/order/begin_paypal_attempt', {
+            'order_id': res.data['order_id'], 'attempt_id': attempt}, format='json')
+        if began.status_code != 200:
+            return began
+        created = {'id': paypal_id, 'status': 'CREATED', 'purchase_units': [{
+            'custom_id': res.data['order_number'], 'invoice_id': res.data['order_number'],
+            'amount': {'value': res.data['total_amount'], 'currency_code': 'USD'}}]}
+        with mock.patch(FETCH, return_value=created):
+            return self.client.post('/api/order/attach_paypal_order', {
+                'order_id': res.data['order_id'], 'attempt_id': attempt,
+                'paypal_order_id': paypal_id}, format='json')
 
     def test_attach_records_the_paypal_order(self):
         res = self.pending(self.item())
@@ -208,12 +232,14 @@ class CancelGuardTests(_Base):
         self.assertEqual(out.status_code, 204)
         self.assertEqual(OrderInfo.objects.get(pk=res.data['order_id']).order_status, 'CANCELED')
 
-    def test_cancel_works_when_the_paypal_popup_was_opened_but_not_approved(self):
+    def test_cancel_is_refused_when_the_paypal_popup_was_opened_but_not_approved(self):
+        # Hardening: a CREATED PayPal order can be approved in another window at
+        # any moment, so it no longer authorises a release.
         res = self.pending(self.item())
         self.attach(res)
         with mock.patch(FETCH, return_value={'status': 'CREATED'}):
             out = self.client.delete('/api/order/cancel_pending/%d' % res.data['order_id'])
-        self.assertEqual(out.status_code, 204)
+        self.assertEqual(out.status_code, 409)
 
     def test_cancel_is_refused_once_paypal_has_the_money(self):
         cs = self.item()
@@ -270,7 +296,7 @@ class GuestPaymentTests(TestCase):
         self.cs = created.data['id']
         self.client.post('/api/order/guest_cart', {'action': 'add', 'complete_set_id': self.cs},
                          format='json')
-        self.res = self.client.post('/api/order/create_pending_guest', {
+        self.res = self.client.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
             'complete_set_ids': [self.cs], 'email': 'g@example.com',
             'address_data': _address_fields(), 'shipping_method': 'Priority Shipping',
             'country': 'United States'}, format='json')
@@ -291,9 +317,7 @@ class GuestPaymentTests(TestCase):
 
     def test_guest_cancel_is_refused_when_paypal_has_the_money(self):
         oid = self.res.data['order_id']
-        out = self.client.post('/api/order/attach_paypal_order_guest', {
-            'order_id': oid, 'paypal_order_id': 'PP-G-1'}, format='json')
-        self.assertEqual(out.status_code, 200)
+        OrderInfo.objects.filter(pk=oid).update(paypal_order_id='PP-G-1')
         with mock.patch(FETCH, return_value={'status': 'COMPLETED'}):
             cancel = self.client.delete('/api/order/cancel_pending_guest/%d' % oid)
         self.assertEqual(cancel.status_code, 409)
@@ -354,8 +378,7 @@ class PlacedOrderItemsAreFrozenTests(_Base):
     def test_edit_is_refused_when_a_payment_may_be_in_flight(self):
         cs = self.item()
         res = self.pending(cs)
-        self.client.post('/api/order/attach_paypal_order', {
-            'order_id': res.data['order_id'], 'paypal_order_id': 'PP-ORDER-1'}, format='json')
+        self.set_attached(res)
         with mock.patch(FETCH, return_value={'status': 'APPROVED'}):
             out = self.client.patch('/api/order/updatecompleteset/%d' % cs.id,
                                     {'saved_for_later': True}, format='json')
@@ -485,7 +508,7 @@ class ShippingCountryTests(_Base):
         client.post('/api/order/guest_cart', {'action': 'add', 'complete_set_id': cs}, format='json')
 
         def go(country_in_address, posted):
-            return client.post('/api/order/create_pending_guest', {
+            return client.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
                 'complete_set_ids': [cs], 'email': 'g@example.com',
                 'address_data': _address_fields(country=country_in_address),
                 'shipping_method': 'Priority Shipping', 'country': posted}, format='json')
@@ -549,8 +572,11 @@ class CaptureVerificationTests(TestCase):
                  {'id': 'CAP-3', 'status': 'PENDING',
                   'amount': {'value': '999.00', 'currency_code': 'USD'}}]
         order = paypal_order('50.00', custom_id='ELW-1', extra_captures=extra)
+        # Exact-amount rule: two completed captures are never a normal payment;
+        # the verified evidence is kept and the order goes to staff review.
         ok = self.check(order, total='100.00')
-        self.assertTrue(ok.ok)
+        self.assertFalse(ok.ok)
+        self.assertTrue(ok.mismatch)
         self.assertEqual(ok.amount, Decimal('100.00'))
         self.assertFalse(self.check(order, total='100.01').ok)
 
@@ -591,10 +617,20 @@ class ConfirmBindingTests(_Base):
 
     def test_confirm_accepts_an_old_bundle_payment_with_no_order_tag(self):
         res = self.pending(self.item())
+        # An in-flight LEGACY order (created before the attempt protocol).
+        OrderInfo.objects.filter(pk=res.data['order_id']).update(paypal_checkout_version=None)
         with mock.patch(FETCH, return_value=paypal_order(res.data['total_amount'])):
             done = self.client.post('/api/order/confirm_payment', {
                 'order_id': res.data['order_id'], 'paypal_order_id': 'PP-OLD-1'}, format='json')
         self.assertEqual(done.status_code, 200, done.data)
+
+    def test_confirm_refuses_an_untagged_payment_for_a_v2_order_even_without_the_flag(self):
+        res = self.pending(self.item())
+        with mock.patch(FETCH, return_value=paypal_order(res.data['total_amount'])):
+            done = self.client.post('/api/order/confirm_payment', {
+                'order_id': res.data['order_id'], 'paypal_order_id': 'PP-OLD-1'}, format='json')
+        self.assertEqual(done.status_code, 400, done.data)
+        self.assertFalse(OrderPayment.objects.exists())
 
     @override_settings(PAYPAL_REQUIRE_ORDER_BINDING=True)
     def test_confirm_refuses_an_untagged_payment_once_binding_is_required(self):
@@ -617,6 +653,7 @@ class ConfirmBindingTests(_Base):
 
 # ── Webhook ──────────────────────────────────────────────────────────────────
 
+@override_settings(ADMINS=[('t', 'ops@example.com')])
 class WebhookTests(_Base):
     URL = '/api/order/paypal_webhook'
 
@@ -756,8 +793,7 @@ class ReconcileCommandTests(_Base):
     def captured_but_unconfirmed(self):
         cs = self.item()
         res = self.pending(cs)
-        self.client.post('/api/order/attach_paypal_order', {
-            'order_id': res.data['order_id'], 'paypal_order_id': 'PP-ORDER-1'}, format='json')
+        self.set_attached(res)
         return res
 
     def test_dry_run_reports_and_changes_nothing(self):
@@ -786,8 +822,7 @@ class ReconcileCommandTests(_Base):
 
     def test_apply_flags_a_cancelled_order_instead_of_losing_the_payment(self):
         res = self.pending(self.item())
-        self.client.post('/api/order/attach_paypal_order', {
-            'order_id': res.data['order_id'], 'paypal_order_id': 'PP-ORDER-1'}, format='json')
+        self.set_attached(res)
         OrderInfo.objects.filter(pk=res.data['order_id']).update(order_status='CANCELED')
         CompleteSet.objects.filter(order_id=res.data['order_id']).update(order=None)
         text = self.run_cmd('--apply', paypal=lambda pid: paypal_order(
@@ -881,7 +916,7 @@ class NoFalsePositiveReviewTests(_Base):
         cs = client.post('/api/order/createcompleteset', {
             'frame': {'sku': frame.sku}, 'sub_total': '1.00'}, format='json').data['id']
         client.post('/api/order/guest_cart', {'action': 'add', 'complete_set_id': cs}, format='json')
-        res = client.post('/api/order/create_pending_guest', {
+        res = client.post('/api/order/create_pending_guest', {'paypal_checkout_version': 2, 
             'complete_set_ids': [cs], 'email': 'g@example.com',
             'address_data': _address_fields(country='Canada'), 'shipping_method': 'UPS',
             'country': 'Canada'}, format='json')

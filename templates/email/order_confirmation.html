@@ -50,6 +50,11 @@
               </tr>
               <tr>
                 <td colspan="2" style="padding:10px 16px;font-size:13px;color:#666;line-height:1.6;">
+                  {% if item.v2 %}
+                  {% if item.v2.lens %}<span><strong>Lenses:</strong> {{ item.v2.lens }}</span><br />{% endif %}
+                  {% if item.v2.coatings %}<span><strong>Coatings:</strong> {{ item.v2.coatings|join:", " }}</span><br />{% endif %}
+                  {% if item.v2.accessories %}<span><strong>Accessories:</strong> {{ item.v2.accessories|join:", " }}</span><br />{% endif %}
+                  {% else %}
                   {% if item.lens_type %}<span><strong>Lens Type:</strong> {{ item.lens_type.label }}</span><br />{% endif %}
                   {% if item.function_path %}<span><strong>Function:</strong> {{ item.function_path.function_label }}</span><br />{% endif %}
                   {% if item.tint_type %}<span><strong>Tint Type:</strong> {{ item.tint_type.function_label }}</span><br />{% endif %}
@@ -57,6 +62,7 @@
                   {% if item.index_option %}<span><strong>Index:</strong> {{ item.index_option.display_option_label }}</span><br />{% endif %}
                   {% if item.reader_strength %}<span><strong>Reader Strength:</strong> {{ item.reader_strength.label }}</span><br />{% endif %}
                   {% if item.coatings.all %}<span><strong>Coating:</strong> {% for coating in item.coatings.all %}{{ coating.label }}{% if not forloop.last %}, {% endif %}{% endfor %}</span><br />{% endif %}
+                  {% endif %}
                   {% if item.prescription %}<span><strong>Prescription:</strong> {% if item.prescription.nickname %}{{ item.prescription.nickname }}{% else %}On file{% endif %}</span>{% endif %}
                 </td>
               </tr>

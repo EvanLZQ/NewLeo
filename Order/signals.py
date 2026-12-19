@@ -78,6 +78,13 @@ def recalculate_subtotal_on_coatings_change(sender, instance, action, **kwargs):
     if action not in ('post_add', 'post_remove', 'post_clear'):
         return
     from Order.service.order_service import OrderService
-    new_total = OrderService.calculate_complete_set_sub_total(instance)
+    from lens_workflow.pricing import LensNotOffered
+    try:
+        new_total = OrderService.calculate_complete_set_sub_total(instance)
+    except LensNotOffered:
+        # Not purchasable as configured (e.g. paid coatings without a lens);
+        # cart and checkout refuse it where they price it.
+        return
     if instance.sub_total != new_total:
         CompleteSet.objects.filter(pk=instance.pk).update(sub_total=new_total)
+        instance.sub_total = new_total

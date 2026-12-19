@@ -33,6 +33,8 @@ MODELS: dict = {
     "General.FAQ":                      ("常见问题", "常见问题"),
     "General.PageImage":                ("页面图片", "页面图片"),
     "General.NewsletterSubscriber":     ("邮件订阅者", "邮件订阅者"),
+    "General.CouponRedemption":         ("优惠券使用记录", "优惠券使用记录"),
+    "General.WelcomeCouponSettings":    ("订阅欢迎优惠券设置", "订阅欢迎优惠券设置"),
     # Lens v1（已隐藏，保留以便补丁运行）
     "Lens.LensUsage":                   ("镜片用途（旧）", "镜片用途（旧）"),
     "Lens.LensColor":                   ("镜片颜色（旧）", "镜片颜色（旧）"),
@@ -238,6 +240,30 @@ FIELDS: dict = {
     "General.Coupon.updated_at":                "更新时间",
     "General.Coupon.applied_product":           "适用产品",
     "General.Coupon.valid_customer":            "适用客户",
+    "General.Coupon.valid_from":                "生效日期",
+    "General.Coupon.min_order_amount":          "最低订单金额",
+    "General.Coupon.max_discount_amount":       "最高折扣金额（封顶）",
+    "General.Coupon.usage_limit_total":         "总使用次数上限",
+    "General.Coupon.usage_limit_per_customer":  "每位客户使用次数上限",
+    "General.Coupon.stackable_with_bogo":       "可与买一送一叠加",
+    # ─── General.CouponRedemption ─────────────────────────────────────────
+    "General.CouponRedemption.coupon":          "优惠券",
+    "General.CouponRedemption.order":           "订单",
+    "General.CouponRedemption.email":           "订单邮箱",
+    "General.CouponRedemption.customer":        "客户",
+    "General.CouponRedemption.discount_amount": "优惠金额",
+    "General.CouponRedemption.created_at":      "使用时间",
+    # ─── General.WelcomeCouponSettings ────────────────────────────────────
+    "General.WelcomeCouponSettings.is_enabled":          "启用订阅欢迎优惠券",
+    "General.WelcomeCouponSettings.discount_percent":    "折扣百分比",
+    "General.WelcomeCouponSettings.validity_days":       "有效天数",
+    "General.WelcomeCouponSettings.min_order_amount":    "最低订单金额",
+    "General.WelcomeCouponSettings.max_discount_amount": "最高折扣金额（封顶）",
+    "General.WelcomeCouponSettings.scope":               "折扣范围",
+    "General.WelcomeCouponSettings.stackable_with_bogo": "可与买一送一叠加",
+    "General.WelcomeCouponSettings.code_prefix":         "优惠码前缀",
+    "General.WelcomeCouponSettings.send_email":          "发送优惠券邮件",
+    "General.WelcomeCouponSettings.updated_at":          "更新时间",
     # ─── General.ImageUpload ──────────────────────────────────────────────
     "General.ImageUpload.title":        "标题",
     "General.ImageUpload.image":        "图片",
@@ -268,6 +294,8 @@ FIELDS: dict = {
     "General.NewsletterSubscriber.email":           "邮箱",
     "General.NewsletterSubscriber.subscribed_at":   "订阅时间",
     "General.NewsletterSubscriber.is_active":       "是否有效",
+    "General.NewsletterSubscriber.coupon":              "欢迎优惠券",
+    "General.NewsletterSubscriber.coupon_emailed_at":   "优惠券邮件发送时间",
     # ─── Lens v1 ──────────────────────────────────────────────────────────
     "Lens.LensUsage.name":              "名称",
     "Lens.LensUsage.description":       "描述",
@@ -436,6 +464,7 @@ FIELDS: dict = {
     "Product.ProductInfo.supplier":             "供应商",
     "Product.ProductInfo.model_number":         "型号",
     "Product.ProductInfo.name":                 "名称",
+    "Product.ProductInfo.category":             "商品分类",
     "Product.ProductInfo.rmb_price":            "人民币进价",
     "Product.ProductInfo.price":                "售价（美元）",
     "Product.ProductInfo.description":          "描述",
@@ -491,6 +520,7 @@ FIELDS: dict = {
     "Product.ProductImage.alt":             "Alt 文本",
     "Product.ProductImage.image_type":      "图片类型",
     "Product.ProductImage.sort_order":      "排序",
+    "Product.ProductImage.white_background": "白底图",
     "Product.ProductImage.created_at":      "创建时间",
     "Product.ProductImage.updated_at":      "更新时间",
     # ─── Product.ProductReview ────────────────────────────────────────────
@@ -630,6 +660,7 @@ FIELDS: dict = {
     "lens_workflow.LensCoating.price":          "价格",
     "lens_workflow.LensCoating.is_included":    "默认包含",
     "lens_workflow.LensCoating.exclusive_group": "互斥组",
+    "lens_workflow.LensCoating.kind":           "类型",
     "lens_workflow.LensCoating.is_recommended": "是否推荐",
     "lens_workflow.LensCoating.sort_order":     "排序",
     "lens_workflow.LensCoating.is_active":      "是否有效",
@@ -745,6 +776,38 @@ FIELDS: dict = {
 
 # ── help_text ────────────────────────────────────────────────────────────────
 HELP: dict = {
+    "General.Coupon.valid_from":
+        "第一天可使用（含当天，按多伦多时间）。留空 = 立即生效。",
+    "General.Coupon.min_order_amount":
+        "商品小计（镜架+镜片等，未扣本券折扣，不含运费和关税）低于此金额不可使用。留空 = 无门槛。",
+    "General.Coupon.max_discount_amount":
+        "本券对商品的折扣总额上限（镜架/镜片/订单折扣合计，不含运费折扣）。留空 = 不封顶。",
+    "General.Coupon.usage_limit_total":
+        "全站最多可被多少笔【已付款】订单使用。留空 = 不限。待付款/已取消订单不计次。",
+    "General.Coupon.usage_limit_per_customer":
+        "每位客户（同一账号或同一订单邮箱）最多可使用次数，按已付款订单计。留空 = 不限。",
+    "General.Coupon.stackable_with_bogo":
+        "【暂未生效】预留选项：目前优惠券与买一送一不会叠加，系统自动取优惠更大者（相同则用优惠券）。勾选不会改变任何价格。",
+    "General.WelcomeCouponSettings.is_enabled":
+        "关闭后：订阅弹窗不再赠送优惠券，访客仍可正常订阅。",
+    "General.WelcomeCouponSettings.discount_percent":
+        "新订阅者获得的折扣百分比（0–100）。只影响之后新发出的优惠券。",
+    "General.WelcomeCouponSettings.validity_days":
+        "优惠券自订阅当天起的有效天数（含最后一天，多伦多时间）。",
+    "General.WelcomeCouponSettings.min_order_amount":
+        "最低商品小计（不含运费和关税）。留空 = 无门槛。",
+    "General.WelcomeCouponSettings.max_discount_amount":
+        "折扣金额上限（不含运费）。留空 = 不封顶。",
+    "General.WelcomeCouponSettings.scope":
+        "折扣作用于：整个订单（镜架+镜片）/ 仅镜架 / 仅镜片。运费不打折。",
+    "General.WelcomeCouponSettings.stackable_with_bogo":
+        "【暂未生效】预留选项：目前优惠券与买一送一不会叠加。",
+    "General.WelcomeCouponSettings.code_prefix":
+        "优惠码前缀，2–12 位大写字母/数字，例如 WELCOME → WELCOME-7K3M9PQX。",
+    "General.WelcomeCouponSettings.send_email":
+        "订阅成功后是否把优惠码（含有效期）发送到订阅邮箱。",
+    "General.NewsletterSubscriber.coupon":
+        "该订阅者获得的一次性欢迎优惠券。",
     "Customer.CustomerInfo.is_superuser":
         "超级管理员拥有所有权限，无需单独分配。",
     "Customer.CustomerInfo.groups":
@@ -839,6 +902,8 @@ CHOICES: dict = {
     # General.ContentCard.placement
     "General.ContentCard.placement": {
         "listing_banner":  "列表页横幅",
+        "listing_banner_sunglasses": "列表页横幅 - 太阳镜",
+        "listing_banner_clipon":     "列表页横幅 - 夹片",
         "listing_grid":    "列表页网格卡片",
         "mega_menu_promo": "大菜单推广",
         "homepage_banner": "首页横幅",
@@ -859,6 +924,11 @@ CHOICES: dict = {
     "Customer.CustomerMessage.message_from": {
         "Customer Service": "客服",
         "Customer":         "客户",
+    },
+    "General.WelcomeCouponSettings.scope": {
+        "order": "整个订单（镜架+镜片）",
+        "frame": "仅镜架",
+        "lens":  "仅镜片",
     },
     # General.Coupon discount types
     "General.Coupon.frame_discount_type": {
@@ -917,6 +987,11 @@ CHOICES: dict = {
         "failed":     "失败",
     },
     # Product.ProductInfo
+    "Product.ProductInfo.category": {
+        "optical":    "光学眼镜",
+        "sunglasses": "太阳镜",
+        "clipon":     "夹片套镜",
+    },
     "Product.ProductInfo.letter_size": {
         "XS": "XS",
         "S":  "S",
@@ -1039,8 +1114,14 @@ CHOICES: dict = {
         "ANTI_GLARE":           "防反光",
         "UV_PROTECTION":        "防紫外线",
         "BLUE_LIGHT_FILTERING": "防蓝光",
-        "OLEOPHOBIC":           "亲油涂层",
-        "HYDROPHOBIC":          "亲水涂层",
+        "OLEOPHOBIC":           "防油涂层",
+        "HYDROPHOBIC":          "防水涂层",
+        "SHIELDCOAT":           "盾牌护层套装",
+        "ANTIFOG_CLOTH":        "防雾镜布",
+    },
+    "lens_workflow.LensCoating.kind": {
+        "coating":   "镀膜",
+        "accessory": "配件（非镀膜）",
     },
     "lens_workflow.LensIndexRecommendationRule.category": {
         "SINGLE_VISION":       "单光",

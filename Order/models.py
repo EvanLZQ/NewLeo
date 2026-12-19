@@ -21,6 +21,12 @@ class OrderInfo(models.Model):
     order_status = models.CharField(max_length=50, db_index=True,
                                     choices=[('NULL', 'Null'), ('PROCESSING', 'Processing'), ('SHIPPED', 'Shipped'),
                                              ('DELIVERED', 'Delivered'), ('COMPLETE', 'Complete'), ('CANCELED', 'Canceled'), ('REFUND', 'Refund')], default='PROCESSING')
+    # A guest pending order remembers the guest cart its session named when
+    # it was created (written in the order's own transaction). The sign-in
+    # merge of that cart consumes it, so a merge that overlaps the checkout
+    # still finds the session's own order. A plain id (no FK): nothing locks
+    # the cart row, and the cart may be deleted after the merge.
+    guest_cart_ref = models.PositiveBigIntegerField(null=True, blank=True, db_index=True, editable=False)
     refound_status = models.CharField(max_length=20, blank=True)
     # max_digits 8 (was 5 = $999.99 cap): a refund or shipping charge above
     # that used to abort the save with a DataError.
@@ -65,6 +71,20 @@ class OrderInfo(models.Model):
     # webhook, `manage.py reconcile_paypal_orders`). Untrusted until the
     # PayPal API confirms it is bound to this order (custom_id/invoice_id).
     paypal_order_id = models.CharField(max_length=100, blank=True, default='', db_index=True)
+    # Durable payment-attempt marker (PayPal hardening). Written, and committed,
+    # by begin_paypal_attempt BEFORE the browser asks PayPal to create an order,
+    # so "a PayPal order may exist for this checkout" is known locally even when
+    # the PayPal id never reaches us. An order with a marker, a PayPal id, a
+    # payment record or a review flag is never auto-cancelled (see
+    # Order.payments.cancellation_block_reason). The attempt id is an
+    # idempotency/concurrency token, NOT proof of ownership.
+    paypal_attempt_id = models.UUIDField(null=True, blank=True, editable=False)
+    paypal_attempt_started_at = models.DateTimeField(null=True, blank=True, editable=False)
+    # NULL = legacy / unclassified checkout (created before, or by a bundle that
+    # predates, the attempt protocol: protected from cancellation). 2 = created
+    # under the mandatory attempt protocol.
+    paypal_checkout_version = models.PositiveSmallIntegerField(
+        null=True, blank=True, editable=False)
     # Money was captured but the order cannot be shipped as-is (it was
     # cancelled, lost its items, or its total changed). Staff must resolve it
     # by hand: ship, or refund in PayPal. See Order/payments.py.
@@ -327,6 +347,13 @@ class CompleteSet(models.Model):
     sub_color = models.CharField(max_length=50, blank=True, null=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
+    # #8: one "Add to Cart" press and its retries. Set only by the storefront's
+    # keyed create; NULL for legacy creates, admin and seed rows. Never
+    # returned by the API. Cleared when the pair is edited.
+    add_key = models.UUIDField(null=True, blank=True, editable=False)
+    # sha256 of the canonical pair config the key was first used with.
+    # Nullable on purpose so a rolled-back codebase can still INSERT.
+    add_fingerprint = models.CharField(max_length=64, null=True, blank=True, editable=False)
 
     def save(self, *args, **kwargs):
         self.sub_total = OrderService.calculate_complete_set_sub_total(self)
@@ -334,6 +361,11 @@ class CompleteSet(models.Model):
 
     class Meta:
         db_table = 'CompleteSet'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['add_key'], condition=models.Q(add_key__isnull=False),
+                name='completeset_add_key_uniq'),
+        ]
         verbose_name = 'Complete Set'
         verbose_name_plural = 'Complete Sets'
 

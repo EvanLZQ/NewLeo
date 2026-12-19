@@ -15,8 +15,9 @@ from Prescription.models import PrescriptionInfo
 from Prescription.serializer import PrescriptionSerializer
 from .serializer import *
 from rest_framework import status
+from Customer.account_guard import guard_expected_account
 from rest_framework.authentication import SessionAuthentication
-from Leoptique.throttles import RegisterThrottle
+from Leoptique.throttles import RegisterThrottle, SkipOnAccountMismatch
 from google.oauth2 import id_token
 from django.utils import timezone
 import uuid
@@ -118,7 +119,7 @@ def get_user(request):
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
 def is_authenticated(request):
-    return Response(status=status.HTTP_200_OK)
+    return Response({'account': request.user.pk}, status=status.HTTP_200_OK)
 
 # Below is shopping cart views
 
@@ -137,6 +138,7 @@ def getShoppingCart(request, cart_id):
 @api_view(['GET'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def getUserShoppingCart(request, cart_id):
     user = request.user
     shopping_cart = user.shopping_cart
@@ -164,18 +166,31 @@ def _merge_session_guest_cart(request, shopping_cart):
     guest_cart_id = request.session.get("guest_cart_id")
     if not guest_cart_id:
         return
-    if guest_cart_id != shopping_cart.id:
+    if guest_cart_id == shopping_cart.id:
+        del request.session["guest_cart_id"]
+        return
+    # The merge and the session's release of the guest cart commit together:
+    # a guest add that waited on the cart lock re-reads the stored session
+    # once the lock is free, and finds the cart is no longer this session's
+    # (guest_cart_closed) -- also for a cart kept because it still holds a
+    # refused pair.
+    from django.db import transaction
+    with transaction.atomic():
         try:
             guest_cart = ShoppingCart.objects.get(id=guest_cart_id)
-            shopping_cart.merge_with(guest_cart)
+            shopping_cart.merge_with(
+                guest_cart, pending_order_id=request.session.get("guest_pending_order_id"))
         except ShoppingCart.DoesNotExist:
             pass
-    del request.session["guest_cart_id"]
+        del request.session["guest_cart_id"]
+        if request.session.session_key:
+            request.session.save()
 
 
 @api_view(['POST'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def createShoppingCart(request):
     if request.user.shopping_cart_id:
         # Already has one — behave like a fetch rather than minting a second,
@@ -216,6 +231,7 @@ def _id_list(value):
 @api_view(['PATCH'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def updateShoppingCart(request, cart_id):
     if not request.user.shopping_cart_id or cart_id != request.user.shopping_cart_id:
         return Response({'error': 'Shopping cart not found'}, status=status.HTTP_404_NOT_FOUND)
@@ -238,10 +254,26 @@ def updateShoppingCart(request, cart_id):
         with transaction.atomic():
             ShoppingCart.objects.select_for_update().get(pk=shopping_cart.pk)
             if add_ids:
-                # Only items this caller owns that are not on an order.
-                allowed = owned_complete_sets(request).filter(
-                    id__in=add_ids, order__isnull=True).values_list('id', flat=True)
-                shopping_cart.eyeglasses_set.add(*CompleteSet.objects.filter(id__in=list(allowed)))
+                # Only items this caller owns that are not on an order, judged
+                # after the rows are locked (two accounts holding one guest
+                # token cannot both attach the same pair).
+                from Order.ownership import attach_for_account
+                wanted = list(owned_complete_sets(request).filter(
+                    id__in=add_ids, order__isnull=True).values_list('id', flat=True))
+                allowed = attach_for_account(
+                    request.user, wanted, request=request, require_owned=True)
+                to_add = list(CompleteSet.objects.filter(id__in=allowed).select_related('frame'))
+                # #5: a frame that cannot be sold cannot be NEWLY added. Pairs
+                # already in the cart are not re-checked (the cart shows a
+                # notice), so removing something else never breaks.
+                already = set(shopping_cart.eyeglasses_set.filter(
+                    id__in=[c.id for c in to_add]).values_list('id', flat=True))
+                from Product.availability import blocked_items, blocked_items_body
+                blocked = blocked_items([c for c in to_add if c.id not in already])
+                if blocked:
+                    transaction.set_rollback(True)
+                    return Response(blocked_items_body(blocked), status=status.HTTP_409_CONFLICT)
+                shopping_cart.eyeglasses_set.add(*to_add)
             if remove_ids:
                 shopping_cart.eyeglasses_set.remove(*remove_ids)
         return Response(ShoppingCartSerializer(shopping_cart).data, status=status.HTTP_200_OK)
@@ -280,12 +312,13 @@ def login_view(request):
             # the caller already proved they know the password).
             return _blocked_response()
         login(request, user)
-        return Response({"message": "Login successful!"})
+        return Response({"message": "Login successful!", "account": user.pk})
     _record_failure(rl_key)
     return Response({"error": "Invalid credentials"}, status=400)
 
 
 @api_view(['POST'])
+@guard_expected_account(allow_anonymous=True)
 def logout_view(request):
     user = request.user if request.user.is_authenticated else None
     logout(request)
@@ -381,6 +414,7 @@ def google_login(request):
         "phone": user.phone,
         "gender": user.gender,
         "icon_url": user.icon_url,
+        "account": user.pk,
     }
     response = Response(user_brief, status=200)
 
@@ -399,6 +433,7 @@ def getCustomerProfile(request):
 @api_view(['PATCH'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def updateCustomerProfile(request):
     user = request.user
     serializer = CustomerProfileSerializer(
@@ -494,10 +529,17 @@ def getCustomerCoupon(request):
     # plain `valid_customer=user` filter would only ever show coupons
     # this customer was individually added to and silently hide every
     # general/sitewide promo code, which is most of them.
-    coupon = Coupon.objects.filter(online=True).filter(
+    # Personal coupons (the newsletter welcome code, tied to one subscriber)
+    # are never listed: with an empty valid_customer they would otherwise show
+    # up in EVERY customer's list.
+    from General.coupon_rules import site_today
+    today = site_today()
+    coupon = Coupon.objects.filter(online=True, newsletter_subscriber__isnull=True).filter(
         Q(valid_customer=user) | Q(valid_customer__isnull=True)
     ).filter(
-        Q(expire_date__isnull=True) | Q(expire_date__gte=timezone.now().date())
+        Q(expire_date__isnull=True) | Q(expire_date__gte=today)
+    ).filter(
+        Q(valid_from__isnull=True) | Q(valid_from__lte=today)
     ).distinct()
     serializer = CustomerCouponSerializer(coupon, many=True)
     return Response(serializer.data)
@@ -508,7 +550,7 @@ AVATAR_MAX_PIXELS = 24_000_000              # decompression-bomb guard (before d
 AVATAR_MAX_EDGE = 512                       # stored size
 
 
-class AvatarUploadThrottle(UserRateThrottle):
+class AvatarUploadThrottle(SkipOnAccountMismatch, UserRateThrottle):
     scope = 'avatar_upload'
     rate = '20/hour'
 
@@ -556,6 +598,7 @@ def _reencode_avatar(upload):
 @permission_classes([IsAuthenticated])
 @parser_classes([MultiPartParser])
 @throttle_classes([AvatarUploadThrottle])
+@guard_expected_account
 def uploadCustomerAvatar(request):
     """Signed-in customers only. The client's `title` and file name are ignored;
     the picture is validated, downscaled and re-encoded, then served from
@@ -578,6 +621,7 @@ def uploadCustomerAvatar(request):
 @api_view(['POST'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def addCustomerPrescription(request):
     user = request.user
     serializer = PrescriptionSerializer(data=request.data)
@@ -600,6 +644,7 @@ def getCustomerAddress(request):
 @api_view(['POST'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def addCustomerAddress(request):
     user = request.user
     serializer = AddressSerializer(data=request.data)
@@ -612,6 +657,7 @@ def addCustomerAddress(request):
 @api_view(['PATCH'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def updateCustomerAddress(request, address_id):
     try:
         address = Address.objects.get(id=address_id, customer=request.user)
@@ -629,6 +675,7 @@ def updateCustomerAddress(request, address_id):
 @api_view(['DELETE'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def deleteCustomerAddress(request, address_id):
     try:
         address = Address.objects.get(id=address_id, customer=request.user)
@@ -642,6 +689,7 @@ def deleteCustomerAddress(request, address_id):
 @api_view(['GET'])
 @authentication_classes([SessionAuthentication])
 @permission_classes([IsAuthenticated])
+@guard_expected_account
 def getUserWishList(request):
     user = request.user
     wish_list = user.wish_list
@@ -681,6 +729,7 @@ def getTargetWishList(request, list_id):
 
 
 @api_view(['POST'])
+@guard_expected_account
 def addWishList(request):
     from Order.ownership import SESSION_WISH_LIST_KEY
     if request.user.is_authenticated and request.user.wish_list_id:
@@ -698,10 +747,53 @@ def addWishList(request):
 
 
 @api_view(['PATCH'])
+@guard_expected_account
 def updateWishList(request, list_id):
     wish_list = _owned_wish_list(request, list_id)
     if wish_list is None:
         return _wish_list_not_found()
+
+    # Incremental edits (current frontend): {"add_product_ids": [..]} and/or
+    # {"remove_product_ids": [..]} touch only the products named, inside one
+    # transaction on the locked list, so two tabs / two quick taps can no
+    # longer overwrite each other (audit B4 / Codex W02). Both are idempotent.
+    # The whole-list `product` PATCH below stays for the bundle still in
+    # customers' browsers; when both are sent the ids win.
+    if 'add_product_ids' in request.data or 'remove_product_ids' in request.data:
+        add_ids = _id_list(request.data.get('add_product_ids'))
+        remove_ids = _id_list(request.data.get('remove_product_ids'))
+        if add_ids is None or remove_ids is None:
+            return Response({'error': 'add_product_ids / remove_product_ids must be lists of ids'},
+                            status=status.HTTP_400_BAD_REQUEST)
+        from Product.models import ProductInfo
+        with transaction.atomic():
+            locked = WishList.objects.select_for_update().get(pk=wish_list.pk)
+            if add_ids:
+                # Every id must exist, and the product added is the CURRENT
+                # record of its model (model_number is not unique after a
+                # re-import: the old record is offline), the same resolution
+                # the whole-list PATCH uses. An unknown id fails the whole
+                # request instead of being silently skipped (fix-review #3).
+                found = {p.id: p for p in ProductInfo.objects.filter(id__in=add_ids)}
+                missing = sorted(set(add_ids) - set(found))
+                if missing:
+                    return Response(
+                        {'error': 'Some products are no longer available.', 'missing': missing},
+                        status=status.HTTP_400_BAD_REQUEST)
+                resolved = []
+                for pid in add_ids:
+                    current = ProductInfo.objects.current(found[pid].model_number)
+                    resolved.append(current or found[pid])
+                locked.product.add(*resolved)
+            if remove_ids:
+                # Remove the whole model, whichever record of it is on the
+                # list (an older record may have been saved before a re-import).
+                models = list(ProductInfo.objects.filter(id__in=remove_ids)
+                              .values_list('model_number', flat=True))
+                locked.product.remove(*locked.product.filter(model_number__in=models))
+                locked.product.remove(*remove_ids)
+            locked.save(update_fields=['updated_at'])
+        return Response(WishListSerializer(locked).data, status=200)
 
     serializer = WishListSerializer(
         instance=wish_list, data=request.data, partial=True)
@@ -712,6 +804,7 @@ def updateWishList(request, list_id):
 
 
 @api_view(['DELETE'])
+@guard_expected_account
 def deleteWishList(request, list_id):
     wish_list = _owned_wish_list(request, list_id)
     if wish_list is None:
@@ -883,6 +976,24 @@ def reset_password(request):
 
 # ── Guest → Account creation (post-purchase) ─────────────────────────────────
 
+def _copy_address_to_book(snapshot, user):
+    """Save the guest's checkout address in ``user``'s address book as a NEW
+    row (never the order's own row), unless the account already has an
+    identical one."""
+    from General.models import Address
+    fields = ('full_name', 'phone', 'address', 'city', 'province_state', 'country', 'post_code')
+
+    def norm(addr):
+        return tuple(str(getattr(addr, f) or '').strip() for f in fields)
+    wanted = norm(snapshot)
+    for existing in Address.objects.filter(customer=user):
+        if norm(existing) == wanted:
+            return existing
+    return Address.objects.create(
+        customer=user, instruction=snapshot.instruction,
+        **{f: getattr(snapshot, f) for f in fields})
+
+
 @api_view(['POST'])
 @permission_classes([AllowAny])
 @throttle_classes([RegisterThrottle])
@@ -921,22 +1032,28 @@ def createFromGuest(request):
     # Create the user
     user = CustomerInfo.objects.create_user(username=email, email=email, password=password)
 
-    # Link guest order(s) to the new account
+    # Link guest order(s) to the new account. The order's own address is a
+    # frozen snapshot and stays UNOWNED forever; the customer gets a SEPARATE
+    # address-book copy (deduplicated), so editing/deleting it later cannot
+    # change what the order ships to.
     if order_number:
+        from django.db import transaction
         from Order.models import OrderInfo
         from General.models import Address
-        guest_orders = OrderInfo.objects.filter(
-            order_number=order_number, email__iexact=email, customer=None)
-        for order in guest_orders:
-            order.customer = user
-            order.save(update_fields=['customer'])
-            # Link the order's address to the customer
-            if order.address and order.address.customer is None:
-                Address.objects.filter(pk=order.address_id).update(customer=user)
-            # Reviews written through this order's invitation link become
-            # the new account's (shown in My Reviews).
-            from Product.models import ProductReview
-            ProductReview.objects.filter(order=order, customer=None, verified_buyer=True).update(customer=user)
+        from Product.models import ProductReview
+        with transaction.atomic():
+            guest_orders = (OrderInfo.objects.select_for_update().filter(
+                order_number=order_number, email__iexact=email, customer=None))
+            for order in guest_orders:
+                order.customer = user
+                order.save(update_fields=['customer'])
+                snapshot = order.address
+                if snapshot is not None and snapshot.customer_id is None:
+                    _copy_address_to_book(snapshot, user)
+                # Reviews written through this order's invitation link become
+                # the new account's (shown in My Reviews).
+                ProductReview.objects.filter(
+                    order=order, customer=None, verified_buyer=True).update(customer=user)
 
     # Auto-login
     login(request, user, backend=MODEL_BACKEND)

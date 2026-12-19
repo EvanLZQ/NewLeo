@@ -27,7 +27,7 @@ def _frame(sku='QA-CUST-1', price='35.00'):
     )
     return ProductInstance.objects.create(
         product=product, sku=sku, price=Decimal(price),
-        color_base_name='black', color_display_name='Black', online=True,
+        color_base_name='black', color_display_name='Black', online=True, stock=10,
     )
 
 

@@ -895,7 +895,20 @@ def catalog_index_available(req):
 def _coatings_of(complete_set):
     if not complete_set.pk:
         return ()
-    return tuple(complete_set.coatings.all())
+    coatings = tuple(complete_set.coatings.all())
+    order = getattr(complete_set, "order", None)
+    if order is not None and getattr(order, "payment_status", "UNPAID") != "UNPAID":
+        return coatings  # paid: keeps what was bought
+    for c in coatings:
+        if not c.is_active:
+            raise LensNotOffered(f"{c.label} is no longer available. Please remove it to continue.")
+        if c.code in c.V2_ONLY_CODES:
+            raise LensNotOffered(f"{c.label} is not available with this lens. Please remove it to continue.")
+    clash = type(coatings[0]).exclusive_conflict(coatings) if coatings else None
+    if clash:
+        raise LensNotOffered(
+            f"{clash[0].label} and {clash[1].label} cannot be combined. Please remove one to continue.")
+    return coatings
 
 
 def quote_request_from_complete_set(complete_set):
@@ -969,20 +982,87 @@ def _v2_price(complete_set):
     return _dec(total), items
 
 
+def _is_frozen_legacy_order(complete_set):
+    order = getattr(complete_set, "order", None) if getattr(complete_set, "order_id", None) else None
+    return bool(order is not None and getattr(order, "payment_status", "UNPAID") != "UNPAID")
+
+
+def _enforce_legacy_sunglasses_sun_only(complete_set):
+    """Reject non-SUN legacy lens configurations on sunglasses frames.
+
+    Paid/frozen orders, non-sunglasses frames (including missing category),
+    and bare frame-only sets with no legacy lens configuration are untouched.
+    """
+    from lens_workflow.pricing_v2.cart import (
+        REASON_SUNGLASSES_SUN_ONLY,
+        _product_category_of,
+    )
+    if _is_frozen_legacy_order(complete_set):
+        return
+    if _product_category_of(complete_set) != "sunglasses":
+        return
+
+    lens_type = getattr(complete_set, "lens_type", None)
+    function_path = getattr(complete_set, "function_path", None)
+    tint_type = getattr(complete_set, "tint_type", None)
+    index_option = getattr(complete_set, "index_option", None)
+    color_option = getattr(complete_set, "color_option", None)
+    reader_strength = getattr(complete_set, "reader_strength", None)
+    has_coatings = bool(getattr(complete_set, "pk", None) and complete_set.coatings.exists())
+
+    if not any((
+        lens_type is not None,
+        function_path is not None,
+        tint_type is not None,
+        index_option is not None,
+        color_option is not None,
+        reader_strength is not None,
+        has_coatings,
+    )):
+        return
+
+    if reader_strength is not None:
+        raise LensNotOffered(REASON_SUNGLASSES_SUN_ONLY)
+    if lens_type is not None and (lens_type.is_reader or lens_type.code == "READER"):
+        raise LensNotOffered(REASON_SUNGLASSES_SUN_ONLY)
+    if function_path is None and tint_type is None:
+        raise LensNotOffered(REASON_SUNGLASSES_SUN_ONLY)
+    if function_path is not None and function_path.function_code != "SUN":
+        raise LensNotOffered(REASON_SUNGLASSES_SUN_ONLY)
+    if tint_type is not None and tint_type.function_code != "SUN":
+        raise LensNotOffered(REASON_SUNGLASSES_SUN_ONLY)
+    if color_option is not None and color_option.function_path.function_code != "SUN":
+        raise LensNotOffered(REASON_SUNGLASSES_SUN_ONLY)
+
+
+REASON_COATINGS_NEED_LENS = "Coatings need a lens configuration (lens type, index or reader strength)."
+
+
+def _refuse_unpriced_paid_coatings(complete_set):
+    if complete_set.pk and complete_set.coatings.filter(is_included=False).exclude(code__in=_INCLUDED).exists():
+        raise LensNotOffered(REASON_COATINGS_NEED_LENS)
+
+
 def lens_total_for_complete_set(complete_set):
     """Lens portion of a CompleteSet (no frame). Raises `LensNotOffered`
     when the sheet is loaded and this configuration cannot be made."""
     if getattr(complete_set, "lens_selection", None):
         return _v2_price(complete_set)[0]
+    _enforce_legacy_sunglasses_sun_only(complete_set)
     if complete_set.lens_type_id is None and complete_set.function_path_id is None \
             and complete_set.index_option_id is None and complete_set.reader_strength_id is None:
+        _refuse_unpriced_paid_coatings(complete_set)
         return Decimal("0.00")
     try:
         result = quote_for_complete_set(complete_set)
     except QuoteError as exc:
         raise LensNotOffered(str(exc)) from exc
     if result.pricing_source == "legacy":
-        return result.total_lens_price or Decimal("0.00")
+        if result.total_lens_price is None:
+            # No priceable lens: a paid coating would be listed but charged 0.
+            _refuse_unpriced_paid_coatings(complete_set)
+            return Decimal("0.00")
+        return result.total_lens_price
     if result.blocked or not result.available:
         message = result.block_reason or (
             result.selection.reason if result.selection is not None else REASON_NOT_OFFERED)
@@ -1001,6 +1081,10 @@ def line_items_for_complete_set(complete_set):
             return _v2_price(complete_set)[1]
         except LensNotOffered as exc:
             return [{"component": "lens", "label": exc.message, "price": 0.0, "unavailable": True}]
+    try:
+        _enforce_legacy_sunglasses_sun_only(complete_set)
+    except LensNotOffered as exc:
+        return [{"component": "lens", "label": exc.message, "price": 0.0, "unavailable": True}]
     if complete_set.lens_type_id is None and complete_set.function_path_id is None \
             and complete_set.index_option_id is None:
         return None
@@ -1009,7 +1093,7 @@ def line_items_for_complete_set(complete_set):
         return None
     try:
         result = quote_for_complete_set(complete_set)
-    except QuoteError as exc:
+    except (QuoteError, LensNotOffered) as exc:
         return [{
             "component": "lens",
             "label": str(exc),

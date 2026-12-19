@@ -27,10 +27,26 @@ class ProductInfoQuerySet(models.QuerySet):
 
 
 class ProductInfo(models.Model):
+    CATEGORY_OPTICAL = 'optical'
+    CATEGORY_SUNGLASSES = 'sunglasses'
+    CATEGORY_CLIPON = 'clipon'
+    CATEGORY_CHOICES = [
+        (CATEGORY_OPTICAL, '光学眼镜 Optical'),
+        (CATEGORY_SUNGLASSES, '太阳镜 Sunglasses'),
+        (CATEGORY_CLIPON, '夹片套镜 Clip-on set'),
+    ]
+
     supplier = models.ForeignKey(
         'Supplier.SupplierInfo', on_delete=models.SET_NULL, null=True)
     model_number = models.CharField(max_length=20, db_index=True)
     name = models.CharField(max_length=100, blank=True)
+    category = models.CharField(
+        max_length=20,
+        choices=CATEGORY_CHOICES,
+        default=CATEGORY_OPTICAL,
+        db_index=True,
+        verbose_name='商品分类',
+    )
     rmb_price = models.DecimalField(
         max_digits=5, decimal_places=2, default=0)
     price = models.DecimalField(max_digits=5, decimal_places=2)
@@ -177,6 +193,9 @@ class ProductImage(models.Model):
     # Display order within the colour (carousel_img[0] is the front photo the
     # lens-tint overlay is traced from). Ties fall back to upload order.
     sort_order = models.PositiveSmallIntegerField(default=0)
+    # Pure-white studio photo that should blend into the site's light surface
+    # via CSS mix-blend-mode: multiply. False for legacy ~245-grey photos.
+    white_background = models.BooleanField(default=False, verbose_name='白底图')
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 

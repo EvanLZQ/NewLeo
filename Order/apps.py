@@ -8,3 +8,4 @@ class OrderConfig(AppConfig):
 
     def ready(self):
         import Order.signals  # noqa: F401 — registers pre_save / post_save handlers
+        import Order.checks  # noqa: F401 — registers the PayPal deploy checks
