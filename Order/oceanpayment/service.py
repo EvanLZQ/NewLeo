@@ -260,6 +260,11 @@ def prepare_attempt(owned_q, order_id, data, client_ip):
         pk=created.pk, state=OceanPaymentAttempt.INITIATING).update(
         state=OceanPaymentAttempt.READY, updated_at=timezone.now())
     created.refresh_from_db()
+    if created.state != OceanPaymentAttempt.READY:
+        # released / closed between the commit and now: never hand out parameters for it
+        raise ServiceError(409, 'attempt_closed',
+                           'That payment attempt is finished. Please start a new one.',
+                           attempt_id=str(created.id))
     logger.info('Oceanpayment attempt %s prepared for order %s', created.id, order.pk)
     return _prepare_body(created)
 
@@ -294,6 +299,11 @@ def _replay(order, attempt, billing, client_ip, *, same_key):
             # the earlier parameters may already be with the browser / Oceanpayment.
             raise _in_progress(order, attempt_id=str(attempt.id))
         _require_payable(order)
+        if OceanPaymentAttempt.objects.filter(
+                order=order, state__in=OceanPaymentAttempt.LIVE_STATES).exclude(
+                pk=attempt.pk).exists():
+            # another attempt (e.g. a late success parked in REVIEW) holds unresolved money
+            raise _in_progress(order, attempt_id=str(attempt.id))
         problem = payments.payable_state_problem(order, allow_ocean_attempt=True)  # full quote
         if problem:
             raise _problem(problem)
@@ -521,7 +531,7 @@ def process_transaction(fields, source, query=None):
                 _set_state(attempt, OceanPaymentAttempt.PENDING,
                            note='success notice awaiting confirmation by status query')
             elif attempt.state in (OceanPaymentAttempt.FAILED, OceanPaymentAttempt.CLOSED):
-                _touch(attempt.pk, last_checked_at=None)
+                _park_late_claim(attempt)
         _record_event(attempt, source, fields, verified=True, outcome=outcome)
 
     from .client import QueryError, query_order
@@ -530,10 +540,18 @@ def process_transaction(fields, source, query=None):
     except QueryError as exc:
         logger.warning('Oceanpayment status query after %s failed for attempt %s (%s); '
                        'left for reconcile', source, attempt0.id, str(exc)[:60])
+        if status == '1':
+            _alert('Oceanpayment success notice not confirmed for %s' % ref,
+                   'A signed Oceanpayment %s claims a successful payment (%s) for %s, but the '
+                   'status query could not be completed. The attempt stays protected; '
+                   'reconcile_oceanpayment retries. Check the Oceanpayment back office if this '
+                   'repeats.' % (source, payment_id[:30], ref),
+                   'unconfirmed-%s-%s' % (attempt0.pk, payment_id))
         return True
     result = apply_query_result(attempt0.pk, answer, source=source)
     if status == '1' and result in ('not_found', 'not_found_noop', 'failed', 'failure_noop',
-                                    'unknown_result', 'mismatch_ignored'):
+                                    'unknown_result', 'mismatch_ignored',
+                                    'failure_ignored_after_success'):
         _alert('Oceanpayment success notice not confirmed for %s' % ref,
                'A signed Oceanpayment %s claims a successful payment (%s) for %s, but the '
                'server-to-server status query says: %s. NOTHING was marked paid; the attempt '
@@ -541,6 +559,23 @@ def process_transaction(fields, source, query=None):
                % (source, payment_id[:30], ref, result),
                'unconfirmed-%s-%s' % (attempt0.pk, payment_id))
     return True
+
+
+def _park_late_claim(attempt):
+    """A signed success claim names an attempt that is already FAILED / CLOSED (called with order
+    + attempt locked). The order must stay protected (no new card payment, no PayPal, no cancel)
+    until the money question is answered, even if the status query fails or says "not found". REVIEW
+    is live but outside the one-active-attempt constraint, so a replacement attempt cannot make
+    this collide. A confirming status query still settles it; staff decide otherwise."""
+    _set_state(attempt, OceanPaymentAttempt.REVIEW,
+               note='late success claim on a closed attempt: awaiting status query / staff')
+    _touch(attempt.pk, last_checked_at=None)
+    _alert('Oceanpayment late success claim for %s' % attempt.merchant_ref,
+           'A signed Oceanpayment message claims a successful payment for %s (order %s) AFTER the '
+           'attempt was closed. The attempt is parked in REVIEW and the order is protected (no '
+           'retry, no cancel). A status query decides; if it cannot confirm, check the '
+           'Oceanpayment back office.' % (attempt.merchant_ref, attempt.order_id),
+           'late-claim-%s' % attempt.pk)
 
 
 def _finalize_after_commit(order_pk):
@@ -573,6 +608,18 @@ def _has_success_claim(attempt):
 def _apply_failure(attempt, payment_id, fields):
     if attempt.state in (OceanPaymentAttempt.SUCCEEDED, OceanPaymentAttempt.REVIEW):
         return 'failure_ignored_after_success'      # success is never downgraded
+    flags = [k for k in FINANCIAL_FLAGS if str(fields.get(k, '')).strip() not in ('', '0')]
+    if flags:
+        # a "failed" answer that also reports a refund / chargeback / duplicate: ambiguous money.
+        # FAILED would allow retry / cancel, so park it for staff (live, protected).
+        _set_state(attempt, OceanPaymentAttempt.REVIEW, payment_id,
+                   note=('failed answer with financial flag(s): %s' % ', '.join(flags))[:200])
+        _alert('Oceanpayment failed answer with financial flags for %s' % attempt.merchant_ref,
+               'The status query for %s (order %s) says failed but also reports %s. The attempt is '
+               'parked in REVIEW and the order stays protected. Check the Oceanpayment back office.'
+               % (attempt.merchant_ref, attempt.order_id, ', '.join(flags)),
+               'failflags-%s' % attempt.pk)
+        return 'review_failed_with_flags'
     if _has_success_claim(attempt):
         # Signed success notice/back vs. a failed status answer: unresolved money. FAILED would
         # allow retry / cancellation, so park it in REVIEW (live, protected) for staff.
@@ -633,6 +680,27 @@ def _notice_amount_reasons(attempt, payment_id):
     return reasons
 
 
+def _payment_id_reasons(attempt, payment_id):
+    """One merchant reference must mean one Oceanpayment payment. If a signed success message
+    (notice / back) or an id we already stored names a DIFFERENT payment than the confirming
+    status query, keep both as evidence and send the settlement to staff."""
+    if not payment_id:
+        return []
+    others = set()
+    for event in OceanPaymentEvent.objects.filter(
+            attempt=attempt, verified=True, payment_status='1').exclude(source='query')[:20]:
+        if event.payment_id and event.payment_id != payment_id:
+            others.add(event.payment_id)
+    if (attempt.payment_id and attempt.payment_id != payment_id
+            and attempt.state in (OceanPaymentAttempt.PENDING, OceanPaymentAttempt.UNKNOWN)):
+        others.add(attempt.payment_id)       # (a FAILED / parked attempt keeps its old, failed id)
+    if not others:
+        return []
+    return [('payment_mismatch', 'the status query names payment %s but other Oceanpayment '
+                                 'evidence names %s' % (payment_id[:30],
+                                                        ', '.join(sorted(o[:30] for o in others))))]
+
+
 def _apply_success(order, attempt, fields, payment_id, auth_type, problems, source,
                    extra_reasons=()):
     """status 1, already confirmed by a signed status query. Returns (outcome, newly_paid).
@@ -664,6 +732,7 @@ def _apply_success(order, attempt, fields, payment_id, auth_type, problems, sour
                         'gateway amount %s differs from the order total %s'
                         % (gateway_amount, current)))
     reasons.extend(_notice_amount_reasons(attempt, payment_id))
+    reasons.extend(_payment_id_reasons(attempt, payment_id))
 
     if existing is not None and existing.order_id != order.pk:
         # The same Oceanpayment payment id on another order: never settle two orders with it.
@@ -740,6 +809,9 @@ def _apply_success(order, attempt, fields, payment_id, auth_type, problems, sour
         provider='Oceanpayment', provider_ref=attempt.merchant_ref, source=source)
     if outcome == 'paid':
         _set_state(attempt, OceanPaymentAttempt.SUCCEEDED, payment_id)
+        if attempt.payment_id != payment_id:      # the settled payment is the one on record
+            _touch(attempt.pk, payment_id=payment_id)
+            attempt.refresh_from_db()
         return 'paid', True
     _set_state(attempt, OceanPaymentAttempt.REVIEW, payment_id,
                note=('duplicate payment' if outcome == 'duplicate' else 'needs review')[:100])
@@ -910,8 +982,17 @@ def handle_back(fields, query=None):
         logger.error('Oceanpayment back for attempt %s does not match our record', attempt.id)
         return None
     _record_event(attempt, 'back', fields, verified=True, outcome='back_recorded')
+    if (str(fields.get('payment_status', '')).strip() == '1'
+            and attempt.state in (OceanPaymentAttempt.FAILED, OceanPaymentAttempt.CLOSED)):
+        with transaction.atomic():
+            OrderInfo.objects.select_for_update().get(pk=attempt.order_id)
+            locked = OceanPaymentAttempt.objects.select_for_update().get(pk=attempt.pk)
+            if locked.state in (OceanPaymentAttempt.FAILED, OceanPaymentAttempt.CLOSED):
+                _park_late_claim(locked)
+        attempt.refresh_from_db()
     if attempt.state in (OceanPaymentAttempt.INITIATING, OceanPaymentAttempt.READY,
-                         OceanPaymentAttempt.UNKNOWN, OceanPaymentAttempt.PENDING):
+                         OceanPaymentAttempt.UNKNOWN, OceanPaymentAttempt.PENDING,
+                         OceanPaymentAttempt.REVIEW):
         from .client import QueryError, query_order
         try:
             answer = (query or query_order)(attempt.merchant_ref)

@@ -1096,7 +1096,7 @@ class NoticeTests(OceanBase):
     def test_database_trouble_answers_500_so_oceanpayment_retries(self):
         data, attempt, _ = self.prepared()
         with mock.patch.object(service, 'handle_notice', side_effect=DatabaseError('down')):
-            res = self.send_notice(attempt)
+            res = self.send_notice(attempt, payment_id='PAY-RB')
         self.assertEqual(res.status_code, 500)
         self.assertNotEqual(res.content, b'receive-ok')
         # nothing half-applied; the redelivery then works
@@ -1107,14 +1107,15 @@ class NoticeTests(OceanBase):
     def test_failure_inside_the_transaction_rolls_everything_back(self):
         data, attempt, _ = self.prepared()
         with mock.patch.object(payments, 'apply_settlement', side_effect=DatabaseError('boom')):
-            res = self.send_notice(attempt)
+            res = self.send_notice(attempt, payment_id='PAY-RB')
         self.assertEqual(res.status_code, 500)
         self.assertEqual(OrderPayment.objects.count(), 0)
         self.assertEqual(self.order(data['order_id']).payment_status, 'UNPAID')
         # the claimed success was kept as protected evidence; the payment itself rolled back
         self.assertEqual(self.reload(attempt).state, Attempt.PENDING)
         self.assertTrue(OceanPaymentEvent.objects.filter(source='notice', verified=True).exists())
-        self.assertEqual(self.send_notice(attempt).content, b'receive-ok')    # redelivery settles
+        self.assertEqual(self.send_notice(attempt, payment_id='PAY-RB').content,
+                         b'receive-ok')                                       # redelivery settles
         self.assertEqual(self.order(data['order_id']).payment_status, 'PAID')
 
     def test_kill_switch_stops_new_payments_but_not_notice_back_or_status(self):
@@ -1195,7 +1196,8 @@ class BackStatusTests(OceanBase):
         data, attempt, _ = self.prepared()
         answer = self.query_answer(attempt, payment_results='1', payment_id='PAY-Q1')
         with mock.patch('Order.oceanpayment.client.query_order', return_value=answer):
-            res = self.client.post(API + 'back', self.fields(attempt, payment_status='1'))
+            res = self.client.post(API + 'back', self.fields(attempt, payment_status='1',
+                                                              payment_id='PAY-Q1'))
         self.assertEqual(res.status_code, 303)
         self.assertEqual(self.order(data['order_id']).payment_status, 'PAID')
         # the browser alone (query says not found / failed) never pays
