@@ -58,6 +58,10 @@ MAX_UNVERIFIED_EVENTS_PER_ATTEMPT = 20
 LATE_CLAIM_NOTE = 'late success claim on a closed attempt: awaiting status query / staff'
 # How long / how often reconcile re-queries such an attempt (defaults of the command's options).
 LATE_CLAIM_RECHECK_MINUTES = 30
+# A late-success REVIEW attempt that later reports refund / chargeback / duplicate flags or a
+# pre-authorisation is moved to a note with this prefix: it leaves the automatic reconcile queue
+# (which selects LATE_CLAIM_NOTE only) and a later "ordinary success" can no longer settle it.
+LATE_CLAIM_MANUAL_PREFIX = 'late success claim, then '
 FINANCIAL_FLAGS = ('refund_status', 'chargeBack_status', 'duplicate_status')
 _MASKED_CARD = re.compile(r'^\d{6}\*{1,9}\d{4}$')
 
@@ -306,6 +310,11 @@ def _replay(order, attempt, billing, client_ip, *, same_key):
         if not same_key:
             # A DIFFERENT key never receives another attempt's parameters, whatever the billing:
             # the earlier parameters may already be with the browser / Oceanpayment.
+            raise _in_progress(order, attempt_id=str(attempt.id))
+        if _has_success_claim(attempt):
+            # A signed success back / notice already exists (e.g. its confirming query timed out
+            # and the attempt is still READY): the card may have been charged. NEVER hand the
+            # parameters out again; settlement / review continues through the normal paths.
             raise _in_progress(order, attempt_id=str(attempt.id))
         _require_payable(order)
         if OceanPaymentAttempt.objects.filter(
@@ -700,10 +709,33 @@ def _has_success_claim(attempt):
         attempt=attempt, verified=True, payment_status='1').exclude(source='query').exists()
 
 
+def _is_late_claim_review(attempt):
+    return attempt.state == OceanPaymentAttempt.REVIEW and attempt.note == LATE_CLAIM_NOTE
+
+
+def _escalate_late_claim(attempt, payment_id, what, detail, dedupe):
+    """A late-success REVIEW attempt received financial / pre-authorisation evidence: take it out
+    of the automatic reconcile queue (new note) and tell staff. Called with the attempt locked."""
+    _set_state(attempt, OceanPaymentAttempt.REVIEW, payment_id,
+               note=(LATE_CLAIM_MANUAL_PREFIX + what)[:200])
+    _alert('Oceanpayment late success needs manual handling: %s' % attempt.merchant_ref,
+           'Attempt %s (order %s) was parked after a late signed success claim and was waiting '
+           'for an automatic status check. Oceanpayment now reports %s. Automatic settlement is '
+           'OFF for this attempt: a later ordinary "success" answer will NOT settle it. Decide '
+           'in the Oceanpayment back office (refund / dispute / pre-authorisation).'
+           % (attempt.merchant_ref, attempt.order_id, detail),
+           'late-manual-%s-%s' % (attempt.pk, dedupe))
+
+
 def _apply_failure(attempt, payment_id, fields):
+    flags = [k for k in FINANCIAL_FLAGS if str(fields.get(k, '')).strip() not in ('', '0')]
+    if flags and _is_late_claim_review(attempt):
+        _escalate_late_claim(attempt, payment_id,
+                             'failed answer with financial flag(s): %s' % ', '.join(flags),
+                             'a failed answer with %s' % ', '.join(flags), 'flags')
+        return 'review_late_claim_flags'
     if attempt.state in (OceanPaymentAttempt.SUCCEEDED, OceanPaymentAttempt.REVIEW):
         return 'failure_ignored_after_success'      # success is never downgraded
-    flags = [k for k in FINANCIAL_FLAGS if str(fields.get(k, '')).strip() not in ('', '0')]
     if flags:
         # a "failed" answer that also reports a refund / chargeback / duplicate: ambiguous money.
         # FAILED would allow retry / cancel, so park it for staff (live, protected).
@@ -737,6 +769,12 @@ def _apply_failure(attempt, payment_id, fields):
 def _apply_pending(attempt, payment_id, auth_type, fields):
     if auth_type in ('1', '3'):
         # Pre-authorisation (funds held, not captured): outside this integration -> staff.
+        if _is_late_claim_review(attempt):
+            _escalate_late_claim(attempt, payment_id,
+                                 'pre-authorisation (authType %s) reported pending' % auth_type,
+                                 'a pending pre-authorisation (authType %s)' % auth_type,
+                                 'preauth')
+            return 'review_late_claim_preauth'
         if attempt.state in (OceanPaymentAttempt.SUCCEEDED, OceanPaymentAttempt.REVIEW):
             return 'preauth_ignored'
         _set_state(attempt, OceanPaymentAttempt.REVIEW, payment_id,
@@ -951,6 +989,14 @@ def apply_query_result(attempt_id, fields, source='reconcile'):
         attempt = OceanPaymentAttempt.objects.select_for_update().get(pk=attempt_id)
         now = timezone.now()
         _touch(attempt.pk, last_checked_at=now)
+        if source == 'reconcile' and attempt.state == OceanPaymentAttempt.REVIEW \
+                and attempt.note != LATE_CLAIM_NOTE:
+            # The reconcile command only ever picks late-success REVIEWs (note LATE_CLAIM_NOTE).
+            # Re-checked HERE under the order + attempt lock: while the query was in flight the
+            # attempt moved to a manual-review reason (refund, conflict, ...): do not auto-settle.
+            logger.warning('Oceanpayment reconcile skipped attempt %s: REVIEW reason changed',
+                           attempt.id)
+            return 'review_reason_changed'
         payment_id = str(fields.get('payment_id', '')).strip()[:50]
         auth_status = str(fields.get('auth_status', '')).strip()
 
@@ -959,6 +1005,13 @@ def apply_query_result(attempt_id, fields, source='reconcile'):
         _touch(attempt.pk, not_found_count=0)
         problems = _mismatches(attempt, fields)
 
+        if result == '1' and attempt.state == OceanPaymentAttempt.REVIEW \
+                and attempt.note.startswith(LATE_CLAIM_MANUAL_PREFIX):
+            # financial / pre-authorisation evidence already sent this one to staff: an ordinary
+            # success answer must not undo that.
+            _record_event(attempt, 'query', fields, verified=True,
+                          outcome='manual_review_hold')
+            return 'manual_review_hold'
         if result == '1':
             mapped = dict(fields)       # NO payment_amount: the query does not report one
             auth_type = '0' if auth_status == '0' else 'x'

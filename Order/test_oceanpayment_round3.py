@@ -39,7 +39,8 @@ class R3Base(OceanBase):
 
     def reconcile(self, answer, *args):
         out = io.StringIO()
-        with mock.patch(CMD, **({'side_effect': answer} if isinstance(answer, Exception)
+        with mock.patch(CMD, **({'side_effect': answer}
+                                if isinstance(answer, Exception) or callable(answer)
                                 else {'return_value': answer})) as q:
             call_command('reconcile_oceanpayment', *args, '--min-age-minutes', '0',
                          stdout=out, stderr=io.StringIO())
@@ -525,3 +526,140 @@ class T05ReplayIsTheValidityCheck(R3Base):
         self.assertNotEqual(res.data['attempt_id'], self.first.data['attempt_id'])
         self.assertNotEqual(res.data['params']['order_number'],
                             self.first.data['params']['order_number'])
+
+
+# ── round 4 (Codex P1-3 / P1-4 / P1-5) ─────────────────────────────────────────
+
+@override_settings(**FAKE)
+class R4ReplayWithSuccessClaim(R3Base):
+    """P1-3: a READY attempt that already has a verified success claim (its confirming query timed
+    out) must never get its payment parameters handed out again."""
+
+    def setUp(self):
+        super().setUp()
+        self.data, self.attempt, self.first = self.prepared()
+        self.key = Attempt.objects.get(pk=self.attempt.pk).idempotency_key
+
+    def replay(self):
+        return self.prepare(self.data['order_id'], key=self.key)[1]
+
+    def test_ready_with_unconfirmed_success_back_is_refused(self):
+        self.assertEqual(self.replay().status_code, 200)            # before: still valid
+        def timeout(_ref):
+            raise client.QueryError('timeout')
+        # a signed success back whose confirming query times out: the attempt stays READY
+        self.assertTrue(service.handle_back(self.fields(self.attempt, payment_id='PCLAIM'),
+                                            query=timeout))
+        self.assertEqual(self.reload(self.attempt).state, Attempt.READY)
+        self.assertTrue(service._has_success_claim(self.attempt))
+        res = self.replay()
+        self.assertEqual(res.status_code, 409, res.content)
+        self.assertNotIn('params', res.data)
+        self.assertEqual(res.data['code'], 'payment_in_progress')
+        self.assertEqual(self.reload(self.attempt).state, Attempt.READY)   # nothing else changed
+        self.assertEqual(Attempt.objects.filter(order_id=self.data['order_id']).count(), 1)
+
+    def test_ready_with_verified_success_notice_event_is_refused(self):
+        OceanPaymentEvent.objects.create(
+            attempt=self.attempt, source='notice', payload_hash='h' * 64, verified=True,
+            payment_status='1', payload={})
+        res = self.replay()
+        self.assertEqual(res.status_code, 409)
+        self.assertNotIn('params', res.data)
+
+    def test_unverified_or_query_only_evidence_does_not_block(self):
+        OceanPaymentEvent.objects.create(
+            attempt=self.attempt, source='notice', payload_hash='u' * 64, verified=False,
+            payment_status='1', payload={})
+        OceanPaymentEvent.objects.create(
+            attempt=self.attempt, source='query', payload_hash='q' * 64, verified=True,
+            payment_status='1', payload={})
+        self.assertEqual(self.replay().status_code, 200)
+
+
+@override_settings(**FAKE)
+class R4ReconcileRecheckAndFlags(R3Base):
+    def test_review_reason_changed_while_query_in_flight_is_not_settled(self):
+        data, a = self.late_review()
+        answer = self.ans(a, payment_results='1', payment_id='PL')
+
+        def moves_then_answers(_ref):
+            # what a concurrent path does while the reconcile query is on the wire
+            Attempt.objects.filter(pk=a.pk).update(note='duplicate payment')
+            return answer
+        out = self.reconcile(moves_then_answers, '--apply')
+        self.assertIn('review_reason_changed', out)
+        self.assertEqual(self.order(data['order_id']).payment_status, 'UNPAID')
+        self.assertEqual(self.reload(a).state, Attempt.REVIEW)
+        self.assertEqual(self.reload(a).note, 'duplicate payment')
+        self.assertFalse(OrderPayment.objects.filter(order_id=data['order_id']).exists())
+
+    def test_attempt_that_became_review_after_selection_is_not_settled(self):
+        # selected as a live attempt, parked for manual reasons before the answer is applied
+        data, a, _ = self.prepared()
+        Attempt.objects.filter(pk=a.pk).update(state=Attempt.PENDING)
+        answer = self.ans(a, payment_results='1', payment_id='PX')
+
+        def moves(_ref):
+            Attempt.objects.filter(pk=a.pk).update(state=Attempt.REVIEW, note='payment id conflict')
+            return answer
+        out = self.reconcile(moves, '--apply')
+        self.assertIn('review_reason_changed', out)
+        self.assertEqual(self.order(data['order_id']).payment_status, 'UNPAID')
+
+    def test_unchanged_late_review_is_still_settled(self):
+        data, a = self.late_review()
+        out = self.reconcile(self.ans(a, payment_results='1', payment_id='PL'), '--apply')
+        self.assertNotIn('review_reason_changed', out)
+        self.assertEqual(self.order(data['order_id']).payment_status, 'PAID')
+
+    def _assert_manual_then_success_never_settles(self, data, a):
+        self.assertTrue(self.reload(a).note.startswith(service.LATE_CLAIM_MANUAL_PREFIX))
+        # no longer in the automatic queue
+        out = self.reconcile(self.ans(a, payment_results='1', payment_id='PL'), '--apply')
+        self.assertNotIn(a.merchant_ref, out)
+        self.assertEqual(self.last_query_calls, 0)
+        # and an ordinary success answer from any other path cannot settle it either
+        res = service.apply_query_result(a.pk, self.ans(a, payment_results='1', payment_id='PL'),
+                                         source='notice')
+        self.assertEqual(res, 'manual_review_hold')
+        self.assertEqual(self.reload(a).state, Attempt.REVIEW)
+        self.assertEqual(self.order(data['order_id']).payment_status, 'UNPAID')
+
+    def test_late_success_then_refund_flag_then_success(self):
+        data, a = self.late_review()
+        mail.outbox = []
+        out = self.reconcile(self.ans(a, payment_results='0', refund_status='1'), '--apply')
+        self.assertIn('review_late_claim_flags', out)
+        self.assertTrue(any('manual handling' in m.subject for m in mail.outbox))
+        self._assert_manual_then_success_never_settles(data, a)
+
+    def test_late_success_then_chargeback_flag_then_success(self):
+        data, a = self.late_review()
+        mail.outbox = []
+        out = self.reconcile(self.ans(a, payment_results='0', chargeBack_status='1'), '--apply')
+        self.assertIn('review_late_claim_flags', out)
+        self.assertTrue(any('manual handling' in m.subject for m in mail.outbox))
+        self._assert_manual_then_success_never_settles(data, a)
+
+    def test_late_success_then_preauthorisation_then_success(self):
+        data, a = self.late_review()
+        mail.outbox = []
+        out = self.reconcile(self.ans(a, payment_results='-1', auth_status='1'), '--apply')
+        self.assertIn('review_late_claim_preauth', out)
+        self.assertTrue(any('manual handling' in m.subject for m in mail.outbox))
+        self._assert_manual_then_success_never_settles(data, a)
+
+    def test_plain_failed_answer_without_flags_keeps_waiting(self):
+        data, a = self.late_review()
+        out = self.reconcile(self.ans(a, payment_results='0'), '--apply')
+        self.assertIn('failure_ignored_after_success', out)
+        self.assertEqual(self.reload(a).note, service.LATE_CLAIM_NOTE)
+
+    def test_flags_on_a_succeeded_attempt_are_unchanged(self):
+        data, a, _ = self.prepared()
+        service.apply_query_result(a.pk, self.ans(a, payment_results='1', payment_id='PS'))
+        self.assertEqual(self.reload(a).state, Attempt.SUCCEEDED)
+        res = service.apply_query_result(a.pk, self.ans(a, payment_results='0', refund_status='1'))
+        self.assertEqual(res, 'failure_ignored_after_success')
+        self.assertEqual(self.reload(a).state, Attempt.SUCCEEDED)
