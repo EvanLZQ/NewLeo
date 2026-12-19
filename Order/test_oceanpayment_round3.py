@@ -445,3 +445,83 @@ class T03BackRacesFailure(CheckoutMixin, TransactionTestCase):
     def test_runs_on_postgres(self):
         if connection.vendor != 'postgresql':
             self.skipTest('lock behaviour needs PostgreSQL')
+
+
+# ── T05 / T08: the replayed prepare (same key, same body) is the "still valid?" check ──────────
+
+@override_settings(**FAKE)
+class T05ReplayIsTheValidityCheck(R3Base):
+    """The storefront re-sends the SAME prepare body before it resubmits held parameters. It may
+    only submit when this answers 200 with the very same attempt and parameters. Everything else
+    must answer without parameters. (Frontend rules: src/lib/oceanPaymentSession.ts.)"""
+
+    def setUp(self):
+        super().setUp()
+        self.data, self.attempt, self.first = self.prepared()
+        self.key = Attempt.objects.get(pk=self.attempt.pk).idempotency_key
+
+    def replay(self, **kw):
+        _k, res = self.prepare(self.data['order_id'], key=self.key, **kw)
+        return res
+
+    def assertRefused(self, res, code=None):
+        self.assertEqual(res.status_code, 409, res.content)
+        self.assertNotIn('params', res.data)
+        if code:
+            self.assertEqual(res.data['code'], code)
+
+    def test_still_valid_returns_the_identical_attempt_and_params(self):
+        res = self.replay()
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.data['attempt_id'], self.first.data['attempt_id'])
+        self.assertEqual(res.data['params'], self.first.data['params'])
+        self.assertEqual(res.data['amount'], self.first.data['amount'])
+        self.assertEqual(res.data['state'], 'ready')
+
+    def test_released_attempt_is_refused(self):
+        self.assertTrue(service.manual_release(self.attempt.pk, 'staff'))
+        self.assertRefused(self.replay(), 'attempt_closed')
+
+    def test_review_attempt_is_refused(self):
+        Attempt.objects.filter(pk=self.attempt.pk).update(state=Attempt.REVIEW)
+        self.assertRefused(self.replay(), 'payment_in_progress')
+
+    def test_pending_attempt_is_refused(self):
+        Attempt.objects.filter(pk=self.attempt.pk).update(state=Attempt.PENDING)
+        self.assertRefused(self.replay(), 'payment_in_progress')
+
+    def test_cancelled_order_is_refused(self):
+        OrderInfo.objects.filter(pk=self.data['order_id']).update(order_status='CANCELED')
+        res = self.replay()
+        self.assertNotEqual(res.status_code, 200)
+        self.assertNotIn('params', res.data)
+
+    def test_paid_order_is_refused(self):
+        OrderInfo.objects.filter(pk=self.data['order_id']).update(payment_status='PAID')
+        res = self.replay()
+        self.assertNotEqual(res.status_code, 200)
+        self.assertNotIn('params', res.data)
+
+    def test_changed_total_is_refused(self):
+        OrderInfo.objects.filter(pk=self.data['order_id']).update(
+            total_amount=OrderInfo.objects.get(pk=self.data['order_id']).total_amount + 5)
+        res = self.replay()
+        self.assertNotEqual(res.status_code, 200)
+        self.assertNotIn('params', res.data)
+
+    def test_other_billing_with_the_same_key_is_refused(self):
+        res = self.replay(billing={'first_name': 'Someone', 'last_name': 'Else'})
+        self.assertRefused(res, 'idempotency_conflict')
+
+    def test_replay_is_read_only_and_does_not_open_a_second_attempt(self):
+        for _ in range(3):
+            self.assertEqual(self.replay().status_code, 200)
+        self.assertEqual(Attempt.objects.filter(order_id=self.data['order_id']).count(), 1)
+
+    def test_the_same_key_for_another_order_is_never_answered_with_this_orders_params(self):
+        other = self.pending()
+        _k, res = self.prepare(other['order_id'], key=self.key)
+        self.assertEqual(res.status_code, 200)
+        self.assertNotEqual(res.data['attempt_id'], self.first.data['attempt_id'])
+        self.assertNotEqual(res.data['params']['order_number'],
+                            self.first.data['params']['order_number'])
