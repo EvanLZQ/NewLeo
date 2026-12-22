@@ -82,6 +82,7 @@ class ResumeTests(OceanBase):
         res = self.resume(attempt, client=guest)
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.data['resume']['email'], 'guest@example.com')
+        self.assertIs(res.data['resume']['is_guest'], True)
         self.assertEqual(res.data['resume']['order_id'], gdata['order_id'])
         # a signed-in account and another guest cannot read it
         self.assertEqual(self.client.get(API + 'resume/%s' % attempt.id).status_code, 404)
@@ -91,6 +92,7 @@ class ResumeTests(OceanBase):
         data, attempt, _ = self.prepared()
         self.fail(attempt)
         self.assertEqual(self.resume(attempt).data['resume']['email'], '')
+        self.assertIs(self.resume(attempt).data['resume']['is_guest'], False)
         with override_settings(OCEANPAYMENT_ENABLED=False, OCEANPAYMENT_ACCOUNT=''):
             self.assertEqual(self.resume(attempt).status_code, 503)
 

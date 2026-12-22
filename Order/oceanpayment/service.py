@@ -1340,6 +1340,8 @@ def resume_body(attempt):
         'applied_discount': applied,
         'complete_set_ids': sorted(cs.pk for cs in sets),
         'shipping_method': order.shipping_company,
+        # Explicit identity of the order: a guest order carries its own email; a member order never does.
+        'is_guest': guest,
         'email': order.email if guest else '',
         'address': None if addr is None else {
             'full_name': addr.full_name, 'phone': addr.phone, 'address': addr.address,
