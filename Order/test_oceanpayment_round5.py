@@ -244,7 +244,7 @@ class SanctionsAfterCanonicalisation(SimpleTestCase):
             billing.check_sanctions(country, state, [], state_code=state)
         billing.check_sanctions('DE', '43', [], state_code='')
         billing.check_sanctions('US', 'RFH', [], state_code='')
-        billing.check_sanctions('US', 'Rafah', [('city', 'Rafah')])     # name only blocks in PS
+        billing.check_sanctions('US', 'NY', [('city', 'Rafah')])        # city name only blocks in PS / IL
 
     def test_ordinary_ukrainian_and_palestinian_states_pass(self):
         billing.check_sanctions('UA', 'KV', [('city', 'Kyiv')], state_code='KV')

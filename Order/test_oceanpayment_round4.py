@@ -189,8 +189,10 @@ class BillingRules(SimpleTestCase):
         for field_text in ('Simferopol, Crimea', 'CRIMEA', 'crimean peninsula', 'Sevastopol',
                            'Donetsk', 'Luhansk', 'Lugansk', 'Zaporizhzhia', 'Zaporozhye',
                            'Kherson', 'Kosovo', 'Pristina, KOSOVO', 'Gaza Strip', 'Gaza City'):
+            country = 'PS' if 'Gaza' in field_text else (
+                'RS' if 'osovo' in field_text.lower() else 'UA')
             with self.assertRaises(billing.BillingError) as cm:
-                billing.check_sanctions('US', 'NY', [('city', field_text)])
+                billing.check_sanctions(country, 'XX', [('city', field_text)])
             self.assertEqual(cm.exception.code, billing.REGION_SANCTIONED, field_text)
         with self.assertRaises(billing.BillingError):
             billing.check_sanctions('XK', '', [])
@@ -277,9 +279,9 @@ class BillingAtPrepare(OceanBase):
                      address='1 Lenina, Sevastopol')
         self.refused('billing_region_sanctioned', 'state', country='UA', state='43')
         self.refused('billing_region_sanctioned', 'state', country='UA', state='Donetsk')
-        self.refused('billing_region_sanctioned', 'city', country='US', state='NY', city='kherson')
+        self.refused('billing_region_sanctioned', 'city', country='UA', state='KY', city='kherson')
         self.refused('billing_region_sanctioned', 'city', country='PS', state='WE', city='Gaza')
-        self.refused('billing_region_sanctioned', 'address', country='US', state='NY',
+        self.refused('billing_region_sanctioned', 'address', country='UA', state='KY',
                      address='5 Zaporizhzhia Ave')
 
     def test_sanctions_message_wins_over_charset_message(self):
@@ -447,18 +449,18 @@ class BackLogAllowlistTests(SimpleTestCase):
                         '&sign%56alue=ABCD&payment_status=1')
         self.assertClean(text, 'TOPSECRET', self.CARD, 'ABCD')
         self.assertIn('payment_status=1', text)
-        self.assertIn('secureCode=***', text)
+        self.assertIn('<field>=***', text)
 
     def test_unicode_escaped_json_keys(self):
         body = '{"\\u0073ecureCode":"TOPSECRET","c\\u0061rd":"4111 1111 1111 1111","payment_status":"1"}'
         text = self.san(body, 'application/json')
         self.assertClean(text)
-        self.assertIn('secureCode=***', text)
+        self.assertNotIn('secureCode', text)
         self.assertIn('payment_status=1', text)
 
     def test_alternative_card_and_cvv_names(self):
         text = self.san('pan=4111111111111111&cc_num=4111111111111111&cardNum=4111111111111111'
-                        '&cvv2=123&cvc=456&card_security=789&securityCode=321&order_currency=USD')
+                        '&cvv2=123&cvc=456&card_security=789&securityCode=321&order_currency=USD&payment_status=1')
         self.assertClean(text, self.CARD, '123', '456', '789', '321')
         self.assertIn('order_currency=USD', text)
 
@@ -475,11 +477,13 @@ class BackLogAllowlistTests(SimpleTestCase):
     def test_order_reference_survives_but_other_digits_do_not(self):
         text = self.san('order_number=ELW-20261222-482719-AB12CD&payment_id=1234567890123456')
         self.assertIn('ELW-20261222-482719-AB12CD', text)
-        self.assertNotIn('1234567890123456', text)
+        self.assertNotIn('1234567890123456', text)       # card-number-shaped id is masked
+        self.assertIn('payment_id=***', text)
 
     def test_unknown_fields_are_names_only(self):
         text = self.san('foo=bar&secret_thing=zzz&payment_status=1')
-        self.assertIn('foo=***', text)
+        self.assertIn('<field>=***', text)
+        self.assertNotIn('foo', text)
         self.assertNotIn('bar', text)
         self.assertNotIn('zzz', text)
 
@@ -516,7 +520,7 @@ class BackLogAllowlistTests(SimpleTestCase):
         self.assertClean(text, 'ABCD', self.CARD, '4111', 'hunter2')
         self.assertIn('payment_status=1', text)
         self.assertIn('order_currency=USD', text)
-        self.assertIn('card_no=***', text)
+        self.assertNotIn('card_no', text)             # unknown name: <field>=***
 
     def test_logged_before_verification_for_encoded_keys(self):
         # the view-level hook uses the same function, with the real content type

@@ -132,29 +132,72 @@ BACK_MAX_BYTES = 16 * 1024           # the real body is a few hundred bytes of f
 BACK_MAX_FIELDS = 100
 BACK_LOG_CHARS = 4096
 
-# Diagnostic log of the browser-return body: ALLOWLIST only. The body is parsed first (percent
-# decoding, JSON escapes, multipart), then only the fields below are logged WITH their value;
-# every other field is logged by NAME only, value ``***``. Unparseable bodies log metadata only.
-_LOG_SAFE_FIELDS = frozenset((
+# Diagnostic log of the browser-return body: ALLOWLIST only, for names AND values. The body is
+# parsed first (percent decoding, JSON escapes, multipart). A field NAME is logged only when it is
+# on the documented Oceanpayment field list (_KNOWN_FIELDS); any other name is logged as
+# ``<field>=***``. A VALUE is logged only for the fields in _VALUE_FORMATS and only when it matches
+# that field's strict format; everything else (including every known-but-sensitive or free-text
+# field such as payment_details, card data, billing data, signValue) is logged as ``***``.
+# Field diagnostics are emitted only when the body parsed to at least one recognised Oceanpayment
+# result field; otherwise only metadata (byte count, content-type label) is logged.
+_KNOWN_FIELDS = {n.lower(): n for n in (
+    # result / identification fields (values may be logged, see _VALUE_FORMATS)
     'order_number', 'payment_id', 'payment_status', 'payment_details', 'order_currency',
-    'order_amount', 'payment_country', 'notice_type', 'response_type', 'methods',
-    'card_type', 'card_scheme', 'payment_authtype',
-))
+    'order_amount', 'payment_country', 'notice_type', 'response_type', 'methods', 'card_type',
+    'card_scheme', 'payment_authtype',
+    # other documented fields: logged by name, value always masked
+    'account', 'terminal', 'signValue', 'order_notes', 'payment_amount', 'payment_currency',
+    'payment_solutions', 'payment_risk', 'payment_dateTime', 'payment_authType', 'pages',
+    'backUrl', 'noticeUrl', 'card_number', 'card_exp_month', 'card_exp_year', 'cvv',
+    'card_security_code', 'card_country', 'card_bank', 'card_holder', 'card_issuer',
+    'billing_firstName', 'billing_lastName', 'billing_email', 'billing_phone',
+    'billing_country', 'billing_state', 'billing_city', 'billing_address', 'billing_zip',
+    'ship_firstName', 'ship_lastName', 'ship_email', 'ship_phone', 'ship_country',
+    'ship_state', 'ship_city', 'ship_addr', 'ship_zip', 'productName', 'productSku',
+    'productNum', 'productPrice', 'customer_ip', 'customer_email', 'ip', 'lang', 'language',
+    'order_remark', 'return_url', 'error_code', 'error_message', 'errorCode', 'errorMessage',
+)}
+# at least one of these (lower-case) must be present for field diagnostics to be emitted
+_RECOGNISED_LOG_FIELDS = frozenset((
+    'order_number', 'payment_id', 'payment_status', 'signvalue', 'account', 'terminal'))
+_ORDER_REF = re.compile(r'ELW-\d{8}-[A-Z0-9]{6}(?:-[A-Z0-9]{6})?')
+_TOKEN = re.compile(r'[A-Za-z0-9_\-]{1,32}(?: [A-Za-z0-9_\-]{1,32})?')
+_VALUE_FORMATS = {
+    'order_number': _ORDER_REF,
+    'payment_id': re.compile(r'[A-Za-z0-9]{1,32}'),
+    'payment_status': re.compile(r'-?\d{1,3}|[A-Za-z_]{1,16}'),
+    'order_currency': re.compile(r'[A-Za-z]{3}'),
+    'order_amount': re.compile(r'\d{1,9}(?:\.\d{1,4})?'),
+    'payment_country': re.compile(r'[A-Za-z]{2,3}'),
+    'notice_type': _TOKEN, 'response_type': _TOKEN, 'methods': _TOKEN, 'card_type': _TOKEN,
+    'card_scheme': _TOKEN, 'payment_authtype': _TOKEN,
+}
+_TOKEN_FIELDS = frozenset(('notice_type', 'response_type', 'methods', 'card_type',
+                           'card_scheme', 'payment_authtype'))
 _SAFE_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_.\-\[\]]{0,63}')
-# 12+ digits, ignoring single spaces / dashes between them
-_DIGIT_RUN = re.compile(r'\d(?:[ \-]?\d){11,}')
-_ORDER_REF = re.compile(r'ELW-\d{8}-\d{6}(?:-[A-Z0-9]{6})?')
 
 
-def _mask_digits(value):
-    return _DIGIT_RUN.sub('***', value)
+def _luhn(digits):
+    total = 0
+    for i, ch in enumerate(reversed(digits)):
+        n = int(ch)
+        if i % 2:
+            n = n * 2 - 9 if n > 4 else n * 2
+        total += n
+    return total % 10 == 0
 
 
-def _safe_value(name, value):
-    value = ''.join(c if c.isprintable() else '?' for c in str(value))[:120]
-    if name == 'order_number' and _ORDER_REF.fullmatch(value):
-        return value                      # our own reference: 14 digits, but not a card number
-    return _mask_digits(value)
+def _safe_value(key, value):
+    """The value to log for allowlisted field ``key``: it as it is when it fits that field's
+    strict format, else ``***``."""
+    pattern = _VALUE_FORMATS.get(key)
+    if pattern is None or not isinstance(value, str) or not pattern.fullmatch(value):
+        return '***'
+    if key in _TOKEN_FIELDS and sum(c.isdigit() for c in value) > 4:
+        return '***'                       # a short token has no business holding many digits
+    if key == 'payment_id' and value.isdigit() and (len(value) >= 13 or _luhn(value)):
+        return '***'                       # a card-number-shaped id is never logged
+    return value
 
 
 def parse_any_fields(raw, content_type):
@@ -177,7 +220,7 @@ def parse_any_fields(raw, content_type):
     def as_json():
         try:
             data = json.loads(raw.decode('utf-8-sig', 'replace'))
-        except ValueError:
+        except (ValueError, RecursionError):
             return {}
         return _flat(data) if isinstance(data, dict) else {}
 
@@ -213,17 +256,19 @@ def sanitize_raw_body(raw, content_type=''):
         fields, outcome = parse_any_fields(raw, content_type)
     except Exception:
         fields, outcome = {}, 'unparsed'
+    label = _ctype_label(content_type)
+    lowered = {str(n).strip().lower() for n in fields}
+    if not (lowered & _RECOGNISED_LOG_FIELDS):
+        return '[unparsed/unrecognised, %d bytes, %s]' % (len(raw), label)
     parts = []
     for name, value in fields.items():
-        key = name.strip().lower()
-        if key in _LOG_SAFE_FIELDS and _SAFE_NAME.fullmatch(name.strip()):
-            parts.append('%s=%s' % (key, _safe_value(key, value)))
-        elif _SAFE_NAME.fullmatch(name) and not _DIGIT_RUN.search(name):
-            parts.append('%s=***' % name)
+        key = str(name).strip().lower()
+        if key in _KNOWN_FIELDS and _SAFE_NAME.fullmatch(str(name).strip()):
+            parts.append('%s=%s' % (_KNOWN_FIELDS[key], _safe_value(key, value)))
         else:
-            parts.append('<field>=***')          # a name that is itself odd / data-like
-    text = '&'.join(parts) if parts else '(no fields)'
-    text = '[%s, %d bytes, %d fields] %s' % (outcome, len(raw), len(fields), text)
+            parts.append('<field>=***')          # unknown / odd / data-like name
+    text = '&'.join(parts)
+    text = '[%s, %d bytes, %d fields, %s] %s' % (outcome, len(raw), len(fields), label, text)
     return text[:BACK_LOG_CHARS] + ('...[cut]' if len(text) > BACK_LOG_CHARS else '')
 
 
@@ -296,12 +341,15 @@ def parse_back_body(raw, content_type):
     def as_json():
         try:
             data = json.loads(raw.decode('utf-8-sig', 'replace'))
-        except ValueError:
+        except (ValueError, RecursionError):
             return {}
         return _flat(data) if isinstance(data, dict) else {}
 
     for parse in ((as_json, as_form) if 'json' in ctype else (as_form, as_json)):
-        fields = parse()
+        try:
+            fields = parse()
+        except Exception:                 # defensive: hostile input must never become a 500
+            fields = {}
         if _recognised(fields):
             return fields
     return {}
@@ -324,10 +372,16 @@ def back(request):
     except _BodyTooLarge:
         logger.warning('Oceanpayment back rejected: body larger than %d bytes', BACK_MAX_BYTES)
         return _plain('payload too large', 413)
-    logger.info('Oceanpayment back body (allowlisted fields only, content-type %r): %s',
-                _ctype_label(request.META.get('CONTENT_TYPE')),
-                sanitize_raw_body(raw, request.META.get('CONTENT_TYPE')))
-    fields = parse_back_body(raw, request.META.get('CONTENT_TYPE'))
+    try:
+        logger.info('Oceanpayment back body (allowlisted fields only, content-type %r): %s',
+                    _ctype_label(request.META.get('CONTENT_TYPE')),
+                    sanitize_raw_body(raw, request.META.get('CONTENT_TYPE')))
+    except Exception:
+        logger.warning('Oceanpayment back body could not be summarised for the log')
+    try:
+        fields = parse_back_body(raw, request.META.get('CONTENT_TYPE'))
+    except Exception:
+        fields = {}
     try:
         attempt_id = service.handle_back(fields)
     except Exception:

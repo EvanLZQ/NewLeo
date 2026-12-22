@@ -106,13 +106,47 @@ _COUNTRY_NAMES = {
 }
 
 # Sanctioned regions, matched case-insensitively on word boundaries in the transliterated state /
-# city / address text: Crimea, Sevastopol, Donetsk, Luhansk, Zaporizhzhia, Kherson, Kosovo, Gaza.
-_REGION_PATTERNS = (
+# city / address text. Grouped by geopolitical region so that city / address matching can be
+# scoped to the relevant billing countries (a US street called "Crimea Avenue" is fine), exactly
+# like the storefront (oceanPaymentFlow.ts). The STATE field is checked against every name,
+# whatever the country.
+def _res(*patterns):
+    return [re.compile(r'(?<![a-z])(?:%s)(?![a-z])' % p, re.I) for p in patterns]
+
+
+_UA_REGION_RES = _res(
     r'crimea|crimean|krym|crimee', r'sevastopol', r'donetsk', r'luhansk|lugansk',
     r'zaporizhzhia|zaporizhia|zaporozhye|zaporozhe|zaporizhzhya|zaporijia', r'kherson',
-    r'kosovo|kosova', r'gaza',
 )
-_REGION_RE = [re.compile(r'(?<![a-z])(?:%s)(?![a-z])' % p, re.I) for p in _REGION_PATTERNS]
+# Whole Gaza Strip: separators between words may be a space, a hyphen, several, or nothing.
+_GAZA_REGION_RES = _res(
+    r'gaza',
+    r'khan[\s-]*y(?:o?u|o)n[iu]s|deir[\s-]*(?:al|el)[\s-]*balah|deir[\s-]*albalah|'
+    r'dair[\s-]*(?:al|el)[\s-]*balah|rafah|north[\s-]*gaza',
+)
+_KOSOVO_REGION_RES = _res(r'kosovo|kosova')
+_ALL_REGION_RES = _UA_REGION_RES + _GAZA_REGION_RES + _KOSOVO_REGION_RES
+
+_UA_REGION_COUNTRIES = frozenset(('UA', 'RU'))
+_GAZA_REGION_COUNTRIES = frozenset(('PS', 'IL'))
+_KOSOVO_REGION_COUNTRIES = frozenset(('XK', 'RS'))
+
+
+def _region_text_hit(text, country, field):
+    """True when ``text`` names a sanctioned region. state: all names, any country. city /
+    address: Ukrainian regions for UA/RU, Gaza for PS/IL, Kosovo for XK/RS or an unknown country."""
+    text = text or ''
+    if field == 'state':
+        return any(r.search(text) for r in _ALL_REGION_RES)
+    if country in _UA_REGION_COUNTRIES and any(r.search(text) for r in _UA_REGION_RES):
+        return True
+    if country in _GAZA_REGION_COUNTRIES and any(r.search(text) for r in _GAZA_REGION_RES):
+        return True
+    if (not country or country in _KOSOVO_REGION_COUNTRIES) and \
+            any(r.search(text) for r in _KOSOVO_REGION_RES):
+        return True
+    return False
+
 
 # ISO 3166-2 subdivision codes of those Ukrainian / Palestinian regions, honoured only when the
 # country says so (a bare "14" must not block anybody else).
@@ -124,12 +158,6 @@ _REGION_CODES = {
     'PS': {'GZA', 'NGZ', 'DEB', 'KYS', 'RFH', 'GZ',
            'PS-GZA', 'PS-NGZ', 'PS-DEB', 'PS-KYS', 'PS-RFH'},
 }
-# Extra place names, honoured only when the billing country is Palestine (Rafah, for instance,
-# is also an ordinary name elsewhere).
-_PS_NAME_RE = re.compile(
-    r'(?<![a-z])(?:khan\s*y(?:ou|u|o)nis|khan\s*yunus|deir\s*(?:al|el)[\s-]*balah|deir\s*albalah|'
-    r'dair\s*(?:al|el)[\s-]*balah|rafah|north\s*gaza)(?![a-z])', re.I)
-
 _REGION_MESSAGE = ('We are unable to accept payments for billing addresses in this region.')
 _COUNTRY_MESSAGE = ('We are unable to accept payments for billing addresses in this country.')
 
@@ -181,13 +209,10 @@ def check_sanctions(country, state_raw, texts, state_code=''):
         candidates |= state_candidates(country, state_code)
     if any(c in blocked for c in candidates):
         raise BillingError(REGION_SANCTIONED, _REGION_MESSAGE, ['state'])
-    state_text = transliterate(state_raw)
-    if any(regex.search(state_text) for regex in _REGION_RE) or \
-            (country == 'PS' and _PS_NAME_RE.search(state_text)):
+    if _region_text_hit(transliterate(state_raw), country, 'state'):
         raise BillingError(REGION_SANCTIONED, _REGION_MESSAGE, ['state'])
     for field, text in texts:
-        if any(regex.search(text or '') for regex in _REGION_RE) or \
-                (country == 'PS' and _PS_NAME_RE.search(text or '')):
+        if _region_text_hit(text, country, 'state' if field == 'state' else 'city'):
             raise BillingError(REGION_SANCTIONED, _REGION_MESSAGE, [field])
 
 
