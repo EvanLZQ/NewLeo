@@ -330,7 +330,7 @@ class T10BillingCountry(R3Base):
     def test_valid_codes(self):
         for raw, want in (('US', 'US'), ('CA', 'CA'), ('GB', 'GB'), ('de', 'DE'),
                           ('  ca  ', 'CA'), ('Gb', 'GB')):
-            res = self.country(raw, state={'CA': 'ON', 'US': 'NY'}.get(want, 'S'))
+            res = self.country(raw, state={'CA': 'ON', 'US': 'NY'}.get(want, 'SX'))
             self.assertEqual(res.status_code, 200, (raw, res.content))
             self.assertEqual(res.data['params']['billing_country'], want)
             self.assertEqual(Attempt.objects.get(pk=res.data['attempt_id'])
@@ -361,7 +361,7 @@ class T10BillingCountry(R3Base):
         self.assertNotIn('XK', ISO_3166_ALPHA2)
         order = self.order(self.pending()['order_id'])
         for code in sorted(ISO_3166_ALPHA2):
-            state = {'US': 'NY', 'CA': 'ON', 'AU': 'NSW'}.get(code, 'S')
+            state = {'US': 'NY', 'CA': 'ON', 'AU': 'NSW'}.get(code, 'SX')
             try:
                 snap = service.resolve_billing(order, {'country': code, 'first_name': 'A',
                                                        'last_name': 'B', 'state': state},

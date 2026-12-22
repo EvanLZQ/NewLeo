@@ -146,9 +146,10 @@ def _normalise_billing(raw):
             billing_rules.COUNTRY_INVALID, 'Please choose a valid billing country.', ['country'])
     ascii_text = {k: billing_rules.transliterate(raw[k]) for k in
                   ('first_name', 'last_name', 'state', 'city', 'address', 'zip')}
+    state = billing_rules.resolve_state(country, ascii_text['state']) if ascii_text['state'] else ''
     billing_rules.check_sanctions(country, ascii_text['state'], [
         ('state', ascii_text['state']), ('city', ascii_text['city']),
-        ('address', ascii_text['address'])])
+        ('address', ascii_text['address'])], state_code=state)
     problems = [k for k, v in ascii_text.items() if billing_rules.non_ascii(v)]
     if billing_rules.non_ascii(raw['email']):
         problems.append('email')
@@ -160,9 +161,7 @@ def _normalise_billing(raw):
             'Please use Latin letters (A-Z) only for your billing details; accented letters are '
             'converted automatically, other alphabets are not supported (%s).'
             % ', '.join(problems), problems)
-    state = ''
     if ascii_text['state']:
-        state = billing_rules.resolve_state(country, ascii_text['state'])
         if not state:
             raise billing_rules.BillingError(
                 billing_rules.STATE_UNRESOLVED,
@@ -619,7 +618,8 @@ def process_transaction(fields, source, query=None):
         if status == '1' and attempt.state == OceanPaymentAttempt.SUCCEEDED:
             # A signed success claim for an order that is ALREADY settled. It never settles
             # twice or touches the payment, but a different payment id / a charged amount that
-            # differs (or is missing) must not vanish silently.
+            # differs (a PRESENT, conflicting one; an absent payment_amount is normal) must not vanish
+            # silently.
             findings = _later_claim_findings(attempt, fields, payment_id, problems)
             if findings:
                 _flag_later_claim(order, attempt, findings, source, payment_id, fields)
@@ -875,31 +875,47 @@ def _apply_pending(attempt, payment_id, auth_type, fields):
     return 'pending_noop'
 
 
-def _notice_amount_reasons(attempt, payment_id):
-    """A success NOTICE may also carry ``payment_amount``. ``order_amount`` is authoritative
-    (Oceanpayment, 2026-12-21: they never change the customer's order amount), so a notice that
-    carries NO payment_amount (empty / "null" / absent: normal, the status query never has one)
-    is fine. A PRESENT payment_amount that differs from the signed order_amount or from the
-    amount we expected is a real inconsistency and sends the settlement to staff."""
+def _signed_evidence_reasons(attempt, payment_id):
+    """Every stored, signature-verified SUCCESS message (notice AND browser return) of this
+    attempt is re-judged before ANY automatic settlement, whatever order the messages arrived
+    in, so a conflict recorded earlier is never forgotten because a later status query happens
+    to look clean:
+
+    * a signed currency that is not USD, or a signed ``order_amount`` that differs from the
+      amount we expected, sends the settlement to staff (``order_amount`` is authoritative);
+    * ``payment_amount`` is not guaranteed (empty / "null" / absent is normal and fine), but a
+      PRESENT one that differs from the signed order_amount or from the expected amount is a
+      real inconsistency (only events naming this payment, or none, are judged for it)."""
     reasons = []
     events = OceanPaymentEvent.objects.filter(
-        attempt=attempt, source='notice', verified=True, payment_status='1')
-    if payment_id:            # a notice naming ANOTHER payment is judged by _payment_id_reasons
-        events = events.filter(Q(payment_id='') | Q(payment_id=payment_id))
-    for event in events.iterator():          # every stored event counts: no row cap
-        present, paid = _payment_amount(event.payload)
-        if not present:
-            continue
-        ordered = _money(event.payload.get('order_amount'))
-        if paid is None or paid != ordered or paid != attempt.expected_amount:
-            logger.warning('Oceanpayment notice for attempt %s: payment_amount %s differs from '
-                           'order_amount %s / expected %s', attempt.id,
-                           str(event.payload.get('payment_amount'))[:12],
-                           str(event.payload.get('order_amount'))[:12], attempt.expected_amount)
+        attempt=attempt, source__in=('notice', 'back'), verified=True, payment_status='1')
+    for event in events.order_by('pk').iterator():       # every stored event counts: no row cap
+        payload = event.payload or {}
+        where = event.source
+        if not is_usd(payload.get('order_currency')) or attempt.currency != USD:
+            reasons.append(('payment_mismatch',
+                            'a signed %s success names currency %s, not %s'
+                            % (where, str(payload.get('order_currency'))[:6], USD)))
+            break
+        ordered = _money(payload.get('order_amount'))
+        if ordered is None or ordered != attempt.expected_amount:
+            reasons.append(('payment_mismatch',
+                            'a signed %s success names order_amount %s, expected %s'
+                            % (where, str(payload.get('order_amount'))[:12],
+                               attempt.expected_amount)))
+            break
+        if payment_id and event.payment_id and event.payment_id != payment_id:
+            continue          # another payment: judged by _payment_id_reasons
+        present, paid = _payment_amount(payload)
+        if present and (paid is None or paid != ordered or paid != attempt.expected_amount):
+            logger.warning('Oceanpayment %s for attempt %s: payment_amount %s differs from '
+                           'order_amount %s / expected %s', where, attempt.id,
+                           str(payload.get('payment_amount'))[:12],
+                           str(payload.get('order_amount'))[:12], attempt.expected_amount)
             reasons.append(('payment_mismatch',
                             'payment_amount %s differs from order_amount %s'
-                            % (str(event.payload.get('payment_amount'))[:12],
-                               str(event.payload.get('order_amount'))[:12])))
+                            % (str(payload.get('payment_amount'))[:12],
+                               str(payload.get('order_amount'))[:12])))
             break
     return reasons
 
@@ -955,7 +971,7 @@ def _apply_success(order, attempt, fields, payment_id, auth_type, problems, sour
         reasons.append(('payment_mismatch',
                         'gateway amount %s differs from the order total %s'
                         % (gateway_amount, current)))
-    reasons.extend(_notice_amount_reasons(attempt, payment_id))
+    reasons.extend(_signed_evidence_reasons(attempt, payment_id))
     reasons.extend(_payment_id_reasons(attempt, payment_id))
 
     if existing is not None and existing.order_id != order.pk:
@@ -1209,12 +1225,18 @@ def handle_back(fields, query=None):
     attempt = OceanPaymentAttempt.objects.filter(merchant_ref=ref).first()
     if attempt is None:
         return None
-    if _mismatches(attempt, fields):
-        logger.error('Oceanpayment back for attempt %s does not match our record', attempt.id)
+    problems = _mismatches(attempt, fields)
+    is_success = str(fields.get('payment_status', '')).strip() == '1'
+    if problems:
+        logger.error('Oceanpayment back for attempt %s does not match our record (%s)',
+                     attempt.id, '; '.join(problems))
         if not is_usd(fields.get('order_currency')):
             _non_usd_alert(attempt, fields, 'back')
-        return None
-    if str(fields.get('payment_status', '')).strip() == '1':
+        if not is_success:
+            return None
+        # A signed SUCCESS that contradicts our record is kept as evidence (settlement re-judges
+        # it, so a later clean status query cannot hide it); it is never applied by itself.
+    if is_success:
         # Lock first (order, then attempt: the process_transaction order), THEN decide from the
         # state as it is now. The attempt row read above can be stale: another transaction may
         # have set it FAILED / CLOSED meanwhile, and a verified success must never end up next
@@ -1227,12 +1249,16 @@ def handle_back(fields, query=None):
             if locked.state in (OceanPaymentAttempt.FAILED, OceanPaymentAttempt.CLOSED):
                 _park_late_claim(locked)
             elif locked.state == OceanPaymentAttempt.SUCCEEDED:
-                findings = _later_claim_findings(locked, fields, payment_id)
+                findings = _later_claim_findings(locked, fields, payment_id, problems)
                 if findings:
                     _flag_later_claim(order, locked, findings, 'back', payment_id, fields)
                     outcome = 'late_claim_flagged'
+            if problems and outcome == 'back_recorded':
+                outcome = 'back_mismatch'
             _record_event(locked, 'back', fields, verified=True, outcome=outcome)
         attempt.refresh_from_db()
+        if problems:
+            return None           # recorded as evidence only: no query, no link to the attempt
     else:
         _record_event(attempt, 'back', fields, verified=True, outcome='back_recorded')
     if attempt.state in (OceanPaymentAttempt.INITIATING, OceanPaymentAttempt.READY,

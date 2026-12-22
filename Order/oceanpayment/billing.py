@@ -119,8 +119,16 @@ _REGION_RE = [re.compile(r'(?<![a-z])(?:%s)(?![a-z])' % p, re.I) for p in _REGIO
 _REGION_CODES = {
     'UA': {'43', '40', '14', '09', '23', '65',
            'UA-43', 'UA-40', 'UA-14', 'UA-09', 'UA-23', 'UA-65'},
-    'PS': {'GZA', 'GZ', 'PS-GZA'},
+    # Whole Gaza Strip, ISO 3166-2:PS: GZA Gaza, NGZ North Gaza, DEB Deir al-Balah,
+    # KYS Khan Yunis, RFH Rafah ("GZ" kept as a legacy / typed shorthand).
+    'PS': {'GZA', 'NGZ', 'DEB', 'KYS', 'RFH', 'GZ',
+           'PS-GZA', 'PS-NGZ', 'PS-DEB', 'PS-KYS', 'PS-RFH'},
 }
+# Extra place names, honoured only when the billing country is Palestine (Rafah, for instance,
+# is also an ordinary name elsewhere).
+_PS_NAME_RE = re.compile(
+    r'(?<![a-z])(?:khan\s*y(?:ou|u|o)nis|khan\s*yunus|deir\s*(?:al|el)[\s-]*balah|deir\s*albalah|'
+    r'dair\s*(?:al|el)[\s-]*balah|rafah|north\s*gaza)(?![a-z])', re.I)
 
 _REGION_MESSAGE = ('We are unable to accept payments for billing addresses in this region.')
 _COUNTRY_MESSAGE = ('We are unable to accept payments for billing addresses in this country.')
@@ -139,18 +147,47 @@ def resolve_country(value):
     return _COUNTRY_NAMES.get(re.sub(r'[^a-z]', '', text.lower()), '')
 
 
-def check_sanctions(country, state_raw, texts):
+def state_candidates(country, state_raw):
+    """Every reading of the state text that a sanctions check must look at: the text itself, the
+    parenthesised part ("Something (43)" -> "43"), the text outside it, each with a leading
+    country prefix ("UA-43" -> "43") removed, upper-cased, whitespace removed."""
+    text = transliterate(state_raw).strip()
+    parts = [text] + re.findall(r'\(([^)]*)\)', text) + [re.sub(r'\([^)]*\)', ' ', text)]
+    out = set()
+    for part in parts:
+        key = re.sub(r'[\s_]+', '', part).upper()
+        if not key:
+            continue
+        out.add(key)
+        if country and key.startswith(country + '-'):
+            out.add(key[len(country) + 1:])
+        elif '-' in key:
+            out.add(key.split('-', 1)[1])
+    return out
+
+
+def check_sanctions(country, state_raw, texts, state_code=''):
     """Raise BillingError for a sanctioned country, or a sanctioned region named by the state
-    code / name or by any of ``texts`` ([(field, transliterated text)])."""
+    (canonicalised first: parenthesised code extracted, country prefix stripped; then checked as
+    the canonical code AND as the original text) or by any of ``texts``
+    ([(field, transliterated text)]). ``state_code`` is the resolved code, if any."""
     if country in SANCTIONED_COUNTRIES:
         raise BillingError(COUNTRY_SANCTIONED, _COUNTRY_MESSAGE, ['country'])
     if country == 'XK':
         raise BillingError(REGION_SANCTIONED, _REGION_MESSAGE, ['country'])
-    state_key = re.sub(r'\s+', '', str(state_raw or '')).upper()
-    if state_key in _REGION_CODES.get(country, ()):
+    blocked = _REGION_CODES.get(country, ())
+    candidates = state_candidates(country, state_raw)
+    if state_code:
+        candidates |= state_candidates(country, state_code)
+    if any(c in blocked for c in candidates):
+        raise BillingError(REGION_SANCTIONED, _REGION_MESSAGE, ['state'])
+    state_text = transliterate(state_raw)
+    if any(regex.search(state_text) for regex in _REGION_RE) or \
+            (country == 'PS' and _PS_NAME_RE.search(state_text)):
         raise BillingError(REGION_SANCTIONED, _REGION_MESSAGE, ['state'])
     for field, text in texts:
-        if any(regex.search(text or '') for regex in _REGION_RE):
+        if any(regex.search(text or '') for regex in _REGION_RE) or \
+                (country == 'PS' and _PS_NAME_RE.search(text or '')):
             raise BillingError(REGION_SANCTIONED, _REGION_MESSAGE, [field])
 
 
@@ -184,33 +221,36 @@ AU_STATES = {
     'southaustralia': 'SA', 'tasmania': 'TAS', 'australiancapitalterritory': 'ACT',
     'northernterritory': 'NT',
 }
-_STATE_TABLES = {'US': US_STATES, 'CA': CA_PROVINCES, 'AU': AU_STATES}
+_STATE_TABLES = {'US': US_STATES, 'CA': CA_PROVINCES, 'AU': AU_STATES}  # AU: 3-letter, see resolve_state
 _STATE_CODES = {c: set(t.values()) for c, t in _STATE_TABLES.items()}
 
 
 def resolve_state(country, value):
-    """State / province -> short code, or '' when that is not possible.
+    """State / province -> the 2-letter code SENT to Oceanpayment, or '' when that is not possible.
 
-    US / CA / AU: a valid code (any case) or the full name of one of that country's states.
-    Any other country: only a value that already looks like a subdivision code (1-3 letters or
-    digits) is accepted (upper-cased); a free-text name cannot be mapped without a per-country
-    table and is refused rather than guessed."""
+    Oceanpayment requires exactly two ASCII letters for every country.
+    US / CA: a code valid for that country (any case) or its full name (also "Name (XX)").
+    Other countries: after extracting a parenthesised code ("Name (XX)") if there is one, the
+    value must be exactly two ASCII letters (upper-cased); anything else (1 or 3 characters,
+    digits, names) is refused rather than guessed.
+    AU is the one exception: its ISO 3166-2 codes (NSW, VIC, QLD ...) have three letters and are
+    kept as they are (NOT invented 2-letter forms). Whether Oceanpayment accepts them is an open
+    question for Oceanpayment; see the report / docs."""
     text = transliterate(value).strip()
     if not text:
         return ''
-    # the storefront's own "Ontario (ON)" form: the parenthesised code wins, the name is the
-    # fallback if that code is not valid for the country
     labelled = re.fullmatch(r'(.*?)\s*\(\s*([A-Za-z0-9]{1,3})\s*\)', text)
     if labelled:
-        by_code = resolve_state(country, labelled.group(2)) if country in _STATE_TABLES else \
-            labelled.group(2).upper()
-        return by_code or (resolve_state(country, labelled.group(1))
-                           if labelled.group(1) else '')
+        if country in _STATE_TABLES:
+            return resolve_state(country, labelled.group(2)) or (
+                resolve_state(country, labelled.group(1)) if labelled.group(1) else '')
+        text = labelled.group(2)          # the code in brackets is the value
+    elif '(' in text or ')' in text:
+        return ''
     table = _STATE_TABLES.get(country)
     if table is not None:
         code = text.upper().replace('.', '')
         if code in _STATE_CODES[country]:
             return code
         return table.get(re.sub(r'[^a-z]', '', text.lower()), '')
-    code = text.upper()
-    return code if re.fullmatch(r'[A-Z0-9]{1,3}', code) else ''
+    return text.upper() if re.fullmatch(r'[A-Za-z]{2}', text) else ''

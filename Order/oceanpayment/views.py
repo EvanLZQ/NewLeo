@@ -132,30 +132,104 @@ BACK_MAX_BYTES = 16 * 1024           # the real body is a few hundred bytes of f
 BACK_MAX_FIELDS = 100
 BACK_LOG_CHARS = 4096
 
-# Anything that could be a secret or card data: masked in the raw-body log (form and JSON shapes).
-_SENSITIVE = (r'signValue|sign_?value|secure_?code|securecode|password|passwd|pwd|token|secret|'
-              r'card_?number|card_?no|cardno|cvv|cvc|cvn|security_?code|expir\w*|pan|key|account|terminal')
-_SENSITIVE_RE = re.compile(
-    r'(?P<k>(?:^|[&?,{\s"\'])(?:%s)["\']?\s*[=:\uff1a]\s*)(?P<v>"(?:[^"\\]|\\.)*"|[^&,}\s"]*)'
-    % _SENSITIVE, re.I)
-# a card number: 13-19 plain digits, or groups of four (4-4-4-1..7) split by one space / dash.
-# (An order reference such as ELW-20261222-482719-AB12CD must stay readable in the log.)
-_LONG_DIGITS = re.compile(r'(?<![\d-])(?:\d{13,19}|\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,7})(?![\d])')
-# multipart/form-data shape:  name="signValue"<CRLF><CRLF>value
-_MULTIPART_RE = re.compile(
-    r'(?P<k>name="(?:%s)"[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n)(?P<v>[^\r\n]*)' % _SENSITIVE, re.I)
+# Diagnostic log of the browser-return body: ALLOWLIST only. The body is parsed first (percent
+# decoding, JSON escapes, multipart), then only the fields below are logged WITH their value;
+# every other field is logged by NAME only, value ``***``. Unparseable bodies log metadata only.
+_LOG_SAFE_FIELDS = frozenset((
+    'order_number', 'payment_id', 'payment_status', 'payment_details', 'order_currency',
+    'order_amount', 'payment_country', 'notice_type', 'response_type', 'methods',
+    'card_type', 'card_scheme', 'payment_authtype',
+))
+_SAFE_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_.\-\[\]]{0,63}')
+# 12+ digits, ignoring single spaces / dashes between them
+_DIGIT_RUN = re.compile(r'\d(?:[ \-]?\d){11,}')
+_ORDER_REF = re.compile(r'ELW-\d{8}-\d{6}(?:-[A-Z0-9]{6})?')
 
 
-def sanitize_raw_body(raw):
-    """Log-safe copy of a request body: signValue and every secret-like / card-like field value
-    is replaced by ``***``, and any run of 13-19 digits is masked. Lossy by design: used ONLY
-    for the audit log line, never for processing."""
-    text = raw.decode('utf-8', 'replace') if isinstance(raw, (bytes, bytearray)) else str(raw)
-    text = _MULTIPART_RE.sub(lambda m: m.group('k') + '***', text)
-    text = _SENSITIVE_RE.sub(lambda m: m.group('k') + '***', text)
-    text = _LONG_DIGITS.sub('***', text)
-    text = ''.join(c if (c.isprintable() or c in '\n\t') else '?' for c in text)
+def _mask_digits(value):
+    return _DIGIT_RUN.sub('***', value)
+
+
+def _safe_value(name, value):
+    value = ''.join(c if c.isprintable() else '?' for c in str(value))[:120]
+    if name == 'order_number' and _ORDER_REF.fullmatch(value):
+        return value                      # our own reference: 14 digits, but not a card number
+    return _mask_digits(value)
+
+
+def parse_any_fields(raw, content_type):
+    """(fields, outcome) for LOGGING only: parses form / JSON / multipart leniently (any field
+    names, not just the recognised ones). outcome is 'multipart' | 'json' | 'form' | 'unparsed'."""
+    ctype = (content_type or '').split(';')[0].strip().lower()
+    if not raw:
+        return {}, 'empty'
+
+    def as_multipart():
+        try:
+            from django.http.multipartparser import MultiPartParser
+            post, _files = MultiPartParser(
+                {'CONTENT_TYPE': content_type, 'CONTENT_LENGTH': len(raw)}, BytesIO(raw),
+                [], 'utf-8').parse()
+            return _flat(post)
+        except Exception:
+            return {}
+
+    def as_json():
+        try:
+            data = json.loads(raw.decode('utf-8-sig', 'replace'))
+        except ValueError:
+            return {}
+        return _flat(data) if isinstance(data, dict) else {}
+
+    def as_form():
+        if b'=' not in raw:
+            return {}
+        try:
+            pairs = parse_qsl(raw.decode('utf-8', 'replace'), keep_blank_values=True,
+                              max_num_fields=BACK_MAX_FIELDS)
+        except ValueError:
+            return {}
+        return _flat(dict(pairs))
+
+    order = []
+    if ctype == 'multipart/form-data':
+        order.append(('multipart', as_multipart))
+    order += [('json', as_json), ('form', as_form)] if 'json' in ctype \
+        else [('form', as_form), ('json', as_json)]
+    for outcome, parse in order:
+        fields = parse()
+        if fields:
+            return fields, outcome
+    return {}, 'unparsed'
+
+
+def sanitize_raw_body(raw, content_type=''):
+    """Log-safe summary of a request body (allowlist; see above). Never raises. Lossy by design:
+    used ONLY for the audit log line, never for processing."""
+    if isinstance(raw, str):
+        raw = raw.encode('utf-8', 'replace')
+    raw = bytes(raw or b'')
+    try:
+        fields, outcome = parse_any_fields(raw, content_type)
+    except Exception:
+        fields, outcome = {}, 'unparsed'
+    parts = []
+    for name, value in fields.items():
+        key = name.strip().lower()
+        if key in _LOG_SAFE_FIELDS and _SAFE_NAME.fullmatch(name.strip()):
+            parts.append('%s=%s' % (key, _safe_value(key, value)))
+        elif _SAFE_NAME.fullmatch(name) and not _DIGIT_RUN.search(name):
+            parts.append('%s=***' % name)
+        else:
+            parts.append('<field>=***')          # a name that is itself odd / data-like
+    text = '&'.join(parts) if parts else '(no fields)'
+    text = '[%s, %d bytes, %d fields] %s' % (outcome, len(raw), len(fields), text)
     return text[:BACK_LOG_CHARS] + ('...[cut]' if len(text) > BACK_LOG_CHARS else '')
+
+
+def _ctype_label(value):
+    base = (value or '').split(';')[0].strip().lower()[:40]
+    return base if re.fullmatch(r'[a-z0-9.+/\-]*', base) else '?'
 
 
 class _BodyTooLarge(Exception):
@@ -250,8 +324,9 @@ def back(request):
     except _BodyTooLarge:
         logger.warning('Oceanpayment back rejected: body larger than %d bytes', BACK_MAX_BYTES)
         return _plain('payload too large', 413)
-    logger.info('Oceanpayment back raw body (sanitised, %d bytes, content-type %r): %s',
-                len(raw), (request.META.get('CONTENT_TYPE') or '')[:60], sanitize_raw_body(raw))
+    logger.info('Oceanpayment back body (allowlisted fields only, content-type %r): %s',
+                _ctype_label(request.META.get('CONTENT_TYPE')),
+                sanitize_raw_body(raw, request.META.get('CONTENT_TYPE')))
     fields = parse_back_body(raw, request.META.get('CONTENT_TYPE'))
     try:
         attempt_id = service.handle_back(fields)
