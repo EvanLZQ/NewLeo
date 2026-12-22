@@ -30,7 +30,8 @@ group can starve the other. payment_results:
                       OCEANPAYMENT_ATTEMPT_TTL_HOURS (3), answers spaced at least
                       OCEANPAYMENT_NOT_FOUND_MIN_SPACING_MINUTES (30) apart. After two, the attempt
                       is released (CLOSED) ONLY when OCEANPAYMENT_AUTO_RELEASE_ENABLED=true (default
-                      false: staff are e-mailed once and release it by hand in the admin)
+                      false: staff are e-mailed once and the attempt stays protected; there is no manual
+                      release in the admin)
   6 / other           UNKNOWN-CODE: logged, nothing money-related changes (still protected)
   query failed        LOOKUP-FAILED: bad signature / network / XML -> change nothing, retry
 

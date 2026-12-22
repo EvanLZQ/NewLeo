@@ -459,7 +459,8 @@ PAYPAL_ATTEMPT_ESCALATE_HOURS = int(os.environ.get('PAYPAL_ATTEMPT_ESCALATE_HOUR
 #    path). OCEANPAYMENT_RESULT_URL: storefront result page (/payment/oceanpayment/result)
 #    that POST /api/order/oceanpayment/back redirects the browser to.
 #  * OCEANPAYMENT_ATTEMPT_TTL_HOURS: an unpaid attempt is only released (and only when
-#    OCEANPAYMENT_AUTO_RELEASE_ENABLED is on; default off = staff release by hand) by
+#    OCEANPAYMENT_AUTO_RELEASE_ENABLED is on; default off = the attempt just stays protected; there is
+#    deliberately NO manual / admin release) by
 #    `manage.py reconcile_oceanpayment` after this long AND two spaced signed "not found" answers.
 #  * OCEANPAYMENT_ENABLED is the NEW-PAYMENT switch only: with it off, notice / back / status /
 #    reconcile keep working for attempts already in flight while the credentials are configured.

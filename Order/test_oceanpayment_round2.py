@@ -3,7 +3,6 @@ query is mocked. Each test states the SAFE behaviour; a failing test = the risk 
 import datetime
 import threading
 import uuid
-from unittest import expectedFailure
 from decimal import Decimal
 from unittest import mock
 
@@ -92,22 +91,8 @@ class R2(OceanBase):
                         or not self.can_pay_again(data['order_id']), 'back on FAILED ignored')
 
     # ── Codex P1-2: immediate admin release ──────────────────────────────────
-    # POLICY DECISION for Edward (not changed): release is allowed at any age; these two document
-    # the risk. Marked expectedFailure so the suite stays green and flips loudly if policy changes.
-    @expectedFailure
-    def test_p1_2_manual_release_right_after_prepare(self):
-        data, a, _ = self.prepared()
-        released = service.manual_release(a.pk, 'staff')
-        self.assertFalse(released, 'attempt released seconds after its params were handed out')
-
-    @expectedFailure
-    def test_p1_2_after_release_a_second_payment_can_start_while_old_params_live(self):
-        """Documents the consequence: old params + new attempt = two payable forms."""
-        data, a, res = self.prepared()
-        old_params = res.data['params']
-        service.manual_release(a.pk, 'staff')
-        ok = self.can_pay_again(data['order_id'])
-        self.assertFalse(ok and old_params, 'two valid payment forms for one order')
+    # POLICY DECIDED (owner, 2026-12-21): there is no manual release at all. The two former
+    # expected failures are resolved by removing the capability; see test_oceanpayment_round4.
 
     # ── Codex P1-3: same-key retry skipping another REVIEW attempt ───────────
     def test_p1_3_same_key_replay_with_other_attempt_in_review(self):
@@ -302,26 +287,6 @@ class R2Concurrency(CheckoutMixin, TransactionTestCase):
         self.assertEqual((a.status_code, b.status_code), (200, 200))
         self.assertEqual(a.data['params']['order_number'], b.data['params']['order_number'])
         self.assertEqual(Attempt.objects.filter(order_id=data['order_id']).count(), 1)
-
-    def test_admin_release_racing_prepare_replay(self):
-        data = self.pending()
-        key = uuid.uuid4().hex
-        c = self._client()
-        first = c.post(API + 'embedded/prepare', {'order_id': data['order_id'],
-                                                  'idempotency_key': key}, format='json')
-        attempt = Attempt.objects.get(pk=first.data['attempt_id'])
-
-        def replay():
-            return self._client().post(API + 'embedded/prepare', {
-                'order_id': data['order_id'], 'idempotency_key': key}, format='json')
-
-        def release():
-            return service.manual_release(attempt.pk, 'staff')
-        rep, rel = self._race(replay, release)
-        state = Attempt.objects.get(pk=attempt.pk).state
-        # SAFE: params are never (re)issued for an attempt that ends up CLOSED
-        self.assertFalse(rep.status_code == 200 and state == Attempt.CLOSED,
-                         'replay=%s release=%s state=%s' % (rep.status_code, rel, state))
 
     def test_21_concurrent_unverified_notices_cap_at_20(self):
         data, attempt, helper = self._prep()

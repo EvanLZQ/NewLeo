@@ -270,17 +270,22 @@ class T01T04LaterClaims(R3Base):
         self.assertTrue(mail.outbox)
 
     def test_later_empty_amount_is_recorded_neutrally(self):
-        # whether an empty payment_amount is acceptable is an open question for Oceanpayment:
-        # record + low-priority e-mail, no flag, no change of any status
-        data, a = self.paid_with('P4C')
-        self.send_notice(a, payment_id='P4C', payment_amount='')
-        self.assertUntouched(data, a, 'P4C')
-        order = self.order(data['order_id'])
-        self.assertFalse(order.needs_review)
-        self.assertEqual(len(mail.outbox), 1)
-        self.assertIn('without charged amount', mail.outbox[0].subject)
-        self.assertTrue(OceanPaymentEvent.objects.filter(
-            attempt=a, source='notice', outcome='late_claim_flagged').exists())
+        # Oceanpayment (2026-12-21): payment_amount is not guaranteed; an empty / "null" /
+        # missing one on a later success claim is normal: no flag, no alert, nothing changes.
+        for n, value in enumerate(('', 'null', ' NULL ', None)):
+            mail.outbox = []
+            pid = 'P4C%d' % n
+            data, a = self.paid_with(pid)
+            over = {} if value is None else {'payment_amount': value}
+            f = self.fields(a, payment_id=pid, **over)
+            if value is None:
+                f.pop('payment_amount')
+            self.notice(f)
+            self.assertUntouched(data, a, pid)
+            self.assertFalse(self.order(data['order_id']).needs_review)
+            self.assertEqual(mail.outbox, [], value)
+            self.assertFalse(OceanPaymentEvent.objects.filter(
+                attempt=a, source='notice', outcome='late_claim_flagged').exists())
 
     def test_correct_redelivery_stays_silent_and_pays_once(self):
         data, a, _ = self.prepared()
@@ -325,15 +330,15 @@ class T10BillingCountry(R3Base):
     def test_valid_codes(self):
         for raw, want in (('US', 'US'), ('CA', 'CA'), ('GB', 'GB'), ('de', 'DE'),
                           ('  ca  ', 'CA'), ('Gb', 'GB')):
-            res = self.country(raw)
+            res = self.country(raw, state={'CA': 'ON', 'US': 'NY'}.get(want, 'S'))
             self.assertEqual(res.status_code, 200, (raw, res.content))
             self.assertEqual(res.data['params']['billing_country'], want)
             self.assertEqual(Attempt.objects.get(pk=res.data['attempt_id'])
                              .billing_snapshot['country'], want)
 
     def test_full_names_and_junk_are_rejected_not_truncated(self):
-        for raw in ('United States', 'Canada', 'USA', 'ZZ', 'XK', 'AA', 'QQ', '1A', 'U', '??',
-                    'United Kingdom', ' United States '):
+        # (names that are now MAPPED to a code are covered in test_oceanpayment_round4)
+        for raw in ('ZZ', 'AA', 'QQ', '1A', 'U', '??', 'Narnia', 'United Narnia'):
             res = self.country(raw)
             self.assertEqual(res.status_code, 400, raw)
             self.assertIn('country', res.data.get('fields', []), raw)
@@ -356,8 +361,14 @@ class T10BillingCountry(R3Base):
         self.assertNotIn('XK', ISO_3166_ALPHA2)
         order = self.order(self.pending()['order_id'])
         for code in sorted(ISO_3166_ALPHA2):
-            snap = service.resolve_billing(order, {'country': code, 'first_name': 'A',
-                                                   'last_name': 'B', 'state': 'S'}, '1.1.1.1')
+            state = {'US': 'NY', 'CA': 'ON', 'AU': 'NSW'}.get(code, 'S')
+            try:
+                snap = service.resolve_billing(order, {'country': code, 'first_name': 'A',
+                                                       'last_name': 'B', 'state': state},
+                                               '1.1.1.1')
+            except service.ServiceError as exc:     # sanctioned countries are refused
+                self.assertEqual(exc.code, 'billing_country_sanctioned', code)
+                continue
             self.assertEqual(snap['country'], code)
 
 
@@ -480,7 +491,8 @@ class T05ReplayIsTheValidityCheck(R3Base):
         self.assertEqual(res.data['state'], 'ready')
 
     def test_released_attempt_is_refused(self):
-        self.assertTrue(service.manual_release(self.attempt.pk, 'staff'))
+        Attempt.objects.filter(pk=self.attempt.pk).update(
+            state=Attempt.CLOSED, closed_at=timezone.now())
         self.assertRefused(self.replay(), 'attempt_closed')
 
     def test_review_attempt_is_refused(self):

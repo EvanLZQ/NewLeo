@@ -464,7 +464,7 @@ class PrepareTests(OceanBase):
             'zip': '10001', 'phone': '+1 212 555 0100'})
         self.assertEqual(res.status_code, 200, res.content)
         p = res.data['params']
-        self.assertEqual(p['billing_firstName'], 'Seán')
+        self.assertEqual(p['billing_firstName'], 'Sean')    # transliterated to ASCII
         self.assertEqual(p['billing_lastName'], 'O Brien  b')   # trimmed, each special char -> ' '
         for k in ('billing_lastName', 'billing_address'):
             self.assertFalse(set(p[k]) & set('<>\'"'), k)
@@ -689,8 +689,11 @@ class NoticeTests(OceanBase):
         self.assertTrue(order.needs_review)
         self.assertNotEqual(order.payment_status, 'PAID')
         data2, attempt2, _ = self.prepared()
+        # Oceanpayment (2026-12-21): order_amount is authoritative, payment_amount is not
+        # guaranteed => an empty / "null" / missing one is NOT a reason for review.
         self.send_notice(attempt2, payment_amount='')
-        self.assertTrue(self.order(data2['order_id']).needs_review)
+        o2 = self.order(data2['order_id'])
+        self.assertEqual((o2.payment_status, o2.needs_review), ('PAID', False))
 
     def test_preauth_and_unknown_auth_types_are_quarantined(self):
         for auth in ('1', '3', '9', ''):
@@ -1441,7 +1444,7 @@ class ReconcileTests(OceanBase):
         self.assertEqual(a.state, Attempt.READY)
         self.assertIsNotNone(payments.cancellation_block_reason(self.order(data['order_id'])))
         self.assertEqual(len(mail.outbox), 1)
-        self.assertIn('may be released', mail.outbox[0].subject)
+        self.assertIn('stays open', mail.outbox[0].subject)
 
     @override_settings(OCEANPAYMENT_AUTO_RELEASE_ENABLED=True)
     def test_auto_release_when_enabled_needs_two_spaced_post_ttl_reconcile_answers(self):
@@ -1510,36 +1513,6 @@ class ReconcileTests(OceanBase):
         with override_settings(OCEANPAYMENT_AUTO_RELEASE_ENABLED=True):
             self.run_cmd(self.answer(attempt), '--apply')
         self.assertEqual(self.reload(attempt).state, Attempt.PENDING)
-
-    def test_manual_release_is_staff_only_and_refuses_attempts_with_money_evidence(self):
-        data, attempt, _ = self.prepared()
-        self.assertTrue(service.manual_release(attempt.pk, 'staff'))
-        a = self.reload(attempt)
-        self.assertEqual(a.state, Attempt.CLOSED)
-        self.assertIn('released by staff', a.note)
-        self.assertIsNone(payments.cancellation_block_reason(self.order(data['order_id'])))
-        d2, a2, _ = self.prepared()
-        Attempt.objects.filter(pk=a2.pk).update(payment_id='PAY-Z')
-        self.assertFalse(service.manual_release(a2.pk, 'staff'))
-        d3, a3, _ = self.prepared()
-        Attempt.objects.filter(pk=a3.pk).update(state=Attempt.REVIEW)
-        self.assertFalse(service.manual_release(a3.pk, 'staff'))
-
-    def test_manual_release_refuses_pending_and_attempts_with_recorded_success_events(self):
-        # success notice + query outage: PENDING, success event recorded, NO payment_id on the attempt
-        data, attempt, _ = self.prepared()
-        self.server[attempt.merchant_ref] = client.QueryError('down')
-        self.send_notice(attempt)
-        a = self.reload(attempt)
-        self.assertEqual(a.state, Attempt.PENDING)
-        self.assertEqual(a.payment_id, '')
-        self.assertTrue(a.events.exists())
-        self.assertFalse(service.manual_release(attempt.pk, 'staff'))
-        self.assertEqual(self.reload(attempt).state, Attempt.PENDING)
-        # even if forced back to READY, the recorded event blocks the release
-        Attempt.objects.filter(pk=attempt.pk).update(state=Attempt.READY)
-        self.assertFalse(service.manual_release(attempt.pk, 'staff'))
-        self.assertEqual(self.reload(attempt).state, Attempt.READY)
 
     def test_success_with_refund_indicator_found_by_reconcile_goes_to_review(self):
         data, attempt, _ = self.prepared()

@@ -8,7 +8,11 @@ closed while it is false). notice / back / status keep working for attempts alre
 long as the credentials are configured (503 only when they are not), so turning checkout off
 never strands a payment a customer already made. ``capabilities`` always answers 200.
 """
+import json
 import logging
+import re
+from io import BytesIO
+from urllib.parse import parse_qsl
 
 from django.conf import settings
 from django.http import HttpResponse
@@ -124,15 +128,131 @@ def notice(request):
     return _plain(service.ACK)
 
 
+BACK_MAX_BYTES = 16 * 1024           # the real body is a few hundred bytes of fixed fields
+BACK_MAX_FIELDS = 100
+BACK_LOG_CHARS = 4096
+
+# Anything that could be a secret or card data: masked in the raw-body log (form and JSON shapes).
+_SENSITIVE = (r'signValue|sign_?value|secure_?code|securecode|password|passwd|pwd|token|secret|'
+              r'card_?number|card_?no|cardno|cvv|cvc|cvn|security_?code|expir\w*|pan|key|account|terminal')
+_SENSITIVE_RE = re.compile(
+    r'(?P<k>(?:^|[&?,{\s"\'])(?:%s)["\']?\s*[=:\uff1a]\s*)(?P<v>"(?:[^"\\]|\\.)*"|[^&,}\s"]*)'
+    % _SENSITIVE, re.I)
+# a card number: 13-19 plain digits, or groups of four (4-4-4-1..7) split by one space / dash.
+# (An order reference such as ELW-20261222-482719-AB12CD must stay readable in the log.)
+_LONG_DIGITS = re.compile(r'(?<![\d-])(?:\d{13,19}|\d{4}[ -]\d{4}[ -]\d{4}[ -]\d{1,7})(?![\d])')
+# multipart/form-data shape:  name="signValue"<CRLF><CRLF>value
+_MULTIPART_RE = re.compile(
+    r'(?P<k>name="(?:%s)"[^\r\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n)(?P<v>[^\r\n]*)' % _SENSITIVE, re.I)
+
+
+def sanitize_raw_body(raw):
+    """Log-safe copy of a request body: signValue and every secret-like / card-like field value
+    is replaced by ``***``, and any run of 13-19 digits is masked. Lossy by design: used ONLY
+    for the audit log line, never for processing."""
+    text = raw.decode('utf-8', 'replace') if isinstance(raw, (bytes, bytearray)) else str(raw)
+    text = _MULTIPART_RE.sub(lambda m: m.group('k') + '***', text)
+    text = _SENSITIVE_RE.sub(lambda m: m.group('k') + '***', text)
+    text = _LONG_DIGITS.sub('***', text)
+    text = ''.join(c if (c.isprintable() or c in '\n\t') else '?' for c in text)
+    return text[:BACK_LOG_CHARS] + ('...[cut]' if len(text) > BACK_LOG_CHARS else '')
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+def _read_bounded(request):
+    try:
+        declared = int(request.META.get('CONTENT_LENGTH') or 0)
+    except ValueError:
+        declared = 0
+    if declared > BACK_MAX_BYTES:
+        raise _BodyTooLarge()
+    raw = request.read(BACK_MAX_BYTES + 1)
+    if len(raw) > BACK_MAX_BYTES:
+        raise _BodyTooLarge()
+    return raw
+
+
+def _flat(mapping):
+    """{str: str} from a form / JSON mapping (scalars only, bounded)."""
+    out = {}
+    for key, value in list(mapping.items())[:BACK_MAX_FIELDS]:
+        if isinstance(value, (list, tuple)):
+            value = value[0] if value else ''
+        if value is None:
+            value = ''
+        if isinstance(value, (dict, list)):
+            continue
+        out[str(key)[:100]] = str(value)
+    return out
+
+
+def _recognised(fields):
+    return 'order_number' in fields or 'signValue' in fields or 'payment_status' in fields
+
+
+def parse_back_body(raw, content_type):
+    """Fields of the browser-return body. Oceanpayment sends a form POST but does not promise the
+    Content-Type, so: multipart is parsed as multipart; JSON content-type tries JSON first;
+    everything else (including a missing / odd type) tries form first, then JSON. A candidate
+    only counts when it contains one of the fixed result fields. Returns {} when nothing fits."""
+    ctype = (content_type or '').split(';')[0].strip().lower()
+    if ctype == 'multipart/form-data':
+        try:
+            from django.http.multipartparser import MultiPartParser
+            post, _files = MultiPartParser(
+                {'CONTENT_TYPE': content_type, 'CONTENT_LENGTH': len(raw)}, BytesIO(raw),
+                [], 'utf-8').parse()
+            fields = _flat(post)
+        except Exception:
+            fields = {}
+        if _recognised(fields):
+            return fields
+
+    def as_form():
+        try:
+            pairs = parse_qsl(raw.decode('utf-8', 'replace'), keep_blank_values=True,
+                              max_num_fields=BACK_MAX_FIELDS)
+        except ValueError:
+            return {}
+        return _flat(dict(pairs))
+
+    def as_json():
+        try:
+            data = json.loads(raw.decode('utf-8-sig', 'replace'))
+        except ValueError:
+            return {}
+        return _flat(data) if isinstance(data, dict) else {}
+
+    for parse in ((as_json, as_form) if 'json' in ctype else (as_form, as_json)):
+        fields = parse()
+        if _recognised(fields):
+            return fields
+    return {}
+
+
 @csrf_exempt
 @require_POST
 def back(request):
     """Browser return (``backUrl`` POST after 3-D Secure). Informational only: it verifies and
     records, never marks an order paid, and redirects (303) to the storefront result page, which
-    polls ``status``. The redirect target comes from settings, never from the request."""
+    polls ``status``. The redirect target comes from settings, never from the request.
+
+    Oceanpayment's sync return is a form POST but it does not promise the Content-Type, so the
+    body is read once (bounded: 413 above BACK_MAX_BYTES), logged in sanitised form BEFORE the
+    signature check, and parsed as form or JSON."""
     if not config.processing_ready():
         return _plain('disabled', 503)
-    fields = {k: v for k, v in request.POST.items()}
+    try:
+        raw = _read_bounded(request)
+    except _BodyTooLarge:
+        logger.warning('Oceanpayment back rejected: body larger than %d bytes', BACK_MAX_BYTES)
+        return _plain('payload too large', 413)
+    logger.info('Oceanpayment back raw body (sanitised, %d bytes, content-type %r): %s',
+                len(raw), (request.META.get('CONTENT_TYPE') or '')[:60], sanitize_raw_body(raw))
+    fields = parse_back_body(raw, request.META.get('CONTENT_TYPE'))
     try:
         attempt_id = service.handle_back(fields)
     except Exception:

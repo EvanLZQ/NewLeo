@@ -5,8 +5,9 @@ attempt row, the same order as begin/attach/settle/cancel in Order.views and Ord
 Money is never dropped: a verified success that cannot be settled cleanly is recorded as an
 OrderPayment, the order is parked ``needs_review`` and staff are e-mailed.
 
-Logging: attempt id / merchant reference / status codes only. Never the request body, the
-signature, the secure code, card or billing data.
+Logging: attempt id / merchant reference / status codes only. The only body that is logged is
+the browser-return (back) one, sanitised in views.py; never the signature, the secure code,
+card or billing data.
 """
 import hashlib
 import json
@@ -26,8 +27,7 @@ from Order import payments
 from Order.models import CompleteSet, OceanPaymentAttempt, OceanPaymentEvent, OrderInfo, OrderPayment
 from Order.service.order_service import normalize_country
 
-from . import config, signatures
-from .countries import ISO_3166_ALPHA2
+from . import billing as billing_rules, config, signatures
 
 logger = logging.getLogger(__name__)
 
@@ -106,36 +106,72 @@ def resolve_billing(order, billing, client_ip):
         return value if value else _clean(fallback, limit)
 
     name_given = _clean(billing.get('first_name'), 50) or _clean(billing.get('last_name'), 50)
-    snap = {
+    raw = {
         'first_name': (_clean(billing.get('first_name'), 50) if name_given else ship_first[:50]),
         'last_name': (_clean(billing.get('last_name'), 50) if name_given else ship_last[:50]),
         'email': pick('email', order.email, 255),
-        # Never truncated: "United States" must not become "UN". Whatever the client sent is
-        # normalised (trim, upper case) and then has to be a real ISO 3166-1 alpha-2 code.
-        # Only an EMPTY value falls back to the shipping country (unchanged behaviour).
-        'country': (_clean(billing.get('country'), 60) or ship_country).upper(),
+        'country': _clean(billing.get('country'), 60) or ship_country,
         'state': pick('state', addr.province_state if addr else '', 100),
         'city': pick('city', addr.city if addr else '', 500),
         'address': pick('address', addr.address if addr else '', 500),
         'zip': pick('zip', addr.post_code if addr else '', 50),
         'phone': pick('phone', addr.phone if addr else '', 50),
-        'ip': _clean(client_ip, 50),
     }
-    bad = []
-    if not snap['first_name']:
-        bad.append('first_name')
-    if not snap['last_name']:
-        bad.append('last_name')
+    try:
+        snap = _normalise_billing(raw)
+    except billing_rules.BillingError as exc:
+        raise ServiceError(400, exc.code, exc.message, fields=exc.fields)
+    snap['ip'] = _clean(client_ip, 50)
+    bad = [k for k in ('first_name', 'last_name') if not snap[k]]
     if not (1 <= len(snap['email']) <= 50):
         bad.append('email')
-    if snap['country'] not in ISO_3166_ALPHA2:
-        bad.append('country')
     if not snap['state']:
         bad.append('state')
     if bad:
         raise ServiceError(400, 'invalid_request',
                            'Please complete the billing details (%s).' % ', '.join(bad),
                            fields=bad)
+    return snap
+
+
+def _normalise_billing(raw):
+    """Oceanpayment's billing rules (billing.py): sanctioned countries / regions are refused,
+    accented Latin is transliterated, anything still non-ASCII is refused, country and state
+    become ISO short codes. Order matters: a sanctioned address gets the sanctions message even
+    if it is also written in a non-Latin script. Raises billing_rules.BillingError."""
+    country_text = billing_rules.transliterate(raw['country']).strip()
+    country = billing_rules.resolve_country(country_text) if country_text else ''
+    if not country:
+        raise billing_rules.BillingError(
+            billing_rules.COUNTRY_INVALID, 'Please choose a valid billing country.', ['country'])
+    ascii_text = {k: billing_rules.transliterate(raw[k]) for k in
+                  ('first_name', 'last_name', 'state', 'city', 'address', 'zip')}
+    billing_rules.check_sanctions(country, ascii_text['state'], [
+        ('state', ascii_text['state']), ('city', ascii_text['city']),
+        ('address', ascii_text['address'])])
+    problems = [k for k, v in ascii_text.items() if billing_rules.non_ascii(v)]
+    if billing_rules.non_ascii(raw['email']):
+        problems.append('email')
+    if raw['phone'] and billing_rules.non_ascii(billing_rules.transliterate(raw['phone'])):
+        problems.append('phone')
+    if problems:
+        raise billing_rules.BillingError(
+            billing_rules.UNSUPPORTED_CHARACTERS,
+            'Please use Latin letters (A-Z) only for your billing details; accented letters are '
+            'converted automatically, other alphabets are not supported (%s).'
+            % ', '.join(problems), problems)
+    state = ''
+    if ascii_text['state']:
+        state = billing_rules.resolve_state(country, ascii_text['state'])
+        if not state:
+            raise billing_rules.BillingError(
+                billing_rules.STATE_UNRESOLVED,
+                'Please choose your billing state / province from the list (a 2-letter code is '
+                'required).', ['state'])
+    snap = {k: _clean(ascii_text[k], limit) for k, limit in (
+        ('first_name', 50), ('last_name', 50), ('city', 500), ('address', 500), ('zip', 50))}
+    snap.update(email=raw['email'], phone=_clean(billing_rules.transliterate(raw['phone']), 50),
+                country=country, state=state)
     return snap
 
 
@@ -165,6 +201,9 @@ def build_params(attempt):
     """The signed form fields for ``Oceanpayment.checkout()``, rebuilt deterministically from
     the persisted attempt (same attempt -> byte-identical fields and signature). The secure code
     only goes into the hash; it is never part of the result."""
+    if attempt.currency != USD:      # hard USD lock: never sign / send another currency
+        raise ServiceError(409, 'currency_not_supported',
+                           'Card payments are only available in USD.')
     snap = attempt.billing_snapshot
     params = {
         'account': config.account(),
@@ -256,6 +295,9 @@ def prepare_attempt(owned_q, order_id, data, client_ip):
         if amount <= 0:
             raise ServiceError(409, 'order_not_payable', 'This order has nothing to pay.')
 
+        if payments.ORDER_CURRENCY != USD:       # hard USD lock (see is_usd)
+            raise ServiceError(409, 'currency_not_supported',
+                               'Card payments are only available in USD.')
         snapshot = resolve_billing(order, data.get('billing'), client_ip)
         snapshot['products'] = _products(order)
         merchant_ref = '%s-%s' % (order.order_number, secrets.token_hex(3).upper())
@@ -264,7 +306,7 @@ def prepare_attempt(owned_q, order_id, data, client_ip):
                 created = OceanPaymentAttempt.objects.create(
                     order=order, method=config.METHOD_CARD, terminal=config.terminal(),
                     merchant_ref=merchant_ref, state=OceanPaymentAttempt.INITIATING,
-                    expected_amount=amount, currency=payments.ORDER_CURRENCY,
+                    expected_amount=amount, currency=USD,
                     idempotency_key=key, billing_snapshot=snapshot)
         except IntegrityError:
             raise _in_progress(order)
@@ -487,6 +529,43 @@ def _money(value):
     return payments.parse_money(value) if isinstance(value, str) else None
 
 
+USD = 'USD'
+
+
+def is_usd(value):
+    """Hard USD lock. Oceanpayment's production terminal accepts 40+ currencies, so the ONLY
+    thing that keeps a non-USD payment out is us: exact ``USD`` after trimming (any case from the
+    wire, but never an empty value or another code)."""
+    return isinstance(value, str) and value.strip().upper() == USD
+
+
+def _non_usd_alert(attempt, fields, source):
+    """A verified message (notice / back / query) names a currency other than USD."""
+    logger.error('Oceanpayment %s for attempt %s names currency %s, not USD', source,
+                 attempt.id, str(fields.get('order_currency'))[:6])
+    _alert('Oceanpayment non-USD currency for %s' % attempt.merchant_ref,
+           'A signature-verified Oceanpayment %s for %s (order %s) names currency %s. This store '
+           'only sells in USD, so NOTHING was settled automatically: a success is parked for '
+           'review, and the payment must be checked / refunded in the Oceanpayment back office.'
+           % (source, attempt.merchant_ref, attempt.order_id,
+              str(fields.get('order_currency'))[:6]),
+           'non-usd-%s-%s-%s' % (attempt.pk, source, str(fields.get('order_currency'))[:6]))
+
+
+def _payment_amount(fields):
+    """(present, value) of ``payment_amount``. Oceanpayment (2026-12-21): the signed
+    ``order_amount`` is authoritative and ``payment_amount`` is NOT guaranteed (the status query
+    never returns it). Missing / empty / the literal "null" => not present, which is normal and
+    never suspicious. Present but unparsable => (True, None)."""
+    raw = fields.get('payment_amount')
+    if raw is None:
+        return False, None
+    text = str(raw).strip()
+    if text == '' or text.lower() in ('null', 'none'):
+        return False, None
+    return True, _money(text)
+
+
 def _mismatches(attempt, fields):
     """Reasons a signature-verified message does not describe OUR payment."""
     problems = []
@@ -494,9 +573,8 @@ def _mismatches(attempt, fields):
         problems.append('account differs')
     if fields.get('terminal') != attempt.terminal:
         problems.append('terminal differs')
-    if (fields.get('order_currency') or '').upper() != attempt.currency:
-        problems.append('currency %s is not %s' % (str(fields.get('order_currency'))[:6],
-                                                   attempt.currency))
+    if not is_usd(fields.get('order_currency')) or attempt.currency != USD:
+        problems.append('currency %s is not %s' % (str(fields.get('order_currency'))[:6], USD))
     amount = _money(fields.get('order_amount'))
     if amount is None or amount != attempt.expected_amount:
         problems.append('amount %s differs from the expected %s'
@@ -535,6 +613,8 @@ def process_transaction(fields, source, query=None):
         order = OrderInfo.objects.select_for_update().get(pk=attempt0.order_id)   # order FIRST
         attempt = OceanPaymentAttempt.objects.select_for_update().get(pk=attempt0.pk)
         problems = _mismatches(attempt, fields)
+        if not is_usd(fields.get('order_currency')):
+            _non_usd_alert(attempt, fields, source)
         later_outcome = ''
         if status == '1' and attempt.state == OceanPaymentAttempt.SUCCEEDED:
             # A signed success claim for an order that is ALREADY settled. It never settles
@@ -624,10 +704,9 @@ def _retry_hint(attempt_pk):
 
 def _later_claim_findings(attempt, fields, payment_id, problems=()):
     """A signed SUCCESS claim (notice or back) arrived for an attempt that is already settled
-    (SUCCEEDED). Returns [(code, text, hard)]: ``hard`` findings flag the order for staff, a soft
-    one (the charged amount is simply missing) is only recorded and e-mailed at low priority,
-    because whether an empty ``payment_amount`` is acceptable is still an open question for
-    Oceanpayment and must not be decided here."""
+    (SUCCEEDED). Returns [(code, text, hard)]: ``hard`` findings flag the order for staff. A
+    missing / empty / "null" ``payment_amount`` is NOT a finding (Oceanpayment: order_amount is
+    authoritative, payment_amount is not guaranteed); a PRESENT one that differs is."""
     findings = []
     if payment_id and attempt.payment_id and payment_id != attempt.payment_id:
         findings.append(('payment_mismatch',
@@ -637,17 +716,12 @@ def _later_claim_findings(attempt, fields, payment_id, problems=()):
         findings.append(('payment_mismatch',
                          'a later signed success does not match our record (%s)'
                          % '; '.join(problems)[:200], True))
-    raw = str(fields.get('payment_amount', '')).strip()
-    if not raw:
-        findings.append(('amount_unverified',
-                         'a later signed success carries no charged amount (payment_amount '
-                         'empty)', False))
-    else:
-        paid = _money(raw)
-        if paid is None or paid != attempt.expected_amount:
-            findings.append(('payment_mismatch',
-                             'a later signed success reports a charged amount of %s, the order '
-                             'was settled for %s' % (raw[:12], attempt.expected_amount), True))
+    present, paid = _payment_amount(fields)
+    if present and (paid is None or paid != attempt.expected_amount):
+        findings.append(('payment_mismatch',
+                         'a later signed success reports a charged amount of %s, the order '
+                         'was settled for %s' % (str(fields.get('payment_amount'))[:12],
+                                                 attempt.expected_amount), True))
     return findings
 
 
@@ -657,7 +731,6 @@ def _flag_later_claim(order, attempt, findings, source, payment_id, fields):
     digest = hashlib.sha256('|'.join([source, payment_id, str(fields.get('payment_amount', '')),
                                       str(fields.get('order_amount', ''))]).encode()).hexdigest()[:16]
     hard = [(c, t) for c, t, is_hard in findings if is_hard]
-    soft = [(c, t) for c, t, is_hard in findings if not is_hard]
     logger.error('Oceanpayment later %s success claim for settled attempt %s: %s', source,
                  attempt.id, '; '.join(c for c, _, _ in findings))
     if hard:
@@ -674,14 +747,6 @@ def _flag_later_claim(order, attempt, findings, source, payment_id, fields):
                'Check the Oceanpayment back office (a second charge, or a wrong amount).'
                % (order.pk, attempt.merchant_ref, source, '; '.join(t for _, t in hard)),
                'later-claim-%s-%s' % (attempt.pk, digest))
-    elif soft:
-        _alert('Oceanpayment: later success claim without charged amount (%s)'
-               % attempt.merchant_ref,
-               'Order %s (attempt %s) is already PAID. A later signed %s carries no charged '
-               'amount. Recorded only: the order was NOT flagged and nothing changed. Open '
-               'question for Oceanpayment: is an empty payment_amount normal?'
-               % (order.pk, attempt.merchant_ref, source),
-               'later-claim-%s-%s' % (attempt.pk, digest), critical=False)
 
 
 def _finalize_after_commit(order_pk):
@@ -811,18 +876,26 @@ def _apply_pending(attempt, payment_id, auth_type, fields):
 
 
 def _notice_amount_reasons(attempt, payment_id):
-    """A success NOTICE also carries ``payment_amount`` (the amount actually charged; the query
-    answer does not). If a stored verified notice for this payment reports a charged amount that
-    differs from the order amount (or none), the settlement goes to staff."""
+    """A success NOTICE may also carry ``payment_amount``. ``order_amount`` is authoritative
+    (Oceanpayment, 2026-12-21: they never change the customer's order amount), so a notice that
+    carries NO payment_amount (empty / "null" / absent: normal, the status query never has one)
+    is fine. A PRESENT payment_amount that differs from the signed order_amount or from the
+    amount we expected is a real inconsistency and sends the settlement to staff."""
     reasons = []
     events = OceanPaymentEvent.objects.filter(
         attempt=attempt, source='notice', verified=True, payment_status='1')
     if payment_id:            # a notice naming ANOTHER payment is judged by _payment_id_reasons
         events = events.filter(Q(payment_id='') | Q(payment_id=payment_id))
     for event in events.iterator():          # every stored event counts: no row cap
-        paid = _money(event.payload.get('payment_amount'))
+        present, paid = _payment_amount(event.payload)
+        if not present:
+            continue
         ordered = _money(event.payload.get('order_amount'))
-        if paid is None or paid != ordered:
+        if paid is None or paid != ordered or paid != attempt.expected_amount:
+            logger.warning('Oceanpayment notice for attempt %s: payment_amount %s differs from '
+                           'order_amount %s / expected %s', attempt.id,
+                           str(event.payload.get('payment_amount'))[:12],
+                           str(event.payload.get('order_amount'))[:12], attempt.expected_amount)
             reasons.append(('payment_mismatch',
                             'payment_amount %s differs from order_amount %s'
                             % (str(event.payload.get('payment_amount'))[:12],
@@ -1022,6 +1095,8 @@ def apply_query_result(attempt_id, fields, source='reconcile'):
             return _count_not_found(attempt, order, source, now)
         _touch(attempt.pk, not_found_count=0)
         problems = _mismatches(attempt, fields)
+        if not is_usd(fields.get('order_currency')):
+            _non_usd_alert(attempt, fields, source)
 
         if result == '1' and attempt.state == OceanPaymentAttempt.REVIEW \
                 and attempt.note.startswith(LATE_CLAIM_MANUAL_PREFIX):
@@ -1084,8 +1159,8 @@ def _count_not_found(attempt, order, source, now):
     payment id, no stored notice / back / query event, no payment on the order), is older than
     the TTL, and is at least OCEANPAYMENT_NOT_FOUND_MIN_SPACING_MINUTES after the previous
     counted answer. After two such answers the attempt is released (CLOSED) only when
-    OCEANPAYMENT_AUTO_RELEASE_ENABLED is on (default off); otherwise staff are told once that it
-    is eligible for a manual release."""
+    OCEANPAYMENT_AUTO_RELEASE_ENABLED is on (default off); otherwise staff are told once and the
+    attempt simply stays protected (there is no manual release)."""
     attempt.refresh_from_db()
     if source != 'reconcile':
         return 'not_found'
@@ -1108,32 +1183,15 @@ def _count_not_found(attempt, order, source, now):
         _set_state(attempt, OceanPaymentAttempt.CLOSED,
                    note='no transaction at Oceanpayment after TTL (2 spaced signed not-found answers)')
         return 'closed'
-    _alert('Oceanpayment attempt %s may be released' % attempt.merchant_ref,
+    _alert('Oceanpayment attempt %s stays open (no transaction found)' % attempt.merchant_ref,
            'Attempt %s (order %s) is older than the TTL and Oceanpayment answered "not found" '
-           'twice, at least %s apart. Automatic release is OFF: if the Oceanpayment back office '
-           'also shows no transaction, release it in the admin (action "Release unpaid card '
-           'attempts").' % (attempt.merchant_ref, order.pk, spacing),
+           'twice, at least %s apart. Automatic release is OFF and there is deliberately no '
+           'manual release (duplicate-payment policy): the attempt stays protected. Check the '
+           'Oceanpayment back office; it is only closed by the reconcile rules once '
+           'OCEANPAYMENT_AUTO_RELEASE_ENABLED is on.'
+           % (attempt.merchant_ref, order.pk, spacing),
            'release-eligible-%s' % attempt.pk, critical=False)
     return 'release_eligible_manual'
-
-
-def manual_release(attempt_id, who=''):
-    """Staff decision (admin action): release an unpaid, evidence-free attempt after checking the
-    Oceanpayment back office. Only INITIATING / READY attempts with no payment id, no recorded event and no payment on the
-    order; PENDING / UNKNOWN / REVIEW / settled attempts are refused. Returns True when the attempt was released (CLOSED)."""
-    with transaction.atomic():
-        attempt0 = OceanPaymentAttempt.objects.get(pk=attempt_id)
-        order = OrderInfo.objects.select_for_update().get(pk=attempt0.order_id)
-        attempt = OceanPaymentAttempt.objects.select_for_update().get(pk=attempt_id)
-        if attempt.state not in (OceanPaymentAttempt.INITIATING, OceanPaymentAttempt.READY):
-            return False        # PENDING / UNKNOWN / REVIEW need the financial-review workflow
-        if (attempt.payment_id or payments.has_payment_evidence(order)
-                or attempt.events.exists()):
-            return False
-        _set_state(attempt, OceanPaymentAttempt.CLOSED,
-                   note=('released by staff %s' % who)[:200])
-        logger.warning('Oceanpayment attempt %s released by staff', attempt.id)
-        return True
 
 
 # ── back (browser return) ─────────────────────────────────────────────────────
@@ -1153,6 +1211,8 @@ def handle_back(fields, query=None):
         return None
     if _mismatches(attempt, fields):
         logger.error('Oceanpayment back for attempt %s does not match our record', attempt.id)
+        if not is_usd(fields.get('order_currency')):
+            _non_usd_alert(attempt, fields, 'back')
         return None
     if str(fields.get('payment_status', '')).strip() == '1':
         # Lock first (order, then attempt: the process_transaction order), THEN decide from the
