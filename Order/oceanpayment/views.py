@@ -102,6 +102,28 @@ def status(request, attempt_id):
     return response
 
 
+@api_view(['GET'])
+@authentication_classes([SessionAuthentication])
+@permission_classes([AllowAny])
+@throttle_classes([GuardedOceanAttemptThrottle])
+@guard_expected_account
+def resume(request, attempt_id):
+    """Read-only: the attempt status plus, only when a new card attempt on the SAME unpaid order is
+    allowed (``retry_allowed``), a snapshot of that order for the checkout to resume. Same
+    ownership check as ``status``; never settles, releases or cancels anything."""
+    if not config.processing_ready():
+        return Response(DISABLED_BODY, status=http.HTTP_503_SERVICE_UNAVAILABLE)
+    attempt = OceanPaymentAttempt.objects.select_related(
+        'order', 'order__address', 'order__coupon_used').filter(pk=attempt_id).first()
+    if attempt is None or not OrderInfo.objects.filter(
+            owned_orders_q(request), pk=attempt.order_id).exists():
+        return Response({'code': 'attempt_not_found', 'error': 'Not found'},
+                        status=http.HTTP_404_NOT_FOUND)
+    response = Response(service.resume_body(attempt))
+    response['Cache-Control'] = 'no-store'
+    return response
+
+
 @csrf_exempt
 @require_POST
 def notice(request):

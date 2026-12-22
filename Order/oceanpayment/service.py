@@ -25,7 +25,7 @@ from django.utils import timezone
 
 from Order import payments
 from Order.models import CompleteSet, OceanPaymentAttempt, OceanPaymentEvent, OrderInfo, OrderPayment
-from Order.service.order_service import normalize_country
+from Order.service.order_service import bogo_free_item_ids, normalize_country
 
 from . import billing as billing_rules, config, signatures
 
@@ -1301,3 +1301,50 @@ def status_body(attempt):
         'order_id': order.pk,
         'order_number': order.order_number if outcome == 'paid' else None,
     }
+
+
+
+def resume_body(attempt):
+    """``status_body`` plus, ONLY when ``retry_allowed`` is true, a read-only snapshot of the same
+    unpaid order so a customer who came back from a failed 3-D Secure page can pay it again.
+
+    Nothing here is written, released or cancelled, and no secret / card data is included. The
+    caller has already proven ownership of the order. The snapshot mirrors the totals that
+    create_pending returned for this very order (the stored ones, never recomputed), so the
+    checkout shows the server's numbers."""
+    body = status_body(attempt)
+    if not body['retry_allowed']:
+        return body
+    order = attempt.order
+    sets = list(CompleteSet.objects.select_related('frame__product')
+                .prefetch_related('frame__productPromotion').filter(order=order).order_by('pk'))
+    if order.coupon_used_id:
+        applied, bogo = 'coupon', Decimal('0')
+    elif order.discount and order.discount > 0:
+        applied, bogo = 'bogo', order.discount
+    else:
+        applied, bogo = None, Decimal('0')
+    addr = order.address
+    guest = order.customer_id is None
+    body['resume'] = {
+        'order_id': order.pk,
+        'order_number': order.order_number,
+        'sub_total': str(order.sub_total),
+        'shipping_cost': str(order.shipping_cost),
+        'customs_fee': str(order.customs_fee),
+        'total_amount': str(order.total_amount),
+        'coupon_code': order.coupon_used.code if order.coupon_used_id else None,
+        'discount_amount': str(order.discount or Decimal('0')),
+        'bogo_discount': str(bogo),
+        'bogo_free_item_ids': bogo_free_item_ids(sets) if applied == 'bogo' else [],
+        'applied_discount': applied,
+        'complete_set_ids': sorted(cs.pk for cs in sets),
+        'shipping_method': order.shipping_company,
+        'email': order.email if guest else '',
+        'address': None if addr is None else {
+            'full_name': addr.full_name, 'phone': addr.phone, 'address': addr.address,
+            'city': addr.city, 'province_state': addr.province_state,
+            'country': addr.country, 'post_code': addr.post_code,
+        },
+    }
+    return body

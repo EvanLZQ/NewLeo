@@ -38,6 +38,7 @@ urlpatterns = [
     path('oceanpayment/notice', ocean_views.notice, name='oceanpayment_notice'),
     path('oceanpayment/back', ocean_views.back, name='oceanpayment_back'),
     path('oceanpayment/status/<uuid:attempt_id>', ocean_views.status, name='oceanpayment_status'),
+    path('oceanpayment/resume/<uuid:attempt_id>', ocean_views.resume, name='oceanpayment_resume'),
     path('guest_lookup', views.guestOrderLookup, name='guest_order_lookup'),
     path('track', views.trackOrder, name='track_order'),
 ]
