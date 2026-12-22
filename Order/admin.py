@@ -271,3 +271,36 @@ class OrderPaymentAdmin(admin.ModelAdmin):
 
 admin.site.register(OrderImage)
 admin.site.register(OrderUpdates)
+
+
+class _ReadOnlyAdmin(admin.ModelAdmin):
+    """Audit data written only by Order/oceanpayment: view, never add / edit / delete."""
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(OceanPaymentAttempt)
+class OceanPaymentAttemptAdmin(_ReadOnlyAdmin):
+    list_display = ('merchant_ref', 'order', 'state', 'method', 'expected_amount', 'currency',
+                    'payment_id', 'created_at', 'closed_at')
+    list_filter = ('state', 'method')
+    search_fields = ('merchant_ref', 'payment_id', 'order__order_number')
+    # the billing snapshot holds customer PII: kept out of the admin
+    exclude = ('billing_snapshot',)
+    # No "release" action on purpose (duplicate-payment policy, 2026-12-21): a pending card
+    # attempt is only ever closed by the timeout / reconcile_oceanpayment rules, never by hand.
+
+
+@admin.register(OceanPaymentEvent)
+class OceanPaymentEventAdmin(_ReadOnlyAdmin):
+    list_display = ('id', 'source', 'notice_type', 'verified', 'payment_status', 'payment_id',
+                    'outcome', 'created_at')
+    list_filter = ('source', 'verified', 'notice_type')
+    search_fields = ('payment_id', 'attempt__merchant_ref')

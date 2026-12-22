@@ -443,7 +443,7 @@ def cancellation_block_reason(order):
     A fail-closed LOCAL policy: no PayPal request is made and PayPal's own
     status (CREATED / SAVED / ...) is never trusted to authorise a release,
     because the buyer can approve in another window at any moment. Codes:
-    PAID, REVIEW, PAYMENT_RECORDED, ATTACHED, ATTEMPT_STARTED, LEGACY.
+    PAID, REVIEW, PAYMENT_RECORDED, ATTACHED, ATTEMPT_STARTED, OCEAN_ATTEMPT, LEGACY.
     """
     if order.payment_status != 'UNPAID':
         return 'PAID'
@@ -457,11 +457,23 @@ def cancellation_block_reason(order):
         return 'ATTACHED'
     if order.paypal_attempt_id or order.paypal_attempt_started_at:
         return 'ATTEMPT_STARTED'
+    if live_ocean_attempt_exists(order):
+        # A card payment may be in progress at Oceanpayment (abandoned ones are released
+        # only by reconcile_oceanpayment, after a TTL and two signed "not found" answers).
+        return 'OCEAN_ATTEMPT'
     if order.paypal_checkout_version != CHECKOUT_VERSION:
         # Created before / outside the attempt protocol: we cannot prove that
         # no PayPal order exists, so it is protected (rollout compatibility).
         return 'LEGACY'
     return None
+
+
+def live_ocean_attempt_exists(order):
+    """True when the order has an Oceanpayment card attempt in a live state (Order.models.
+    OceanPaymentAttempt.LIVE_STATES). Local state only; never contacts Oceanpayment."""
+    from .models import OceanPaymentAttempt
+    return OceanPaymentAttempt.objects.filter(
+        order=order, state__in=OceanPaymentAttempt.LIVE_STATES).exists()
 
 
 def payment_in_flight(order):
@@ -492,6 +504,8 @@ def attempt_state(order):
         return 'cancelled'
     if order.needs_review:
         return 'unresolved'
+    if live_ocean_attempt_exists(order):
+        return 'unresolved'     # a card payment may exist: not retryable, not cancellable
     if order.paypal_order_id:
         return 'attached'
     if order.paypal_attempt_id:
@@ -501,11 +515,13 @@ def attempt_state(order):
     return 'none'
 
 
-def payable_state_problem(order, check_quote=True):
+def payable_state_problem(order, check_quote=True, allow_ocean_attempt=False):
     """None when ``order`` may open / continue a PayPal attempt, else
     (http_status, code, message[, extra_body_dict]). Called with the order row locked.
     ``check_quote=False`` stops after the cheap status checks (no re-pricing,
-    no coupon rules)."""
+    no coupon rules). A live Oceanpayment card attempt makes the order not payable
+    (409 order_not_payable, payment_state 'unresolved'), except for the Oceanpayment
+    prepare step itself (``allow_ocean_attempt=True``: it resumes its own attempt)."""
     from General import coupon_rules
     if (order.payment_status != 'UNPAID' or order.order_status == 'CANCELED'
             or order.needs_review or OrderPayment.objects.filter(order=order).exists()):
@@ -514,6 +530,11 @@ def payable_state_problem(order, check_quote=True):
         return (409, 'order_not_payable',
                 'This checkout is no longer active. Please go back and start again.',
                 {'payment_state': attempt_state(order)})
+    if not allow_ocean_attempt and live_ocean_attempt_exists(order):
+        return (409, 'order_not_payable',
+                'A card payment for this checkout is still open or being checked. '
+                'Please do not pay again.',
+                {'payment_state': 'unresolved'})
     if not order.total_amount or Decimal(str(order.total_amount)) <= 0:
         return 409, 'order_not_payable', 'This order has nothing to pay.'
     if not check_quote:
@@ -589,21 +610,22 @@ def settlement_problems(order):
     return problems
 
 
-def _alert_staff(order, paypal_order_id, problems, source):
+def _alert_staff(order, paypal_order_id, problems, source, provider='PayPal'):
     logger.error(
-        'PAYMENT NEEDS REVIEW: order %s (id %s) PayPal order %s via %s: %s',
-        order.order_number, order.pk, paypal_order_id, source, '; '.join(problems))
+        'PAYMENT NEEDS REVIEW: order %s (id %s) %s order %s via %s: %s',
+        order.order_number, order.pk, provider, paypal_order_id, source, '; '.join(problems))
     order_number, order_pk = order.order_number, order.pk
 
     def send():
         try:
             from django.core.mail import mail_admins
             mail_admins(
-                'ELW: captured PayPal payment needs review (%s)' % order_number,
-                'Order %s (id %s) has a captured PayPal payment (PayPal order %s) but '
-                'cannot be marked paid: %s.\n\nShip it by hand or refund in PayPal, '
+                'ELW: captured %s payment needs review (%s)' % (provider, order_number),
+                'Order %s (id %s) has a captured %s payment (%s order %s) but '
+                'cannot be marked paid: %s.\n\nShip it by hand or refund in %s, '
                 'then clear the "needs review" flag in the admin.'
-                % (order_number, order_pk, paypal_order_id, '; '.join(problems)),
+                % (order_number, order_pk, provider, provider, paypal_order_id,
+                   '; '.join(problems), provider),
                 fail_silently=True)
         except Exception:  # alerting must never break settlement
             logger.exception('Could not email admins about order %s', order_number)
@@ -981,53 +1003,81 @@ def settle_order_payment(order_filter, paypal_order_id, *, payment_response=None
                             'paid with PayPal order %s, not the attached %s'
                             % (paypal_order_id, attached)))
 
-        if duplicate:
+        outcome = apply_settlement(
+            order, payment, evidence, reasons, duplicate=duplicate, payment_type='paypal',
+            provider='PayPal', provider_ref=paypal_order_id, source=source,
+            paypal_order_id=paypal_order_id)
+        if outcome == 'duplicate':
             note = '; '.join('[%s] %s' % r for r in reasons)
-            _mark_review(order, payment, evidence, reasons, append=True)
-            _alert_staff(order, paypal_order_id, [t for _, t in reasons], source)
-            order.refresh_from_db()
             return _result('duplicate', 202, _review_body(
                 order, note, duplicate_payment=True), order)
-
-        problems = settlement_problems(order)
-        reasons.extend(('order_integrity', text) for text in problems)
-        if not reasons:
-            # The one place a coupon use is counted: this order is about to be
-            # PAID. If the code's limit was taken by another paid order in the
-            # meantime, the payment still stands but staff must look at it.
-            coupon_problem = coupon_rules.claim_for_paid_order(order)
-            if coupon_problem:
-                reasons.append(('coupon_exhausted', coupon_problem))
-        if reasons:
-            _mark_review(order, payment, evidence, reasons, paypal_order_id=paypal_order_id)
-            order.refresh_from_db()
-            _alert_staff(order, paypal_order_id, [t for _, t in reasons], source)
+        if outcome == 'review':
             return _result('review', 202, _review_body(order, order.review_note), order)
-
-        # Freeze the ship-to address before the saved row can be edited. A v2
-        # order already carries an unowned snapshot (returned as-is); a legacy
-        # one still points at the saved row and is copied here.
-        frozen_address = order_views._detach_paid_order_address(order.address)
-        OrderInfo.objects.filter(pk=order.pk).update(
-            payment_status='PAID',
-            payment_type='paypal',
-            address=frozen_address,
-            paypal_order_id=paypal_order_id,
-            needs_review=False,
-        )
-        order.refresh_from_db()
         return _result('paid', 200,
                        {'success': True, 'order_number': order.order_number}, order)
 
 
-def _mark_review(order, payment, evidence, reasons, append=False, paypal_order_id=None):
+def apply_settlement(order, payment, evidence, reasons, *, duplicate, payment_type, provider,
+                     provider_ref, source, paypal_order_id=None):
+    """Gateway-neutral decision for a payment that is ALREADY recorded (``payment`` row exists,
+    money is real) against the locked ``order``. ``reasons`` is a list of (code, text) already
+    found by the caller (amount / currency / terminal mismatch, ...). Returns the outcome:
+
+    * 'duplicate': the order already had a payment -> flagged for review, NOT re-paid;
+    * 'review'   : a reason, an integrity problem (settlement_problems) or an exhausted coupon
+                   -> order parked as needs_review, staff alerted;
+    * 'paid'     : exactly what was expected and the order is still shippable -> PAID
+                   (coupon use counted, ship-to address frozen).
+    ``order`` is refreshed from the database before returning. Call inside the transaction
+    that holds the OrderInfo row lock; finalize_paid_order() runs after commit, by the caller.
+    Used by the PayPal settlement and by Order.oceanpayment.service.
+    """
+    from . import views as order_views  # _detach_paid_order_address (circular import)
+    reasons = list(reasons)
+    if duplicate:
+        _mark_review(order, payment, evidence, reasons, append=True, payment_type=payment_type)
+        _alert_staff(order, provider_ref, [t for _, t in reasons], source, provider=provider)
+        order.refresh_from_db()
+        return 'duplicate'
+
+    problems = settlement_problems(order)
+    reasons.extend(('order_integrity', text) for text in problems)
+    if not reasons:
+        # The one place a coupon use is counted: this order is about to be
+        # PAID. If the code's limit was taken by another paid order in the
+        # meantime, the payment still stands but staff must look at it.
+        coupon_problem = coupon_rules.claim_for_paid_order(order)
+        if coupon_problem:
+            reasons.append(('coupon_exhausted', coupon_problem))
+    if reasons:
+        _mark_review(order, payment, evidence, reasons, paypal_order_id=paypal_order_id,
+                     payment_type=payment_type)
+        order.refresh_from_db()
+        _alert_staff(order, provider_ref, [t for _, t in reasons], source, provider=provider)
+        return 'review'
+
+    # Freeze the ship-to address before the saved row can be edited. A v2
+    # order already carries an unowned snapshot (returned as-is); a legacy
+    # one still points at the saved row and is copied here.
+    frozen_address = order_views._detach_paid_order_address(order.address)
+    updates = dict(payment_status='PAID', payment_type=payment_type,
+                   address=frozen_address, needs_review=False)
+    if paypal_order_id:
+        updates['paypal_order_id'] = paypal_order_id
+    OrderInfo.objects.filter(pk=order.pk).update(**updates)
+    order.refresh_from_db()
+    return 'paid'
+
+
+def _mark_review(order, payment, evidence, reasons, append=False, paypal_order_id=None,
+                 payment_type='paypal'):
     """Park the order for staff and put the structured reasons on the payment."""
     note = '; '.join('[%s] %s' % r for r in reasons)
     if append and order.review_note:
         note = (order.review_note + ' | ' + note)
     updates = dict(needs_review=True, review_note=note[:1000])
     if not append:
-        updates.update(payment_status='PROCESSING', payment_type='paypal')
+        updates.update(payment_status='PROCESSING', payment_type=payment_type)
         if paypal_order_id and not order.paypal_order_id:
             updates['paypal_order_id'] = paypal_order_id
     OrderInfo.objects.filter(pk=order.pk).update(**updates)

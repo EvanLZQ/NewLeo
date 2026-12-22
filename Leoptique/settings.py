@@ -363,6 +363,9 @@ THROTTLE_RATES = {
     # begin / attach / status of a PayPal attempt (attach and status call PayPal).
     # Generous: a customer who is paying must never be locked out by these.
     'paypal_attempt': _rate('paypal_attempt', '120/hour'),
+    # Oceanpayment prepare / status (customer-facing; the notice and back endpoints are
+    # Oceanpayment's own callbacks and are deliberately not throttled).
+    'ocean_attempt': _rate('ocean_attempt', '120/hour'),
 }
 
 REST_FRAMEWORK = {
@@ -439,6 +442,58 @@ PAYPAL_REQUIRE_ATTEMPT_PROTOCOL = os.environ.get(
     'PAYPAL_REQUIRE_ATTEMPT_PROTOCOL', '').strip().lower() in ('1', 'true', 'yes')
 PAYPAL_ATTEMPT_ALERT_MINUTES = int(os.environ.get('PAYPAL_ATTEMPT_ALERT_MINUTES', '30'))
 PAYPAL_ATTEMPT_ESCALATE_HOURS = int(os.environ.get('PAYPAL_ATTEMPT_ESCALATE_HOURS', '24'))
+
+# ── Oceanpayment (embedded credit card, Order/oceanpayment/) ────────────────────
+# Everything is env-driven, with NO defaults for credentials. OCEANPAYMENT_ENABLED defaults to
+# False: while off, the Oceanpayment endpoints fail closed (503 / disabled) and PayPal and the
+# rest of checkout behave exactly as before. With the flag on, Order/checks.py refuses to
+# start the server (system check) when a required setting is missing or invalid.
+#  * OCEANPAYMENT_ENV: 'sandbox' (test-secure / test-query hosts) or 'production'.
+#  * OCEANPAYMENT_ACCOUNT / _TERMINAL_CARD / _SECURE_CODE_CARD: merchant credentials of the
+#    credit-card terminal. The secure code NEVER leaves the server (not in API responses, logs
+#    or the database). OCEANPAYMENT_PUBLIC_KEY is the browser-side `key` field of the embedded
+#    SDK (public by design, issued by Oceanpayment next to the secure code).
+#  * OCEANPAYMENT_NOTICE_URL: public https URL of POST /api/order/oceanpayment/notice
+#    (port 443/80, not behind a caching CDN). OCEANPAYMENT_BACK_URL: the EXACT storefront page
+#    URL that hosts the card form (Oceanpayment only fires the SDK callback for that origin and
+#    path). OCEANPAYMENT_RESULT_URL: storefront result page (/payment/oceanpayment/result)
+#    that POST /api/order/oceanpayment/back redirects the browser to.
+#  * OCEANPAYMENT_ATTEMPT_TTL_HOURS: an unpaid attempt is only released (and only when
+#    OCEANPAYMENT_AUTO_RELEASE_ENABLED is on; default off = the attempt just stays protected; there is
+#    deliberately NO manual / admin release) by
+#    `manage.py reconcile_oceanpayment` after this long AND two spaced signed "not found" answers.
+#  * OCEANPAYMENT_ENABLED is the NEW-PAYMENT switch only: with it off, notice / back / status /
+#    reconcile keep working for attempts already in flight while the credentials are configured.
+# Reserved for a later phase, NOT enabled or used yet: Apple Pay terminal 21588703 and Google Pay
+# terminal 21588704 (OCEANPAYMENT_TERMINAL_APPLEPAY / _GOOGLEPAY plus their secure codes).
+def _env_flag(name):
+    return os.environ.get(name, '').strip().lower() in ('1', 'true', 'yes')
+
+
+OCEANPAYMENT_ENABLED = _env_flag('OCEANPAYMENT_ENABLED')
+OCEANPAYMENT_ENV = os.environ.get('OCEANPAYMENT_ENV', 'sandbox').strip().lower()
+OCEANPAYMENT_ACCOUNT = os.environ.get('OCEANPAYMENT_ACCOUNT', '').strip()
+OCEANPAYMENT_TERMINAL_CARD = os.environ.get('OCEANPAYMENT_TERMINAL_CARD', '').strip()
+OCEANPAYMENT_SECURE_CODE_CARD = os.environ.get('OCEANPAYMENT_SECURE_CODE_CARD', '').strip()
+OCEANPAYMENT_PUBLIC_KEY = os.environ.get('OCEANPAYMENT_PUBLIC_KEY', '').strip()
+OCEANPAYMENT_NOTICE_URL = os.environ.get('OCEANPAYMENT_NOTICE_URL', '').strip()
+OCEANPAYMENT_BACK_URL = os.environ.get('OCEANPAYMENT_BACK_URL', '').strip()
+OCEANPAYMENT_RESULT_URL = os.environ.get('OCEANPAYMENT_RESULT_URL', '').strip()
+OCEANPAYMENT_ATTEMPT_TTL_HOURS = int(os.environ.get('OCEANPAYMENT_ATTEMPT_TTL_HOURS', '3'))
+OCEANPAYMENT_QUERY_TIMEOUT = int(os.environ.get('OCEANPAYMENT_QUERY_TIMEOUT', '10'))
+# Automatic release of an unpaid attempt after "not found" answers. OFF by default: Oceanpayment's
+# docs do not define payment_results=2 as definitive non-existence, so staff release manually
+# until they confirm it. When ON: only reconcile_oceanpayment counts answers, only after the TTL,
+# at least ..._MIN_SPACING_MINUTES apart, never for an attempt with prior notice / back / pending /
+# payment evidence.
+OCEANPAYMENT_AUTO_RELEASE_ENABLED = _env_flag('OCEANPAYMENT_AUTO_RELEASE_ENABLED')
+OCEANPAYMENT_NOT_FOUND_MIN_SPACING_MINUTES = int(
+    os.environ.get('OCEANPAYMENT_NOT_FOUND_MIN_SPACING_MINUTES', '30'))
+# Reserved (unused): wallets.
+OCEANPAYMENT_TERMINAL_APPLEPAY = os.environ.get('OCEANPAYMENT_TERMINAL_APPLEPAY', '').strip()      # 21588703
+OCEANPAYMENT_SECURE_CODE_APPLEPAY = os.environ.get('OCEANPAYMENT_SECURE_CODE_APPLEPAY', '').strip()
+OCEANPAYMENT_TERMINAL_GOOGLEPAY = os.environ.get('OCEANPAYMENT_TERMINAL_GOOGLEPAY', '').strip()    # 21588704
+OCEANPAYMENT_SECURE_CODE_GOOGLEPAY = os.environ.get('OCEANPAYMENT_SECURE_CODE_GOOGLEPAY', '').strip()
 
 # Staff alert addresses (comma separated). django.core.mail.mail_admins sends
 # "captured PayPal payment needs review" here (Order/payments.py). Empty = only

@@ -1,3 +1,5 @@
+import uuid
+
 from django.db import models
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.db.models import Sum
@@ -6,7 +8,8 @@ from Order.service.order_service import OrderService
 # Create your models here.
 
 __all__ = ['OrderInfo',
-           'OrderImage', 'OrderUpdates', 'CompleteSet', 'OrderPayment']
+           'OrderImage', 'OrderUpdates', 'CompleteSet', 'OrderPayment',
+           'OceanPaymentAttempt', 'OceanPaymentEvent']
 
 
 class OrderInfo(models.Model):
@@ -378,3 +381,94 @@ class CompleteSet(models.Model):
 
 #     class Meta:
 #         db_table = 'order_complete_prescription'
+
+
+# ── Oceanpayment (embedded card) ─────────────────────────────────────────────────
+
+class OceanPaymentAttempt(models.Model):
+    """One card-payment attempt for an order (Order/oceanpayment/).
+
+    Written, and committed, BEFORE the signed parameters are returned to the browser, so "an
+    Oceanpayment transaction may exist for this order" is known locally even if the browser
+    never reports back. A LIVE attempt (see LIVE_STATES) protects the order from every cancel
+    path and excludes a PayPal attempt (Order.payments); at most one live attempt exists per
+    order (partial unique constraint over ACTIVE_STATES, plus the OrderInfo row lock); a REVIEW
+    attempt is live (protects the order) but never blocks one."""
+    INITIATING, READY, PENDING, FAILED = 'INITIATING', 'READY', 'PENDING', 'FAILED'
+    SUCCEEDED, REVIEW, UNKNOWN, CLOSED = 'SUCCEEDED', 'REVIEW', 'UNKNOWN', 'CLOSED'
+    STATES = [(s, s.title()) for s in (
+        INITIATING, READY, PENDING, FAILED, SUCCEEDED, REVIEW, UNKNOWN, CLOSED)]
+    # States in which money may still appear (or staff still have to decide). Protects the order
+    # from cancel / PayPal / a new card prepare (Order.payments.live_ocean_attempt_exists).
+    LIVE_STATES = (INITIATING, READY, PENDING, UNKNOWN, REVIEW)
+    # States that occupy the single "active attempt" slot of the order (partial unique
+    # constraint). REVIEW is deliberately NOT here: a verified late payment that must be parked
+    # for staff may never collide with a replacement attempt (that would roll the payment back).
+    ACTIVE_STATES = (INITIATING, READY, PENDING, UNKNOWN)
+    METHODS = [('card', 'Card'), ('applepay', 'Apple Pay'), ('googlepay', 'Google Pay')]
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    order = models.ForeignKey('Order.OrderInfo', on_delete=models.PROTECT,
+                              related_name='ocean_attempts')
+    # (no ``choices=``: Leoptique's admin_zh test requires a zh entry for every choices field;
+    # these are machine states of a read-only audit table, see METHODS / STATES)
+    method = models.CharField(max_length=12, default='card')
+    terminal = models.CharField(max_length=20)
+    merchant_ref = models.CharField(max_length=50, unique=True)
+    state = models.CharField(max_length=12, default=INITIATING, db_index=True)
+    expected_amount = models.DecimalField(max_digits=10, decimal_places=2)
+    currency = models.CharField(max_length=3, default='USD')
+    payment_id = models.CharField(max_length=50, blank=True, default='', db_index=True)
+    idempotency_key = models.CharField(max_length=64)
+    billing_snapshot = models.JSONField(default=dict, blank=True)
+    not_found_count = models.PositiveSmallIntegerField(default=0)
+    last_checked_at = models.DateTimeField(null=True, blank=True)
+    last_not_found_at = models.DateTimeField(null=True, blank=True)
+    note = models.CharField(max_length=500, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+    closed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = 'OceanPaymentAttempt'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['order'], name='uniq_live_ocean_attempt_per_order',
+                condition=models.Q(state__in=('INITIATING', 'READY', 'PENDING', 'UNKNOWN'))),
+            models.UniqueConstraint(
+                fields=['order', 'idempotency_key'], name='uniq_ocean_attempt_idem_key'),
+        ]
+
+    def __str__(self):
+        return '%s [%s]' % (self.merchant_ref, self.state)
+
+
+class OceanPaymentEvent(models.Model):
+    """A signed (or rejected) message from Oceanpayment: notice, back-POST or status query.
+    ``payload`` keeps only whitelisted, non-secret fields (the card number is already masked by
+    Oceanpayment); never the signature, the secure code or billing data. ``payload_hash`` dedupes
+    redeliveries of the same verified message."""
+    SOURCES = [('notice', 'Notice'), ('back', 'Back URL'), ('query', 'Query')]
+
+    attempt = models.ForeignKey(OceanPaymentAttempt, null=True, blank=True,
+                                on_delete=models.PROTECT, related_name='events')
+    source = models.CharField(max_length=10)
+    notice_type = models.CharField(max_length=40, blank=True, default='')
+    verified = models.BooleanField(default=False)
+    payment_id = models.CharField(max_length=50, blank=True, default='', db_index=True)
+    payment_status = models.CharField(max_length=10, blank=True, default='')
+    payload = models.JSONField(default=dict, blank=True)
+    payload_hash = models.CharField(max_length=64, db_index=True)
+    outcome = models.CharField(max_length=60, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        db_table = 'OceanPaymentEvent'
+        constraints = [
+            models.UniqueConstraint(fields=['source', 'payload_hash'],
+                                    name='uniq_ocean_event_source_hash'),
+        ]
+        ordering = ['-id']
+
+    def __str__(self):
+        return '%s %s %s' % (self.source, self.notice_type, self.payment_id)

@@ -1,5 +1,6 @@
 from django.urls import path
 from . import views, webhooks
+from .oceanpayment import views as ocean_views
 
 urlpatterns = [
     path('allorders', views.getAllOrders, name='orders'),
@@ -31,6 +32,13 @@ urlpatterns = [
     path('attach_paypal_order_guest', views.attachPaypalOrderGuest, name='attach_paypal_order_guest'),
     path('paypal_attempt_status_guest', views.paypalAttemptStatusGuest, name='paypal_attempt_status_guest'),
     path('paypal_webhook', webhooks.paypal_webhook, name='paypal_webhook'),
+    # Oceanpayment embedded card (fails closed unless OCEANPAYMENT_ENABLED)
+    path('oceanpayment/capabilities', ocean_views.capabilities, name='oceanpayment_capabilities'),
+    path('oceanpayment/embedded/prepare', ocean_views.prepare, name='oceanpayment_prepare'),
+    path('oceanpayment/notice', ocean_views.notice, name='oceanpayment_notice'),
+    path('oceanpayment/back', ocean_views.back, name='oceanpayment_back'),
+    path('oceanpayment/status/<uuid:attempt_id>', ocean_views.status, name='oceanpayment_status'),
+    path('oceanpayment/resume/<uuid:attempt_id>', ocean_views.resume, name='oceanpayment_resume'),
     path('guest_lookup', views.guestOrderLookup, name='guest_order_lookup'),
     path('track', views.trackOrder, name='track_order'),
 ]
