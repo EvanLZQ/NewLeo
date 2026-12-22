@@ -161,10 +161,16 @@ _KNOWN_FIELDS = {n.lower(): n for n in (
 _RECOGNISED_LOG_FIELDS = frozenset((
     'order_number', 'payment_id', 'payment_status', 'signvalue', 'account', 'terminal'))
 _ORDER_REF = re.compile(r'ELW-\d{8}-[A-Z0-9]{6}(?:-[A-Z0-9]{6})?')
-_TOKEN = re.compile(r'[A-Za-z0-9_\-]{1,32}(?: [A-Za-z0-9_\-]{1,32})?')
+# Token fields: a SINGLE short token (no spaces), or one of the enumerated multi-word values seen in
+# the sandbox/docs. Anything else (e.g. a person's "First Last") is masked. Values are logged
+# before signature verification, so they are untrusted.
+_TOKEN = re.compile(r'[A-Za-z0-9_\-]{1,24}')
+_KNOWN_MULTIWORD = frozenset((
+    'credit card', 'debit card', 'american express', 'diners club', 'union pay', 'china union pay',
+    'master card', 'mastercard credit', 'apple pay', 'google pay', 'pay pal'))
 _VALUE_FORMATS = {
     'order_number': _ORDER_REF,
-    'payment_id': re.compile(r'[A-Za-z0-9]{1,32}'),
+    'payment_id': re.compile(r'[A-Za-z0-9]{1,32}'),   # further card-shape checks in _safe_value
     'payment_status': re.compile(r'-?\d{1,3}|[A-Za-z_]{1,16}'),
     'order_currency': re.compile(r'[A-Za-z]{3}'),
     'order_amount': re.compile(r'\d{1,9}(?:\.\d{1,4})?'),
@@ -191,12 +197,22 @@ def _safe_value(key, value):
     """The value to log for allowlisted field ``key``: it as it is when it fits that field's
     strict format, else ``***``."""
     pattern = _VALUE_FORMATS.get(key)
-    if pattern is None or not isinstance(value, str) or not pattern.fullmatch(value):
+    if pattern is None or not isinstance(value, str):
         return '***'
-    if key in _TOKEN_FIELDS and sum(c.isdigit() for c in value) > 4:
-        return '***'                       # a short token has no business holding many digits
-    if key == 'payment_id' and value.isdigit() and (len(value) >= 13 or _luhn(value)):
-        return '***'                       # a card-number-shaped id is never logged
+    if key in _TOKEN_FIELDS:
+        if value.lower() in _KNOWN_MULTIWORD:
+            return value
+        if not pattern.fullmatch(value) or sum(c.isdigit() for c in value) > 4:
+            return '***'                   # no spaces / free text / many digits in a short token
+        return value
+    if not pattern.fullmatch(value):
+        return '***'
+    if key == 'payment_id':
+        digits = ''.join(c for c in value if c.isdigit())
+        if len(digits) >= 12 or re.search(r'\d{12,}', value):
+            return '***'                   # card-number-shaped anywhere in the id
+        if digits and (value.isdigit() or len(digits) >= 8) and _luhn(digits):
+            return '***'                   # Luhn-valid digits (whole id, or embedded in letters)
     return value
 
 
@@ -227,6 +243,8 @@ def parse_any_fields(raw, content_type):
     def as_form():
         if b'=' not in raw:
             return {}
+        if json_shaped:
+            return {}                      # failed JSON must never fall back to form parsing
         try:
             pairs = parse_qsl(raw.decode('utf-8', 'replace'), keep_blank_values=True,
                               max_num_fields=BACK_MAX_FIELDS)
@@ -234,6 +252,8 @@ def parse_any_fields(raw, content_type):
             return {}
         return _flat(dict(pairs))
 
+    head = raw.decode('utf-8', 'replace').lstrip('\ufeff \t\r\n')[:1]
+    json_shaped = 'json' in ctype or head in ('{', '[')
     order = []
     if ctype == 'multipart/form-data':
         order.append(('multipart', as_multipart))
